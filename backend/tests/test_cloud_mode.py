@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.core.db import platform_session
 from app.models import Job
 from app.services import jobs
+from tests.test_content import mk_account, new_org
 
 ROOT = "http://test"
 
@@ -309,3 +310,108 @@ async def test_nightly_backup_off_in_the_cloud_by_default(cloud):
         assert "backups.daily" not in jobs.cloud_skip()
     finally:
         cloud.cloud_nightly_backup = False
+
+
+async def test_daily_wake_mode(client, cloud, monkeypatch):
+    """WAKE_MODE=daily: no wake-ups at post times; the daily call runs everything and publishes the day's posts;
+    an action in the app runs its jobs right away (jobs only); old exact-time tasks are ignored without the database."""
+    from app.models import Post
+    from app.services import links, wake
+
+    booked: list[tuple] = []
+
+    async def fake_book(at=None, kind="task"):
+        booked.append((at, kind))
+        return True
+
+    monkeypatch.setattr(wake, "book", fake_book)
+    ran: list[str] = []
+
+    async def periodic_task():
+        ran.append("p")
+
+    async def handler(ctx):
+        return {"ok": True}
+
+    monkeypatch.setattr(jobs, "PERIODIC", [("test_daily", 24 * 3600, periodic_task)])
+    monkeypatch.setitem(jobs.HANDLERS, "test.quick", handler)
+    monkeypatch.setattr(jobs, "_TICK_WORKER", None)
+    old = (cloud.wake_mode, cloud.tasks_queue, cloud.daily_run_minutes)
+    cloud.wake_mode, cloud.tasks_queue, cloud.daily_run_minutes = "daily", "dm-tick-uat", 1
+    h = {"x-origin-verify": "ov-secret", "x-cron-secret": "cron-secret"}
+    try:
+        async with platform_session() as s:
+            await s.execute(update(Job).where(Job.status == "queued").values(status="cancelled"))
+            await s.execute(update(Post).where(Post.status.in_(["scheduled", "approved"])).values(status="draft"))
+            await s.commit()
+        cloud.deploy_mode = "local"  # sign-up goes through the Worker in the cloud; set the org up locally
+        o = await new_org(client)
+        cloud.deploy_mode = "cloud"
+        acc = await mk_account(o["id"], "x")
+        async with platform_session() as s:
+            later = Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform="x", status="scheduled",
+                         mode="full_auto", post_type="text", text="Tonight", hashtags=[], media_ids=[], qa={}, meta={},
+                         scheduled_at=datetime.now(UTC) + timedelta(hours=8))
+            next_week = Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform="x",
+                             status="scheduled", mode="full_auto", post_type="text", text="Later", hashtags=[], media_ids=[],
+                             qa={}, meta={}, scheduled_at=datetime.now(UTC) + timedelta(days=3))
+            s.add_all([later, next_week])
+            await s.commit()
+            assert await wake.plan() is None  # no exact-time wake-up for tonight's post
+            j = await jobs.enqueue(s, "test.quick", None, {})
+            await s.commit()
+
+        # an exact-time task booked before the switch: ignored
+        r = await client.post("/internal/tick", headers={**h, "x-wake": "task"})
+        assert r.json() == {"skipped": "daily mode: exact-time wake-ups are off"}
+        # an action in the app: its jobs run now, routine tasks don't
+        r = await client.post("/internal/tick", headers={**h, "x-wake": "user"})
+        assert r.status_code == 200 and r.json()["periodic"] == [] and r.json()["jobs"] >= 1 and ran == []
+        async with platform_session() as s:
+            assert (await s.get(Job, j.id)).status == "done"
+
+        # the daily run: routine tasks, then tonight's post is brought forward and handed to publishing
+        published = []
+
+        async def fake_publish(ctx):
+            published.append(ctx.payload["post_id"])
+            p = await ctx.session.get(Post, uuid.UUID(ctx.payload["post_id"]))
+            p.status = "published"
+            await ctx.session.commit()
+            return {"ok": True}
+
+        monkeypatch.setitem(jobs.HANDLERS, "post.publish", fake_publish)
+        import app.modules.content as mc
+
+        async def dispatch_only():
+            from app.models import Organization
+            from app.services import scheduler
+
+            async with platform_session() as s:
+                orgs = (await s.scalars(__import__("sqlalchemy").select(Organization.id))).all()
+            for oid in orgs:
+                await scheduler.run_org(oid)
+
+        monkeypatch.setattr(jobs, "PERIODIC", [("test_daily", 24 * 3600, periodic_task), ("content_plan_and_dispatch", 60, dispatch_only)])
+        r = await client.post("/internal/tick", headers={**h, "x-wake": "daily"})
+        assert r.status_code == 200, r.text
+        out = r.json()
+        assert out["part"] == 1 and "test_daily" in out["periodic"] and out["brought_forward"] == 1 and ran == ["p"]
+        assert str(later.id) in published and str(next_week.id) not in published
+        async with platform_session() as s:
+            p = await s.get(Post, later.id)
+            assert p.meta["planned_for"] and p.scheduled_at <= datetime.now(UTC)
+            assert (await s.get(Post, next_week.id)).scheduled_at > datetime.now(UTC) + timedelta(days=2)
+        # a continuation part: no forced routine tasks
+        r = await client.post("/internal/tick", headers={**h, "x-wake": f"daily-2-{int(datetime.now(UTC).timestamp())}"})
+        assert r.json()["part"] == 2 and ran == ["p"]
+        assert mc  # handlers registered
+
+        # requests that schedule a post book nothing; posts get direct links (no click wakes the database)
+        assert links.get_settings().daily
+        assert {"backups.daily", "webhooks_cleanup", "media.tmp_cleanup"} <= jobs.cloud_skip()  # no housekeeping
+    finally:
+        cloud.wake_mode, cloud.tasks_queue, cloud.daily_run_minutes = old
+        async with platform_session() as s:
+            await s.execute(update(Job).where(Job.status == "queued").values(status="cancelled"))
+            await s.commit()

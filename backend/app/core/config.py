@@ -106,6 +106,12 @@ class Settings(BaseSettings):
     # Every tick wakes the database, and Neon bills every hour it is awake, so this is kept rare on purpose.
     tick_every_minutes: int = 60
     tick_max_gap_minutes: int = 0  # longest silence between ticks (the night); 0 = tick_every_minutes
+    # WAKE_MODE (cloud): "daily" = the app wakes on its own once a day (the Cloud Scheduler run), does everything due
+    # (plans and writes posts, publishes everything planned for the next 24 hours, syncs inbox and metrics) and then
+    # sleeps; otherwise it runs only while someone uses it. "exact" = hourly ticks plus a wake-up at each post's time.
+    wake_mode: str = "exact"
+    daily_run_minutes: int = 25  # one daily-run request (Cloud Scheduler / Cloud Tasks allow 30 minutes)
+    daily_run_max_minutes: int = 120  # the whole daily run, continuations included
     tasks_queue: str = ""  # Cloud Tasks queue for exact-time wake-ups (cloud); empty = regular ticks only
     tick_url: str = ""  # optional: this service's URL for wake-ups (default: worked out from Cloud Run)
     gcp_project: str = ""
@@ -120,6 +126,10 @@ class Settings(BaseSettings):
     # laptop once the cloud environment has taken over, so the same accounts are never driven twice.
     automation_enabled: bool = True
     cloud_nightly_backup: bool = False  # cloud: nightly pg_dump to R2 (off for now; Back up now still works)
+
+    @property
+    def daily(self) -> bool:
+        return self.wake_mode == "daily"
 
     @property
     def cloud(self) -> bool:

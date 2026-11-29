@@ -111,8 +111,13 @@ async def tunnel_guard(request: Request, call_next):
         finally:
             wake.queued_in_request.reset(token)
         if response.status_code < 400:
-            # work queued (or a post scheduled) in this request: run it now / on the minute, not at the next tick
-            await (wake.book() if box else wake.plan())
+            # work queued (or a post scheduled) in this request: run it now / on the minute, not at the next tick.
+            # Daily mode: only work queued by this request runs now; scheduled posts wait for the daily run.
+            if settings.daily:
+                if box:
+                    await wake.book(None, "user")
+            else:
+                await (wake.book() if box else wake.plan())
         return response
     via_tunnel = "cf-connecting-ip" in request.headers or "cf-ray" in request.headers
     host = (request.headers.get("host") or "").split(":")[0].lower()
@@ -154,10 +159,23 @@ async def internal_tick(request: Request):
         return {"skipped": "automation is switched off here"}
     from app.services.jobs import tick_worker
 
-    from datetime import timedelta
+    from datetime import UTC, datetime, timedelta
 
     from app.services import wake
 
+    kind = (request.headers.get("x-wake") or "").lower()
+    if settings.daily:
+        if kind.startswith("daily") or kind == "":  # Cloud Scheduler's daily call (or a continuation of it)
+            parts = kind.split("-")
+            part = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+            started = datetime.fromtimestamp(int(parts[2]), UTC) if len(parts) > 2 and parts[2].isdigit() else None
+            return await wake.daily_run(part, started)
+        if kind == "user":  # work someone just queued in the app: jobs only, no routine tasks
+            out = await tick_worker().tick(settings.tick_seconds, periodic="skip")
+            booked = await wake.after_user_tick(out)
+            out["next_wake"] = booked.isoformat() if booked else None
+            return out
+        return {"skipped": "daily mode: exact-time wake-ups are off"}  # booked before the switch; no database touched
     out = await tick_worker().tick(settings.tick_seconds)
     booked = await wake.plan(None if out.get("jobs") else timedelta(seconds=60))
     out["next_wake"] = booked.isoformat() if booked else None

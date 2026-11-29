@@ -12,10 +12,12 @@ How it fits together (same pattern as HRMS):
 - **Cloudflare Worker** `dm-frontend-uat` / `dm-frontend-prod` serves the app. It forwards `/api`, `/r`, `/l`, `/f` to
   the API and adds a shared secret, so the API refuses anything that didn't come through the Worker.
 - **Google Cloud Run** `dm-api-uat` / `dm-api-prod` (Singapore) runs the API and the job runner. It costs nothing
-  while idle. **Cloud Scheduler** calls it for the routine work (inbox sync, metrics, research): UAT hourly from 07:07
-  to 23:07 IST, production at 09:07, 13:07 and 18:07 until it has organizations (GitHub variables `UAT_TICK_CRON` /
-  `PROD_TICK_CRON` change this). **Cloud Tasks** wakes it on the minute for scheduled posts (also at night), and
-  immediately when you queue something in the app.
+  while idle. It wakes on its own **once a day** (`WAKE_MODE=daily`): **Cloud Scheduler** calls it at 10:07 IST to do
+  everything due (plan and write posts, publish every post planned for the next 24 hours, inbox, metrics, research)
+  and it sleeps again. Otherwise it runs only while you use the app: anything you queue (write, render, publish now)
+  runs straight away through **Cloud Tasks**. No housekeeping or backups run on their own. GitHub variables
+  `UAT_TICK_CRON` / `PROD_TICK_CRON` change the time; `UAT_WAKE_MODE` / `PROD_WAKE_MODE` = `exact` brings back hourly
+  ticks and a wake-up at each post's exact time.
 - **Neon**, organization **HRP AI** (org-mute-haze-38808562), Launch plan, projects `dm-uat` (odd-recipe-92981685)
   and `dm-prod` (bitter-silence-25555054). Both run PostgreSQL 16 in Singapore with database `digital_marketing` and
   owner role `dm_owner`.
@@ -26,7 +28,8 @@ Neon bills compute for every hour a database is awake ($0.106 per CU-hour), so t
 - Each database is fixed at **0.25 CU** (minimum and maximum) and sleeps after 2–5 idle minutes. Upgrading to Launch
   raises the maximum to 8 CU: set it back in Neon → project → Branches → main → compute → Edit.
 - Restore window (history) is 1 hour; there are no backup runs in the cloud.
-- The routine tick runs hourly by day and not at night; scheduled posts book their own exact wake-up.
+- One automatic run a day; posts planned for later that day go out in that run (their planned time is kept on the post).
+- Links in posts are the direct page links with UTM tags, so a click on a post never wakes the database.
 - The app stops all background refreshing after 3 idle minutes or when its tab is hidden, and refreshes once when you
   come back.
 - Large columns (embeddings, raw metric payloads) are never loaded with rows.

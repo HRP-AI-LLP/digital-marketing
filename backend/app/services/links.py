@@ -284,7 +284,8 @@ async def wrap_for_publish(session: AsyncSession, post: Post, account: SocialAcc
         if not urls:
             return restore
         links = await links_for_post(post.organization_id, post, account, urls)
-        if platform in DIRECT_LINK_PLATFORMS:
+        # Daily wake mode: short links would wake the database on every click, so posts carry the direct UTM link
+        if platform in DIRECT_LINK_PLATFORMS or get_settings().daily:
             mapping = {u: redirect_url(lk) for u, lk in links.items()}
         else:
             mapping = {u: short_url(lk.code, base) for u, lk in links.items()}

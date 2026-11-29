@@ -214,13 +214,22 @@ async def record_periodic(name: str, seconds: int, ok: bool, error: str | None, 
 # Periodic tasks that make no sense in the cloud (the database host keeps its own backups).
 def cloud_skip() -> set[str]:
     """Periodic tasks the cloud doesn't run. The nightly backup is off unless CLOUD_NIGHTLY_BACKUP=true (then it goes
-    to R2); "Back up now" on Platform -> Backups works either way."""
+    to R2); "Back up now" on Platform -> Backups works either way. WAKE_MODE=daily also leaves out all housekeeping
+    (no maintenance runs on its own): only the marketing work runs in the daily run."""
     from app.core.config import get_settings
 
-    return set() if get_settings().cloud_nightly_backup else {"backups.daily"}
+    st = get_settings()
+    skip = set() if st.cloud_nightly_backup and not st.daily else {"backups.daily"}
+    if st.daily:
+        skip |= DAILY_MODE_SKIP
+    return skip
 
 
-async def _run_periodic_if_due(name: str, seconds: int, fn, now: datetime) -> bool:
+# housekeeping that WAKE_MODE=daily never runs on its own
+DAILY_MODE_SKIP = {"backups.daily", "webhooks_cleanup", "media.tmp_cleanup", "ai_model_lists_refresh", "ai_price_list_refresh"}
+
+
+async def _run_periodic_if_due(name: str, seconds: int, fn, now: datetime, slack: float = 5) -> bool:
     """Cloud tick: run a periodic task when its interval has passed since the last run recorded in the database,
     holding an advisory lock so overlapping ticks never run it twice."""
     from app.models import SystemState
@@ -235,7 +244,7 @@ async def _run_periodic_if_due(name: str, seconds: int, fn, now: datetime) -> bo
                 last = None
         # every-minute tasks (the post dispatcher, Telegram polling) run on every tick: a wake-up at a post's time
         # must dispatch it even if the previous tick was moments ago
-        if seconds > 60 and last is not None and (now - last).total_seconds() < seconds - 5:
+        if seconds > 60 and last is not None and (now - last).total_seconds() < seconds - slack:
             return False
         got = await s.scalar(text("SELECT pg_try_advisory_lock(hashtext(:n))"), {"n": f"periodic:{name}"})
         if not got:
@@ -516,8 +525,10 @@ class Worker:
                 log.exception("stale job recovery failed")
 
     # ------------------------------------------------------------------ cloud: one tick per scheduler call
-    async def tick(self, budget_seconds: float = 50) -> dict:
+    async def tick(self, budget_seconds: float = 50, periodic: str = "due") -> dict:
         """Run due periodic tasks, then claim jobs for `budget_seconds`, then wait for the jobs started here.
+        periodic: "due" (as usual) | "daily" (once-a-day run: everything that is due within the next hour runs now, so
+        daily tasks never slip a day) | "skip" (jobs only: work someone just queued in the app).
         Several ticks (and several instances) may overlap: jobs are claimed with SKIP LOCKED and each periodic task
         takes a Postgres advisory lock, so nothing runs twice."""
         from app.core import storage
@@ -542,10 +553,10 @@ class Worker:
         except Exception:  # noqa: BLE001
             log.exception("stale job recovery failed")
         ran: list[str] = []
-        for name, seconds, fn in PERIODIC:
+        for name, seconds, fn in PERIODIC if periodic != "skip" else ():
             if name in cloud_skip() or (self.watchdog.paused and not getattr(fn, "_offline_ok", False)):
                 continue
-            if await _run_periodic_if_due(name, seconds, fn, started):
+            if await _run_periodic_if_due(name, seconds, fn, started, slack=3600 if periodic == "daily" else 5):
                 ran.append(name)
         until = started + timedelta(seconds=max(5.0, budget_seconds))
         before = len(self._done_ids)

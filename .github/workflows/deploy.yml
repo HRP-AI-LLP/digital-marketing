@@ -1,8 +1,9 @@
 # HRP Digital Marketing Studio — UAT: every push to main.  Production: a tag dm-vX.Y.Z (+ approval in 'production').
 #   Frontend: Cloudflare Worker dm-frontend-{uat,prod} on uat-dm.hrpai.in / dm.hrpai.in (static app + /api proxy)
-#   API + job runner: Cloud Run dm-api-{uat,prod}; Cloud Scheduler calls /api/v1/internal/tick hourly from 07:00 to 23:00
-#   IST (prod: 3 times a day until it has organizations), and the API books exact-time Cloud Tasks (queue dm-tick-{env})
-#   for scheduled posts and work queued in the app. Every tick wakes the database, which Neon bills by the hour awake.
+#   API + job runner: Cloud Run dm-api-{uat,prod}. WAKE_MODE=daily (default): Cloud Scheduler wakes the API once a day
+#   (10:07 IST) to do everything due and publish the day's posts; otherwise it runs only while someone uses the app
+#   (their actions book an immediate Cloud Task, queue dm-tick-{env}). Every wake-up wakes the database, which Neon
+#   bills by the hour awake. WAKE_MODE=exact (GitHub variable *_WAKE_MODE): hourly ticks + a wake-up at each post's time.
 #   Database: Neon dm-uat / dm-prod (organization HRP AI, Singapore, direct host).  Media: Cloudflare R2 dm-uat-media / dm-prod-media.
 # One-time setup: infra/README.md.
 name: deploy
@@ -40,15 +41,17 @@ jobs:
 
       - name: Settings for this environment
         run: |
-          # TICK: when Cloud Scheduler runs the routine work (inbox, metrics, research), in IST. GAP: the longest silence
-          # between two ticks, in minutes (the night). Override with the GitHub variables UAT_TICK_CRON / PROD_TICK_CRON
-          # (and *_TICK_GAP). Scheduled posts never wait for a tick: they wake the API at their exact time.
+          # WAKE: daily (wake once a day at TICK, IST) or exact (TICK is the regular tick; posts wake the API at their time).
+          # GAP: the longest silence between two ticks, in minutes. Override with the GitHub variables UAT_WAKE_MODE /
+          # PROD_WAKE_MODE, UAT_TICK_CRON / PROD_TICK_CRON and *_TICK_GAP.
           if [ "$ENV_NAME" = prod ]; then HOST=dm.hrpai.in; MIN=${{ vars.PROD_MIN_INSTANCES || 0 }}; MAX=4; APP_ENV=production
-            TICK="${{ vars.PROD_TICK_CRON || '7 9,13,18 * * *' }}"; GAP=${{ vars.PROD_TICK_GAP || 900 }}; EVERY=240
+            WAKE="${{ vars.PROD_WAKE_MODE || 'daily' }}"; TICK="${{ vars.PROD_TICK_CRON || '' }}"; GAP="${{ vars.PROD_TICK_GAP || '' }}"
           else HOST=uat-dm.hrpai.in; MIN=0; MAX=3; APP_ENV=uat
-            TICK="${{ vars.UAT_TICK_CRON || '7 7-23 * * *' }}"; GAP=${{ vars.UAT_TICK_GAP || 480 }}; EVERY=60; fi
+            WAKE="${{ vars.UAT_WAKE_MODE || 'daily' }}"; TICK="${{ vars.UAT_TICK_CRON || '' }}"; GAP="${{ vars.UAT_TICK_GAP || '' }}"; fi
+          if [ "$WAKE" = daily ]; then TICK=${TICK:-"7 10 * * *"}; GAP=${GAP:-1500}; EVERY=1440
+          else TICK=${TICK:-"7 7-23 * * *"}; GAP=${GAP:-480}; EVERY=60; fi
           { echo "HOST=$HOST"; echo "APP_URL=https://$HOST"; echo "MIN=$MIN"; echo "MAX=$MAX"; echo "APP_ENV=$APP_ENV"
-            echo "TICK=$TICK"; echo "GAP=$GAP"; echo "EVERY=$EVERY"
+            echo "TICK=$TICK"; echo "GAP=$GAP"; echo "EVERY=$EVERY"; echo "WAKE=$WAKE"
             echo "SVC=dm-api-$ENV_NAME"; echo "S=dm-$ENV_NAME"; echo "BUCKET=dm-$ENV_NAME-media"; } >> "$GITHUB_ENV"
 
       - name: Read deploy-time secrets from Secret Manager
@@ -86,7 +89,7 @@ jobs:
             --allow-unauthenticated --ingress all --port 8080 \
             --cpu 2 --memory 4Gi --concurrency 20 --min-instances "$MIN" --max-instances "$MAX" \
             --cpu-boost --timeout 3600 --execution-environment gen2 \
-            --set-env-vars "^##^DEPLOY_MODE=cloud##ENVIRONMENT=$APP_ENV##PUBLIC_BASE_URL=$APP_URL##APP_URL=$APP_URL##CORS_ORIGINS=$APP_URL##OAUTH_HTTPS_PROVIDERS=*##STORAGE_DIR=/tmp/storage##S3_ENDPOINT=$R2_ENDPOINT##S3_BUCKET=$BUCKET##S3_REGION=auto##PLATFORM_ADMIN_EMAIL=$PLATFORM_ADMIN_EMAIL##DB_NULL_POOL=true##BOOTSTRAP_ORG=false##TASKS_QUEUE=dm-tick-$ENV_NAME##TICK_EVERY_MINUTES=$EVERY##TICK_MAX_GAP_MINUTES=$GAP##GCP_PROJECT=$PROJECT##GCP_REGION=$REGION##TZ=Asia/Kolkata" \
+            --set-env-vars "^##^DEPLOY_MODE=cloud##ENVIRONMENT=$APP_ENV##PUBLIC_BASE_URL=$APP_URL##APP_URL=$APP_URL##CORS_ORIGINS=$APP_URL##OAUTH_HTTPS_PROVIDERS=*##STORAGE_DIR=/tmp/storage##S3_ENDPOINT=$R2_ENDPOINT##S3_BUCKET=$BUCKET##S3_REGION=auto##PLATFORM_ADMIN_EMAIL=$PLATFORM_ADMIN_EMAIL##DB_NULL_POOL=true##BOOTSTRAP_ORG=false##TASKS_QUEUE=dm-tick-$ENV_NAME##TICK_EVERY_MINUTES=$EVERY##TICK_MAX_GAP_MINUTES=$GAP##WAKE_MODE=$WAKE##GCP_PROJECT=$PROJECT##GCP_REGION=$REGION##TZ=Asia/Kolkata" \
             --set-secrets "DATABASE_URL=$S-database-url:latest,SECRET_KEY=$S-secret-key:latest,ENCRYPTION_KEY=$S-encryption-key:latest,ORIGIN_VERIFY_SECRET=$S-origin-verify-secret:latest,CRON_SECRET=$S-cron-secret:latest,S3_ACCESS_KEY_ID=$S-r2-access-key-id:latest,S3_SECRET_ACCESS_KEY=$S-r2-secret-access-key:latest,PLATFORM_ADMIN_PASSWORD=$S-admin-password:latest,MIGRATION_DATABASE_URL=$S-migrator-url:latest" \
             $TRAFFIC_FLAGS
           if [ -n "$TRAFFIC_FLAGS" ]; then
@@ -109,19 +112,24 @@ jobs:
           gcloud run services update-traffic "$SVC" --region "$REGION" --to-latest
           echo "API_URL=$(gcloud run services describe "$SVC" --region "$REGION" --format 'value(status.url)')" >> "$GITHUB_ENV"
 
-      - name: Job runner (Cloud Scheduler on the TICK schedule; exact-time wake-ups go through Cloud Tasks)
+      - name: Job runner (Cloud Scheduler on the TICK schedule; wake-ups go through Cloud Tasks)
         run: |
           JOB="dm-tick-$ENV_NAME"
           SCHED="$TICK"
           ARGS=(--location "$REGION" --schedule "$SCHED" --time-zone "Asia/Kolkata" --uri "$API_URL/api/v1/internal/tick"
                 --http-method POST --attempt-deadline 30m --max-retry-attempts 0)
-          HDRS="X-Cron-Secret=$CRON_SECRET,X-Origin-Verify=$OV"
+          HDRS="X-Cron-Secret=$CRON_SECRET,X-Origin-Verify=$OV,X-Wake=$([ "$WAKE" = daily ] && echo daily || echo tick)"
           if gcloud scheduler jobs describe "$JOB" --location "$REGION" >/dev/null 2>&1; then
             gcloud scheduler jobs update http "$JOB" "${ARGS[@]}" --update-headers "$HDRS" >/dev/null
           else
             gcloud scheduler jobs create http "$JOB" "${ARGS[@]}" --headers "$HDRS" >/dev/null
           fi
-          echo "Scheduler $JOB: $SCHED -> $API_URL/api/v1/internal/tick"
+          echo "Scheduler $JOB: $SCHED ($WAKE) -> $API_URL/api/v1/internal/tick"
+          if [ "$WAKE" = daily ]; then
+            # drop exact-time wake-ups booked before the switch (they would be ignored anyway, but still start Cloud Run)
+            gcloud tasks queues purge "dm-tick-$ENV_NAME" --location "$REGION" --quiet >/dev/null 2>&1 \
+              && echo "Cleared earlier wake-ups in dm-tick-$ENV_NAME" || echo "Couldn't clear dm-tick-$ENV_NAME (fine: they're ignored)"
+          fi
 
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json }

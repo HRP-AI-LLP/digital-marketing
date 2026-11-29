@@ -9,6 +9,13 @@ So posts go out on the minute, the database (Neon) can sleep in between, and Clo
 
 Task names are the target time rounded to 15 seconds, so asking twice for the same moment books one task.
 Locally (DEPLOY_MODE=local) or without TASKS_QUEUE everything here does nothing.
+
+WAKE_MODE=daily (to keep Neon and Cloud Run asleep): the app wakes on its own only once a day. Cloud Scheduler's
+daily call ("X-Wake: daily") runs `daily_run`: every periodic task, every queued job, and every post planned for the
+next 24 hours is brought forward and published in that run (continued by a few back-to-back Cloud Tasks if it needs
+more than one 25-minute request). No wake-ups are booked for post times, retries or rate-limit waits. The only other
+wake-ups come from someone using the app: work queued in a request ("X-Wake: user") runs straight away, jobs only,
+and keeps going while it leads to more jobs due right now. Tasks booked before the switch ("X-Wake: task") are ignored.
 """
 
 from __future__ import annotations
@@ -77,8 +84,9 @@ async def _where() -> tuple[str, str, str]:
     return _cache["where"]
 
 
-async def book(at: datetime | None = None) -> bool:
-    """Book a tick for `at` (now when None). Returns True when a task was created (or already existed)."""
+async def book(at: datetime | None = None, kind: str = "task") -> bool:
+    """Book a tick for `at` (now when None). Returns True when a task was created (or already existed).
+    kind goes in X-Wake: task (exact time) | user (work someone queued) | daily-N (the daily run, part N)."""
     if not enabled():
         return False
     now = datetime.now(UTC)
@@ -89,7 +97,7 @@ async def book(at: datetime | None = None) -> bool:
     s = get_settings()
     try:
         project, region, url = await _where()
-        name = f"projects/{project}/locations/{region}/queues/{s.tasks_queue}/tasks/tick-{bucket}"
+        name = f"projects/{project}/locations/{region}/queues/{s.tasks_queue}/tasks/tick-{kind.replace('-', '')}-{bucket}"
         body = {"task": {
             "name": name,
             "scheduleTime": datetime.fromtimestamp(bucket * BUCKET + (BUCKET if at > now else 0), UTC)
@@ -97,7 +105,7 @@ async def book(at: datetime | None = None) -> bool:
             "dispatchDeadline": "1800s",
             "httpRequest": {"httpMethod": "POST", "url": f"{url}/api/v1/internal/tick",
                             "headers": {"X-Cron-Secret": s.cron_secret, "X-Origin-Verify": s.origin_verify_secret,
-                                        "X-Wake": "task"}},
+                                        "X-Wake": kind}},
         }}
         async with httpx.AsyncClient(timeout=5) as c:
             r = await c.post(f"https://cloudtasks.googleapis.com/v2/projects/{project}/locations/{region}/queues/"
@@ -142,8 +150,8 @@ def horizon() -> timedelta:
 async def plan(not_before: timedelta | None = None) -> datetime | None:
     """Book a wake-up for whatever comes due before the next regular tick. Returns the booked time.
     not_before: never sooner than this from now (after a tick that found nothing it could run)."""
-    if not enabled():
-        return None
+    if not enabled() or get_settings().daily:
+        return None  # daily: nothing wakes the app at a post's time; the daily run publishes the day's posts
     try:
         at = await next_due(horizon())
     except Exception:  # noqa: BLE001
@@ -162,3 +170,94 @@ async def plan(not_before: timedelta | None = None) -> datetime | None:
     if not_before is not None:
         at = max(at, now + not_before)
     return at if await book(at) else None
+
+
+# ----------------------------------------------------------------------------- WAKE_MODE=daily
+async def due_now(slack: timedelta = timedelta(seconds=30)) -> datetime | None:
+    """The run_after of the earliest queued job that is due (within `slack`), if any."""
+    from app.core.db import platform_session
+    from app.models import Job
+
+    async with platform_session() as s:
+        return await s.scalar(select(func.min(Job.run_after)).where(
+            Job.status == "queued", Job.run_after <= datetime.now(UTC) + slack))
+
+
+async def bring_forward(window: timedelta = timedelta(hours=23)) -> int:
+    """Daily run: posts scheduled before the next daily run go out in this one (their planned time is kept in
+    meta["planned_for"]). Returns how many were moved."""
+    from app.core.db import platform_session
+    from app.models import Post
+
+    now = datetime.now(UTC)
+    n = 0
+    async with platform_session() as s:
+        posts = (await s.scalars(select(Post).where(
+            Post.status.in_(["scheduled", "approved"]), Post.scheduled_at > now, Post.scheduled_at <= now + window,
+        ))).all()
+        for p in posts:
+            p.meta = {**(p.meta or {}), "planned_for": p.scheduled_at.isoformat(), "brought_forward": "daily run"}
+            p.scheduled_at = now
+            n += 1
+        await s.commit()
+    return n
+
+
+async def after_user_tick(out: dict) -> datetime | None:
+    """A tick started by someone's action: keep going while that work leads to more jobs due right now (a written
+    post's media, publish now …). Future retries and waits are left for the daily run or the next visit."""
+    if not out.get("jobs"):
+        return None
+    at = await due_now()
+    if at is None:
+        return None
+    return datetime.now(UTC) if await book(None, "user") else None
+
+
+MAX_ROUNDS = 40
+
+
+async def daily_run(part: int, started_at: datetime | None = None) -> dict:
+    """One part (up to daily_run_minutes) of the once-a-day run: periodic tasks, queued jobs, today's posts.
+    Books the next part straight away while there is work left, up to daily_run_max_minutes in all."""
+    import asyncio
+
+    from app.services.jobs import tick_worker
+
+    st = get_settings()
+    t0 = datetime.now(UTC)
+    first = started_at or t0
+    end = t0 + timedelta(minutes=st.daily_run_minutes)
+    hard_end = first + timedelta(minutes=st.daily_run_max_minutes)
+    worker = tick_worker()
+    totals = {"part": part, "periodic": [], "jobs": 0, "brought_forward": 0, "rounds": 0}
+    mode = "daily" if part == 1 else "due"
+    while True:
+        left = (min(end, hard_end) - datetime.now(UTC)).total_seconds()
+        if left < 20:
+            break
+        if totals["rounds"] >= MAX_ROUNDS:
+            break  # something keeps re-queuing itself: stop rather than keep the database awake
+        out = await worker.tick(min(left - 10, 600), periodic=mode)
+        mode = "due"  # later rounds: only the every-minute tasks again (the post dispatcher)
+        totals["rounds"] += 1
+        totals["periodic"] += [p for p in out.get("periodic", []) if p not in totals["periodic"]]
+        totals["jobs"] += out.get("jobs", 0)
+        moved = await bring_forward()
+        totals["brought_forward"] += moved
+        if out.get("jobs") or moved:
+            continue
+        nxt = await due_now(slack=min(end, hard_end) - datetime.now(UTC))  # e.g. a post spaced 20 min after another
+        if nxt is None:
+            break
+        wait = (nxt - datetime.now(UTC)).total_seconds()
+        if wait <= 0:
+            break  # due yet nothing could run it (held back): don't spin; the next visit or day picks it up
+        await asyncio.sleep(min(wait + 1, max(0.0, left - 15)))
+    totals["seconds"] = round((datetime.now(UTC) - t0).total_seconds(), 1)
+    more = await due_now(slack=hard_end - datetime.now(UTC)) if datetime.now(UTC) < hard_end - timedelta(minutes=1) else None
+    if more is not None and ((more <= datetime.now(UTC) and not totals["jobs"]) or totals["rounds"] >= MAX_ROUNDS):
+        more = None  # stuck, not waiting: no continuation
+    if more is not None and await book(max(more, datetime.now(UTC)), f"daily-{part + 1}-{int(first.timestamp())}"):
+        totals["continues_at"] = max(more, datetime.now(UTC)).isoformat()
+    return totals
