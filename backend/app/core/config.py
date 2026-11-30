@@ -109,7 +109,12 @@ class Settings(BaseSettings):
     # WAKE_MODE (cloud): "daily" = the app wakes on its own once a day (the Cloud Scheduler run), does everything due
     # (plans and writes posts, publishes everything planned for the next 24 hours, syncs inbox and metrics) and then
     # sleeps; otherwise it runs only while someone uses it. "exact" = hourly ticks plus a wake-up at each post's time.
+    # "manual" = like daily, but the daily Cloud Scheduler job is paused: nothing runs unless someone uses the app.
     wake_mode: str = "exact"
+    # daily/manual: housekeeping (cleanup of old webhook deliveries and temp files, AI model / price list refresh)
+    # is off unless this is true. Turned off, not removed.
+    cloud_housekeeping: bool = False
+    daily_run_time: str = "10:07"  # HH:MM local (org time zone): when the daily run happens; every post is planned for it
     daily_run_minutes: int = 25  # one daily-run request (Cloud Scheduler / Cloud Tasks allow 30 minutes)
     daily_run_max_minutes: int = 120  # the whole daily run, continuations included
     tasks_queue: str = ""  # Cloud Tasks queue for exact-time wake-ups (cloud); empty = regular ticks only
@@ -129,7 +134,8 @@ class Settings(BaseSettings):
 
     @property
     def daily(self) -> bool:
-        return self.wake_mode == "daily"
+        """Daily or manual: no exact-time wake-ups, no hourly ticks (see WAKE_MODE)."""
+        return self.wake_mode in ("daily", "manual")
 
     @property
     def cloud(self) -> bool:

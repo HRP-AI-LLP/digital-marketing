@@ -231,6 +231,10 @@ async def daily_run(part: int, started_at: datetime | None = None) -> dict:
     hard_end = first + timedelta(minutes=st.daily_run_max_minutes)
     worker = tick_worker()
     totals = {"part": part, "periodic": [], "jobs": 0, "brought_forward": 0, "rounds": 0}
+    if part == 1:
+        from app.services import scheduler
+
+        totals["aligned"] = await scheduler.realign_to_daily()  # every platform's posts at the daily run time
     mode = "daily" if part == 1 else "due"
     while True:
         left = (min(end, hard_end) - datetime.now(UTC)).total_seconds()

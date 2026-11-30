@@ -28,7 +28,19 @@ Neon bills compute for every hour a database is awake ($0.106 per CU-hour), so t
 - Each database is fixed at **0.25 CU** (minimum and maximum) and sleeps after 2–5 idle minutes. Upgrading to Launch
   raises the maximum to 8 CU: set it back in Neon → project → Branches → main → compute → Edit.
 - Restore window (history) is 1 hour; there are no backup runs in the cloud.
-- One automatic run a day; posts planned for later that day go out in that run (their planned time is kept on the post).
+- One automatic run a day, and everything happens in it: every post on every platform, blogs, greetings and research
+  are planned for the daily run time (DAILY_RUN_TIME, taken from the TICK schedule; a second post the same day on one
+  account goes a minute later). Schedules keep their days and post counts; their times are replaced. Planned times
+  are kept on the post (`meta.planned_for`).
+- Switches (GitHub variables; the features stay in the code, they're just off):
+  - `UAT_WAKE_MODE` / `PROD_WAKE_MODE`: `daily` (default), `manual` (no automatic run at all: the scheduler job is
+    paused), or `exact` (hourly ticks plus a wake-up at each post's time).
+  - `CLOUD_HOUSEKEEPING=true`: cleanup of old webhook deliveries and temp files, AI model and price list refresh.
+  - `CLOUD_NIGHTLY_BACKUP=true`: the nightly backup to R2.
+- Public pages (short links, link-in-bio, follow pages and their images) are kept in Cloudflare's cache for a day
+  (`PUBLIC_CACHE_SECONDS` in `frontend/wrangler.jsonc`), so visitors and link-preview bots don't wake the database;
+  the app's own files are served without running the Worker at all. The health check doesn't touch the database
+  unless asked (`?deep=1`, used by the deploy).
 - Links in posts are the direct page links with UTM tags, so a click on a post never wakes the database.
 - The app stops all background refreshing after 3 idle minutes or when its tab is hidden, and refreshes once when you
   come back.

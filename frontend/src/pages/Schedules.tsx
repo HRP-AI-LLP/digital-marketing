@@ -303,6 +303,20 @@ const TABS = [
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
+/** Daily wake mode: the times below decide the day only; everything goes out together at the daily run. */
+function DailyRunNote() {
+  const meta = useMeta();
+  const t = meta.data?.daily_run_time;
+  if (!t) return null;
+  return (
+    <div className="mb-4"><Alert tone="info">
+      To keep costs down, the studio wakes once a day at {t} ({tzLabel(meta.data?.timezone ?? "Asia/Kolkata")}) and plans,
+      writes and publishes everything then, on every platform. A schedule's days and number of posts still apply; its
+      times are replaced by {t}.
+    </Alert></div>
+  );
+}
+
 export default function Schedules() {
   const { tab: raw } = useParams();
   const nav = useNavigate();
@@ -313,6 +327,7 @@ export default function Schedules() {
       <div>
         <PageHeader title="Posting schedules" description={tab === "best-times" ? "When each account gets the most engagement, learned from your own results." : "Share your best timeless posts again, freshly worded."} />
         {tabs}
+        <DailyRunNote />
         {tab === "best-times" ? <BestTimesPanel /> : <EvergreenPanel />}
       </div>
     );
@@ -347,6 +362,7 @@ function ScheduleList({ tabs }: { tabs: ReactNode }) {
         action={canManage && <Button onClick={() => setEditing("new")} disabled={!accountList.length}><Plus size={16} /> New schedule</Button>}
       />
       {tabs}
+      <DailyRunNote />
       {accounts.error && (
         <div className="mb-4"><Alert>Couldn't load social accounts: {(accounts.error as Error).message}</Alert></div>
       )}

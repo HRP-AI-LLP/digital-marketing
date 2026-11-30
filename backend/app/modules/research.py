@@ -180,6 +180,7 @@ async def schedule_greetings(org_id: uuid.UUID, at: datetime | None = None) -> l
             if o.category == "season" or o.date.isoformat() in blackout:
                 continue
             when = datetime.combine(o.date, post_at_time, tzinfo=tz).astimezone(UTC)
+            when = scheduler.align_daily(when, tz)  # daily wake mode: greetings go out in that day's run
             if when <= at or when - at > ahead:
                 continue
             for acc in accounts:

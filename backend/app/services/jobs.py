@@ -219,14 +219,14 @@ def cloud_skip() -> set[str]:
     from app.core.config import get_settings
 
     st = get_settings()
-    skip = set() if st.cloud_nightly_backup and not st.daily else {"backups.daily"}
-    if st.daily:
-        skip |= DAILY_MODE_SKIP
+    skip = set() if st.cloud_nightly_backup else {"backups.daily"}
+    if st.daily and not st.cloud_housekeeping:
+        skip |= HOUSEKEEPING
     return skip
 
 
-# housekeeping that WAKE_MODE=daily never runs on its own
-DAILY_MODE_SKIP = {"backups.daily", "webhooks_cleanup", "media.tmp_cleanup", "ai_model_lists_refresh", "ai_price_list_refresh"}
+# housekeeping that WAKE_MODE=daily/manual leaves off unless CLOUD_HOUSEKEEPING=true (the code stays; it just doesn't run)
+HOUSEKEEPING = {"webhooks_cleanup", "media.tmp_cleanup", "ai_model_lists_refresh", "ai_price_list_refresh"}
 
 
 async def _run_periodic_if_due(name: str, seconds: int, fn, now: datetime, slack: float = 5) -> bool:

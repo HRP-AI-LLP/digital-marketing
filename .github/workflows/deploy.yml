@@ -48,10 +48,13 @@ jobs:
             WAKE="${{ vars.PROD_WAKE_MODE || 'daily' }}"; TICK="${{ vars.PROD_TICK_CRON || '' }}"; GAP="${{ vars.PROD_TICK_GAP || '' }}"
           else HOST=uat-dm.hrpai.in; MIN=0; MAX=3; APP_ENV=uat
             WAKE="${{ vars.UAT_WAKE_MODE || 'daily' }}"; TICK="${{ vars.UAT_TICK_CRON || '' }}"; GAP="${{ vars.UAT_TICK_GAP || '' }}"; fi
-          if [ "$WAKE" = daily ]; then TICK=${TICK:-"7 10 * * *"}; GAP=${GAP:-1500}; EVERY=1440
+          # manual: no automatic run at all (the daily scheduler job is paused); the app works only while you use it
+          if [ "$WAKE" = daily ] || [ "$WAKE" = manual ]; then TICK=${TICK:-"7 10 * * *"}; GAP=${GAP:-1500}; EVERY=1440
           else TICK=${TICK:-"7 7-23 * * *"}; GAP=${GAP:-480}; EVERY=60; fi
+          # the daily run's time as HH:MM (every post is planned for it): from TICK's minute and hour fields
+          DRT=$(set -f; set -- $TICK; [[ "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]] && printf '%02d:%02d' "$2" "$1" || echo 10:07)
           { echo "HOST=$HOST"; echo "APP_URL=https://$HOST"; echo "MIN=$MIN"; echo "MAX=$MAX"; echo "APP_ENV=$APP_ENV"
-            echo "TICK=$TICK"; echo "GAP=$GAP"; echo "EVERY=$EVERY"; echo "WAKE=$WAKE"
+            echo "TICK=$TICK"; echo "GAP=$GAP"; echo "EVERY=$EVERY"; echo "WAKE=$WAKE"; echo "DRT=$DRT"
             echo "SVC=dm-api-$ENV_NAME"; echo "S=dm-$ENV_NAME"; echo "BUCKET=dm-$ENV_NAME-media"; } >> "$GITHUB_ENV"
 
       - name: Read deploy-time secrets from Secret Manager
@@ -73,6 +76,10 @@ jobs:
         run: |
           docker run --rm -e MIGRATION_DATABASE_URL -e DATABASE_URL="$MIGRATION_DATABASE_URL" "$IMAGE" alembic upgrade head
           docker run --rm -e MIGRATION_DATABASE_URL -e DATABASE_URL="$APP_DATABASE_URL" "$IMAGE" python -m app.cli ensure-app-role
+          if [ "$WAKE" != exact ]; then  # every platform's future posts at the daily run time ($DRT)
+            docker run --rm -e DATABASE_URL="$APP_DATABASE_URL" -e WAKE_MODE="$WAKE" \
+              -e DAILY_RUN_TIME="$DRT" -e DB_NULL_POOL=true "$IMAGE" python -m app.cli align-daily || echo "align-daily skipped"
+          fi
 
       - name: Deploy the API to Cloud Run (no traffic yet)
         env:
@@ -89,7 +96,7 @@ jobs:
             --allow-unauthenticated --ingress all --port 8080 \
             --cpu 2 --memory 4Gi --concurrency 20 --min-instances "$MIN" --max-instances "$MAX" \
             --cpu-boost --timeout 3600 --execution-environment gen2 \
-            --set-env-vars "^##^DEPLOY_MODE=cloud##ENVIRONMENT=$APP_ENV##PUBLIC_BASE_URL=$APP_URL##APP_URL=$APP_URL##CORS_ORIGINS=$APP_URL##OAUTH_HTTPS_PROVIDERS=*##STORAGE_DIR=/tmp/storage##S3_ENDPOINT=$R2_ENDPOINT##S3_BUCKET=$BUCKET##S3_REGION=auto##PLATFORM_ADMIN_EMAIL=$PLATFORM_ADMIN_EMAIL##DB_NULL_POOL=true##BOOTSTRAP_ORG=false##TASKS_QUEUE=dm-tick-$ENV_NAME##TICK_EVERY_MINUTES=$EVERY##TICK_MAX_GAP_MINUTES=$GAP##WAKE_MODE=$WAKE##GCP_PROJECT=$PROJECT##GCP_REGION=$REGION##TZ=Asia/Kolkata" \
+            --set-env-vars "^##^DEPLOY_MODE=cloud##ENVIRONMENT=$APP_ENV##PUBLIC_BASE_URL=$APP_URL##APP_URL=$APP_URL##CORS_ORIGINS=$APP_URL##OAUTH_HTTPS_PROVIDERS=*##STORAGE_DIR=/tmp/storage##S3_ENDPOINT=$R2_ENDPOINT##S3_BUCKET=$BUCKET##S3_REGION=auto##PLATFORM_ADMIN_EMAIL=$PLATFORM_ADMIN_EMAIL##DB_NULL_POOL=true##BOOTSTRAP_ORG=false##TASKS_QUEUE=dm-tick-$ENV_NAME##TICK_EVERY_MINUTES=$EVERY##TICK_MAX_GAP_MINUTES=$GAP##WAKE_MODE=$WAKE##DAILY_RUN_TIME=$DRT##CLOUD_HOUSEKEEPING=${{ vars.CLOUD_HOUSEKEEPING || 'false' }}##CLOUD_NIGHTLY_BACKUP=${{ vars.CLOUD_NIGHTLY_BACKUP || 'false' }}##GCP_PROJECT=$PROJECT##GCP_REGION=$REGION##TZ=Asia/Kolkata" \
             --set-secrets "DATABASE_URL=$S-database-url:latest,SECRET_KEY=$S-secret-key:latest,ENCRYPTION_KEY=$S-encryption-key:latest,ORIGIN_VERIFY_SECRET=$S-origin-verify-secret:latest,CRON_SECRET=$S-cron-secret:latest,S3_ACCESS_KEY_ID=$S-r2-access-key-id:latest,S3_SECRET_ACCESS_KEY=$S-r2-secret-access-key:latest,PLATFORM_ADMIN_PASSWORD=$S-admin-password:latest,MIGRATION_DATABASE_URL=$S-migrator-url:latest" \
             $TRAFFIC_FLAGS
           if [ -n "$TRAFFIC_FLAGS" ]; then
@@ -102,7 +109,7 @@ jobs:
       - name: Smoke test the new revision
         run: |
           for i in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "$RC_URL/api/v1/health") && [ "$code" = 200 ] && break
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$RC_URL/api/v1/health?deep=1") && [ "$code" = 200 ] && break
             sleep 10
           done
           [ "$code" = 200 ] || { echo "health check failed ($code)"; exit 1; }
@@ -118,14 +125,20 @@ jobs:
           SCHED="$TICK"
           ARGS=(--location "$REGION" --schedule "$SCHED" --time-zone "Asia/Kolkata" --uri "$API_URL/api/v1/internal/tick"
                 --http-method POST --attempt-deadline 30m --max-retry-attempts 0)
-          HDRS="X-Cron-Secret=$CRON_SECRET,X-Origin-Verify=$OV,X-Wake=$([ "$WAKE" = daily ] && echo daily || echo tick)"
+          HDRS="X-Cron-Secret=$CRON_SECRET,X-Origin-Verify=$OV,X-Wake=$([ "$WAKE" = exact ] && echo tick || echo daily)"
           if gcloud scheduler jobs describe "$JOB" --location "$REGION" >/dev/null 2>&1; then
             gcloud scheduler jobs update http "$JOB" "${ARGS[@]}" --update-headers "$HDRS" >/dev/null
           else
             gcloud scheduler jobs create http "$JOB" "${ARGS[@]}" --headers "$HDRS" >/dev/null
           fi
-          echo "Scheduler $JOB: $SCHED ($WAKE) -> $API_URL/api/v1/internal/tick"
-          if [ "$WAKE" = daily ]; then
+          if [ "$WAKE" = manual ]; then
+            gcloud scheduler jobs pause "$JOB" --location "$REGION" >/dev/null 2>&1 || true
+            echo "Scheduler $JOB: paused (WAKE_MODE=manual: nothing runs unless you use the app)"
+          else
+            gcloud scheduler jobs resume "$JOB" --location "$REGION" >/dev/null 2>&1 || true
+            echo "Scheduler $JOB: $SCHED ($WAKE) -> $API_URL/api/v1/internal/tick"
+          fi
+          if [ "$WAKE" != exact ]; then
             # drop exact-time wake-ups booked before the switch (they would be ignored anyway, but still start Cloud Run)
             gcloud tasks queues purge "dm-tick-$ENV_NAME" --location "$REGION" --quiet >/dev/null 2>&1 \
               && echo "Cleared earlier wake-ups in dm-tick-$ENV_NAME" || echo "Couldn't clear dm-tick-$ENV_NAME (fine: they're ignored)"
@@ -147,7 +160,7 @@ jobs:
       - name: End-to-end check through the public URL
         run: |
           for i in $(seq 1 20); do
-            hdrs=$(curl -s -o /tmp/body -D - --max-time 20 "https://$HOST/api/v1/health" || true)
+            hdrs=$(curl -s -o /tmp/body -D - --max-time 20 "https://$HOST/api/v1/health?deep=1" || true)
             code=$(printf '%s' "$hdrs" | awk 'toupper($1) ~ /^HTTP/ {c=$2} END {print c}')
             if [ "$code" = 200 ] && grep -q '"ok"' /tmp/body; then echo "healthy: https://$HOST"; exit 0; fi
             if printf '%s' "$hdrs" | grep -qi '^cf-mitigated: challenge'; then echo "edge reachable (bot challenge for CI)"; exit 0; fi

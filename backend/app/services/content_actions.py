@@ -52,7 +52,16 @@ def _actor(user, via: str) -> str:
 
 
 async def _good_time(session: AsyncSession, post: Post, now: datetime) -> datetime:
-    """The earliest of the best few posting hours in the next 3 days for this account (never fails)."""
+    """The earliest of the best few posting hours in the next 3 days for this account (never fails).
+    Daily wake mode: the next daily run (today's if it hasn't happened yet)."""
+    from app.services import scheduler
+
+    if scheduler.daily_time() is not None:
+        from app.models import Organization
+        from app.services.content import org_tz
+
+        zone = org_tz(await session.get(Organization, post.organization_id))
+        return scheduler.align_daily(now, zone, now, next_run=True)
     try:
         from app.models import Organization, SocialAccount
         from app.services import best_time

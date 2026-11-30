@@ -114,6 +114,10 @@ def main(argv: list[str]) -> None:
         asyncio.run(app_role(argv[1]))
     elif cmd == "ensure-app-role":
         asyncio.run(ensure_app_role())
+    elif cmd == "align-daily":  # WAKE_MODE=daily/manual: move every future post to the daily run time of its day
+        from app.services import scheduler
+
+        print(f"{asyncio.run(scheduler.realign_to_daily())} posts moved to the daily run time")
     elif cmd == "check":
         asyncio.run(check())
     elif cmd == "set-secret" and len(argv) == 2:

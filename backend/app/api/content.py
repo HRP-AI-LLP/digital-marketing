@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, func, or_, select
 
+from app.core.config import get_settings
 from app.core.deps import Context, require
 from app.models import (
     BrandProfile,
@@ -92,6 +93,8 @@ async def meta(ctx: Context = Depends(require("content.view"))):
         "statuses": svc.STATUSES,
         "modes": svc.MODES,
         "timezone": ctx.org.timezone if ctx.org else "Asia/Kolkata",
+        # daily wake mode: every post, blog and task goes out at this local time (None: each post at its own time)
+        "daily_run_time": get_settings().daily_run_time if get_settings().daily else None,
     }
 
 

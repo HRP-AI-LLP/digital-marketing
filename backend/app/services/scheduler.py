@@ -64,6 +64,67 @@ def parse_hhmm(v: str) -> time | None:
     return None
 
 
+# ------------------------------------------------------------------ daily wake mode: one time for everything
+def daily_time() -> time | None:
+    """WAKE_MODE=daily/manual: the daily run's local time (DAILY_RUN_TIME); None otherwise."""
+    from app.core.config import get_settings
+
+    st = get_settings()
+    return (parse_hhmm(st.daily_run_time) or time(10, 7)) if st.daily else None
+
+
+def align_daily(at: datetime | None, tz: ZoneInfo, now: datetime | None = None, k: int = 0,
+                next_run: bool = False) -> datetime | None:
+    """In daily mode every post, blog and task is planned for the daily run: the run time on `at`'s day (+k minutes
+    for the k-th item of that day on one account). Never before `now`: next_run=True moves a time already past to the
+    next day's run, otherwise it becomes `now` (it goes out in the run that's happening). Unchanged otherwise."""
+    t = daily_time()
+    if at is None or t is None:
+        return at
+    now = now or datetime.now(UTC)
+    out = (datetime.combine(at.astimezone(tz).date(), t, tzinfo=tz) + timedelta(minutes=k)).astimezone(UTC)
+    if out < now:
+        if not next_run:
+            return now
+        while out < now:
+            out += timedelta(days=1)
+    return out
+
+
+async def realign_to_daily(now: datetime | None = None) -> int:
+    """Daily mode: move every future post (planned, draft, approved, scheduled) to the daily run time of its day, so all
+    platforms post at the same time. The planned time is kept in meta["planned_for"]. Returns how many moved."""
+    from app.core.db import platform_session
+    from app.services.content import org_tz
+
+    if daily_time() is None:
+        return 0
+    now = now or datetime.now(UTC)
+    moved = 0
+    async with platform_session() as s:
+        zones = {o.id: org_tz(o) for o in (await s.scalars(select(Organization))).all()}
+        posts = (await s.scalars(select(Post).where(
+            Post.status.in_(["planned", "draft", "approved", "scheduled", "needs_review"]), Post.scheduled_at > now,
+        ).order_by(Post.scheduled_at, Post.created_at))).all()
+        nth: dict[tuple, int] = {}
+        for p in posts:
+            tz = zones.get(p.organization_id) or ZoneInfo("Asia/Kolkata")
+            key = (p.social_account_id or p.platform, p.scheduled_at.astimezone(tz).date())
+            k = nth.get(key, 0)
+            nth[key] = k + 1
+            at = align_daily(p.scheduled_at, tz, now, k=k)
+            if at is None or abs((at - p.scheduled_at).total_seconds()) < 30:
+                continue
+            meta = dict(p.meta or {})
+            meta.setdefault("planned_for", p.scheduled_at.isoformat())
+            p.meta, p.scheduled_at = meta, at
+            moved += 1
+        await s.commit()
+    if moved:
+        log.info("daily mode: %d posts moved to the daily run time", moved)
+    return moved
+
+
 def is_best(schedule: Schedule) -> bool:
     return (getattr(schedule, "time_mode", None) or "fixed") == "best"
 
@@ -98,10 +159,15 @@ def slot_times(schedule: Schedule, tz: ZoneInfo, start: datetime, end: datetime,
     out: list[datetime] = []
     d: date = start.astimezone(tz).date() - timedelta(days=1)
     last = end.astimezone(tz).date() + timedelta(days=1)
+    run_at = daily_time()  # daily mode: all of a day's slots at the daily run time, a minute apart
     while d <= last:
         on_cycle = anchor is None or (d - anchor).days % every == 0
         if on_cycle and d.weekday() in days and d.isoformat() not in blackout:
-            for t in (by_weekday[d.weekday()] if best_mode else times):
+            day_times = by_weekday[d.weekday()] if best_mode else times
+            if run_at is not None:
+                base = datetime.combine(d, run_at)
+                day_times = [(base + timedelta(minutes=k)).time() for k in range(len(day_times))]
+            for t in day_times:
                 local = datetime.combine(d, t, tzinfo=tz)
                 utc = local.astimezone(UTC)
                 if start < utc <= end:

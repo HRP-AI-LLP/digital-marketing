@@ -183,7 +183,10 @@ async def internal_tick(request: Request):
 
 
 @app.get(f"{API_PREFIX}/health", tags=["health"])
-async def health():
+async def health(deep: bool = False):
+    """Liveness. ?deep=1 also checks the database (the deploy does); a plain check never wakes it (cloud)."""
+    if settings.cloud and not deep:
+        return {"status": "ok", "database": "not checked", "version": app.version}
     async with SessionLocal() as s:
         await s.execute(text("SELECT 1"))
     return {"status": "ok", "database": "ok", "version": app.version}

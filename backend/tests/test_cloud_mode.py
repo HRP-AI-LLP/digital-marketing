@@ -32,7 +32,10 @@ async def cloud():
 
 
 async def test_origin_guard(client, cloud):
-    assert (await client.get("/health")).status_code == 200  # open for uptime checks
+    r = await client.get("/health")  # open for uptime checks, and doesn't wake the database
+    assert r.status_code == 200 and r.json()["database"] == "not checked"
+    r = await client.get("/health?deep=1")  # the deploy's check
+    assert r.status_code == 200 and r.json()["database"] == "ok"
     assert (await client.get("/auth/me")).status_code == 404  # straight to Cloud Run: refused
     r = await client.get("/auth/me", headers={"x-origin-verify": "ov-secret"})
     assert r.status_code == 401  # through the Worker: normal API (needs sign-in)
@@ -396,12 +399,13 @@ async def test_daily_wake_mode(client, cloud, monkeypatch):
         r = await client.post("/internal/tick", headers={**h, "x-wake": "daily"})
         assert r.status_code == 200, r.text
         out = r.json()
-        assert out["part"] == 1 and "test_daily" in out["periodic"] and out["brought_forward"] == 1 and ran == ["p"]
+        assert out["part"] == 1 and "test_daily" in out["periodic"] and ran == ["p"]
+        assert out["aligned"] + out["brought_forward"] >= 1  # tonight's post: to the run time, then out in this run
         assert str(later.id) in published and str(next_week.id) not in published
         async with platform_session() as s:
             p = await s.get(Post, later.id)
             assert p.meta["planned_for"] and p.scheduled_at <= datetime.now(UTC)
-            assert (await s.get(Post, next_week.id)).scheduled_at > datetime.now(UTC) + timedelta(days=2)
+            assert (await s.get(Post, next_week.id)).scheduled_at > datetime.now(UTC) + timedelta(days=1)
         # a continuation part: no forced routine tasks
         r = await client.post("/internal/tick", headers={**h, "x-wake": f"daily-2-{int(datetime.now(UTC).timestamp())}"})
         assert r.json()["part"] == 2 and ran == ["p"]
@@ -409,9 +413,65 @@ async def test_daily_wake_mode(client, cloud, monkeypatch):
 
         # requests that schedule a post book nothing; posts get direct links (no click wakes the database)
         assert links.get_settings().daily
-        assert {"backups.daily", "webhooks_cleanup", "media.tmp_cleanup"} <= jobs.cloud_skip()  # no housekeeping
+        assert {"backups.daily", "webhooks_cleanup", "media.tmp_cleanup", "ai_price_list_refresh"} <= jobs.cloud_skip()
+        cloud.cloud_housekeeping = True  # switched back on: housekeeping runs again (backups stay off)
+        assert "webhooks_cleanup" not in jobs.cloud_skip() and "backups.daily" in jobs.cloud_skip()
+        cloud.cloud_housekeeping = False
+        cloud.wake_mode = "manual"  # manual is daily without the scheduler job: same quiet behaviour
+        assert cloud.daily and await wake.plan() is None
     finally:
         cloud.wake_mode, cloud.tasks_queue, cloud.daily_run_minutes = old
         async with platform_session() as s:
             await s.execute(update(Job).where(Job.status == "queued").values(status="cancelled"))
             await s.commit()
+
+
+async def test_daily_mode_puts_every_post_at_the_run_time(client, cloud):
+    """Daily mode: schedule slots (fixed or best time) and existing posts on every platform move to the daily run
+    time of their day (a minute apart for a second post the same day on one account)."""
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from app.models import Post
+    from app.services import scheduler
+
+    tz = ZoneInfo("Asia/Kolkata")
+    old = (cloud.wake_mode, cloud.daily_run_time)
+    cloud.wake_mode, cloud.daily_run_time = "daily", "10:07"
+    try:
+        sched = SimpleNamespace(days_of_week=[0, 1, 2, 3, 4, 5, 6], times=["09:00", "18:30"], time_mode="fixed",
+                                interval_days=1, interval_start=None, created_at=None, posts_per_day=1)
+        start = datetime(2026, 12, 1, 0, 0, tzinfo=tz).astimezone(UTC)
+        slots = scheduler.slot_times(sched, tz, start, start + timedelta(days=1))
+        assert [s.astimezone(tz).strftime("%H:%M") for s in slots] == ["10:07", "10:08"]
+        best = SimpleNamespace(**{**sched.__dict__, "time_mode": "best", "posts_per_day": 1})
+        assert {s.astimezone(tz).strftime("%H:%M") for s in scheduler.slot_times(best, tz, start, start + timedelta(days=2))} == {"10:07"}
+
+        now = datetime.now(UTC)
+        assert scheduler.align_daily(now - timedelta(days=1), tz, now) == now  # past: goes out in the current run
+        nxt = scheduler.align_daily(now, tz, now, next_run=True)
+        assert nxt >= now and nxt.astimezone(tz).strftime("%H:%M") == "10:07"
+
+        cloud.deploy_mode = "local"
+        o = await new_org(client)
+        cloud.deploy_mode = "cloud"
+        x, li = await mk_account(o["id"], "x"), await mk_account(o["id"], "linkedin")
+        day = (now + timedelta(days=3)).astimezone(tz).date()
+        at = lambda hh, mm: datetime.combine(day, datetime.min.time().replace(hour=hh, minute=mm), tzinfo=tz).astimezone(UTC)  # noqa: E731
+        async with platform_session() as s:
+            ps = [Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=a.id, platform=a.platform, status=st,
+                       mode="full_auto", post_type="text", text="t", hashtags=[], media_ids=[], qa={}, meta={}, scheduled_at=t)
+                  for a, st, t in [(x, "scheduled", at(9, 0)), (x, "planned", at(19, 30)), (li, "scheduled", at(13, 0))]]
+            s.add_all(ps)
+            await s.commit()
+        assert await scheduler.realign_to_daily() >= 3
+        async with platform_session() as s:
+            got = [(await s.get(Post, p.id)) for p in ps]
+        assert [g.scheduled_at.astimezone(tz).strftime("%H:%M") for g in got] == ["10:07", "10:08", "10:07"]
+        assert got[1].meta["planned_for"]
+        assert await scheduler.realign_to_daily() == 0  # already aligned
+
+        cloud.wake_mode = "exact"
+        assert scheduler.daily_time() is None and scheduler.align_daily(at(9, 0), tz) == at(9, 0)
+    finally:
+        cloud.wake_mode, cloud.daily_run_time = old

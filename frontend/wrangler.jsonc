@@ -9,21 +9,25 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": true
+    // Only these paths run the Worker; the app's own files are served straight from Cloudflare's assets (free,
+    // no Worker request). Their headers come from public/_headers.
+    "run_worker_first": ["/api/*", "/r/*", "/l/*", "/f/*"]
   },
   "observability": { "enabled": true },
-  "vars": { "API_ORIGIN": "http://127.0.0.1:8600" },
+  // PUBLIC_CACHE_SECONDS: short links, link-in-bio and follow pages (and their images) are kept in Cloudflare's cache
+  // this long, so visitors and link-preview bots don't wake the API and the database each time. 0 = off.
+  "vars": { "API_ORIGIN": "http://127.0.0.1:8600", "PUBLIC_CACHE_SECONDS": "86400" },
   "env": {
     "uat": {
       "name": "dm-frontend-uat",
       "routes": [{ "pattern": "uat-dm.hrpai.in", "custom_domain": true }],
       // set by the deploy workflow from the GitHub environment variable API_ORIGIN (the Cloud Run URL)
-      "vars": { "API_ORIGIN": "" }
+      "vars": { "API_ORIGIN": "", "PUBLIC_CACHE_SECONDS": "86400" }
     },
     "production": {
       "name": "dm-frontend-prod",
       "routes": [{ "pattern": "dm.hrpai.in", "custom_domain": true }],
-      "vars": { "API_ORIGIN": "" }
+      "vars": { "API_ORIGIN": "", "PUBLIC_CACHE_SECONDS": "86400" }
     }
   }
 }

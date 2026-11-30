@@ -16,6 +16,8 @@ export type PlatformMeta = {
 export type Meta = {
   platforms: PlatformMeta[]; post_types: Record<string, string>; needs_media: string[];
   statuses: Record<string, string>; modes: Record<string, string>; timezone: string;
+  /** Daily wake mode: every post goes out at this local time (HH:MM); null = each post at its own time. */
+  daily_run_time?: string | null;
 };
 export type AccountBrief = {
   id: string; platform: string; name: string; handle: string | null; status: string; avatar_url: string | null;
