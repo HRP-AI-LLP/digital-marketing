@@ -203,15 +203,20 @@ async def bring_forward(window: timedelta = timedelta(hours=23)) -> int:
     return n
 
 
+USER_WAIT = timedelta(minutes=20)  # work you started resumes by itself after a rate-limit wait up to this long
+
+
 async def after_user_tick(out: dict) -> datetime | None:
-    """A tick started by someone's action: keep going while that work leads to more jobs due right now (a written
-    post's media, publish now …). Future retries and waits are left for the daily run or the next visit."""
+    """A tick started by someone's action: keep going while that work leads to more jobs due now or within USER_WAIT
+    (a written post's media, publish now, a short AI rate-limit wait …). Longer waits are left for the daily run or
+    the next visit."""
     if not out.get("jobs"):
         return None
-    at = await due_now()
+    at = await due_now(slack=USER_WAIT)  # due now, or after a short wait (an AI rate limit resetting)
     if at is None:
         return None
-    return datetime.now(UTC) if await book(None, "user") else None
+    at = max(at, datetime.now(UTC))
+    return at if await book(at, "user") else None
 
 
 MAX_ROUNDS = 40

@@ -485,8 +485,23 @@ def plain(text: str | None, accent: bool = False) -> str | None:
     return t
 
 
+_BAD_CHARS = re.compile("[\x00\ud800-\udfff]")
+
+
+def clean_ai(value: Any) -> Any:
+    """Drop characters PostgreSQL can't store (NUL, lone surrogates) that models sometimes emit, at any depth."""
+    if isinstance(value, str):
+        return _BAD_CHARS.sub("", value)
+    if isinstance(value, list):
+        return [clean_ai(v) for v in value]
+    if isinstance(value, dict):
+        return {clean_ai(k) if isinstance(k, str) else k: clean_ai(v) for k, v in value.items()}
+    return value
+
+
 def normalize_draft(raw: Any, platform: str, post_type: str) -> dict:
     """Coerce model output into the draft shape. Raises ValueError when there is no usable text."""
+    raw = clean_ai(raw)
     if isinstance(raw, list) and raw and isinstance(raw[0], dict):
         raw = raw[0]
     if not isinstance(raw, dict):

@@ -383,3 +383,55 @@ async def test_pricing_rules():
     assert pricing.cost("openai_tts", {}, "tts-1", "tts", units=60).cost > 0
     assert pricing.cost("openai_images", {"prices": {"image": 0.05}}, "x", "image", units=2).cost == 0.1
     assert pricing.default_billing("groq") == "free" and pricing.default_billing("anthropic") == "paid"
+
+
+async def test_falls_through_to_every_connection(client, a, monkeypatch, no_discovery):
+    """A request too large for a model is retried smaller on that model; a key added without a default model still
+    takes part (with the catalog's suggestion); usage is recorded without touching the caller's session."""
+    from app.core.db import SessionLocal, set_tenant
+    from app.models import LlmUsage, Post
+    from app.services.llm import router
+
+    p1 = (await client.post("/integrations/providers", headers=auth(a), json={"provider": "groq", "name": "big-limit",
+          "secrets": {"api_key": "k1"}, "settings": {"default_model": "bad"}})).json()["id"]
+    p2 = (await client.post("/integrations/providers", headers=auth(a), json={"provider": "cerebras", "name": "no-model",
+          "secrets": {"api_key": "k2"}, "settings": {}})).json()["id"]
+    await client.put("/integrations/routes", headers=auth(a), json={"routes": {"write": [{"provider_id": p1, "model": "bad"}]}})
+    calls: list[tuple[str, int]] = []
+
+    async def fake_chat(conn, model, messages, max_tokens=1500, **kw):
+        groq = "groq" in (conn.base_url or "")
+        calls.append((model, max_tokens))
+        if groq and max_tokens > router.SMALLER:
+            raise llm.ProviderError("413: Request too large for model `bad` on tokens per minute (TPM): Limit 8000, "
+                                    "Requested 11023", 413)
+        if groq:
+            raise llm.ProviderError("500: upstream error", 500)
+        return llm.ChatResult('{"ok": true}', 5, 3, 10, model)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    org = a["organization"]["id"]
+    async with SessionLocal() as s:
+        set_tenant(s, org)
+        chain = await router.resolve_chain(s, "write")
+        names = [(c.name, m) for c, m in chain]
+        suggested = "bad"  # cerebras has no catalog suggestion: the first chat model it listed when added
+        assert ("no-model", suggested) in names  # a key without a chosen model still takes part
+        # the caller's unsaved (broken) work isn't flushed by the AI call
+        bad = Post(platform="x", status="planned")  # no organization: can't be saved
+        s.add(bad)
+        r = await router.complete(s, "write", "hi", max_tokens=9000)
+        assert r.model == suggested
+        s.expunge(bad)
+    assert calls[:2] == [("bad", 9000), ("bad", router.SMALLER)]  # retried smaller before moving on
+    st = (await client.get("/integrations/model-status", headers=auth(a))).json()["statuses"]
+    assert not any(x["model"] == "bad" and x["reason"] == "Rate limit reached" for x in st)
+    async with SessionLocal() as s:
+        set_tenant(s, org)
+        n = len((await s.scalars(select(LlmUsage).where(LlmUsage.model == suggested))).all())
+    assert n >= 1
+    assert health.too_large("400: max_tokens is too large: 9000. This model supports at most 8192 completion tokens")
+    assert not health.too_large("429: Rate limit reached ... Limit 8000, Used 6000, Requested 3000. Try again in 7s")
+    await client.put("/integrations/routes", headers=auth(a), json={"routes": {"write": []}})
+    for p in (p1, p2):
+        await client.delete(f"/integrations/providers/{p}", headers=auth(a))

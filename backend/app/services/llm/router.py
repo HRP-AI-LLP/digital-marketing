@@ -88,15 +88,38 @@ async def resolve_chain(session: AsyncSession, task: str, kind: str = "llm") -> 
             if cfg and cfg.enabled and step.get("model"):
                 chain.append((cfg, step["model"]))
     key = "embed_model" if task == "embed" else "default_model"
-    enabled = [c for c in cfgs.values() if c.enabled and (c.settings or {}).get(key)]
-    enabled.sort(key=lambda c: (BY_ID.get(c.provider).local if BY_ID.get(c.provider) else False, c.created_at))
+    enabled = [(c, m) for c in cfgs.values() if c.enabled and (m := model_for(c, key))]
+    enabled.sort(key=lambda cm: (BY_ID.get(cm[0].provider).local if BY_ID.get(cm[0].provider) else False, cm[0].created_at))
     if chain:
-        # After the task's own models, fall back to any other free or local connection, so a task keeps working
-        # when every model in its route is out of credits. Paid connections are only used when the route names them.
+        # After the task's own models, fall back to every other free or local connection (each with its default model,
+        # or the catalog's suggested one), so a task keeps working when every model in its route is out of credits or
+        # resting. Paid connections are only used when the route names them.
         used = {c.id for c, _ in chain}
-        spare = [(c, c.settings[key]) for c in enabled if c.id not in used and not _paid(c)]
+        spare = [(c, m) for c, m in enabled if c.id not in used and not _paid(c)]
         return chain + spare
-    return [(c, c.settings[key]) for c in enabled]
+    return enabled
+
+
+def model_for(cfg: ProviderConfig, key: str = "default_model") -> str | None:
+    """The connection's own model, or (text models) the first suggested model of its provider, so a key added
+    without choosing a model still takes part in the fallback."""
+    st = cfg.settings or {}
+    m = st.get(key)
+    if m or key != "default_model":
+        return m
+    spec = BY_ID.get(cfg.provider)
+    if spec is None or spec.kind != "llm":
+        return None
+    suggested = next((e for e in spec.examples if "embed" not in e.lower()), None)
+    if suggested:
+        return suggested
+    types = st.get("model_types") or {}
+    listed = [x for x in st.get("models") or [] if types.get(x, "chat") == "chat" and not SKIP_MODEL.search(x)]
+    return listed[0] if listed else None
+
+
+SKIP_MODEL = re.compile(r"embed|whisper|tts|guard|moderat|rerank|vision-only|audio|image|transcrib|speech", re.I)
+SMALLER = 4096  # answer size to retry with when a request is too large for a model
 
 
 def _paid(cfg: ProviderConfig) -> bool:
@@ -104,20 +127,50 @@ def _paid(cfg: ProviderConfig) -> bool:
     return bool(spec and not spec.local and (spec.free or "").lower().startswith("paid"))
 
 
-def _log(session: AsyncSession, cfg: ProviderConfig, model: str, task: str, kind: str, *, tin=0, tout=0, units=0,
-         ok=True, error=None, latency=0) -> None:
+def _usage(cfg: ProviderConfig, model: str, task: str, kind: str, *, tin=0, tout=0, units=0, ok=True, error=None,
+           latency=0) -> LlmUsage:
     c = pricing.cost(cfg.provider, cfg.settings or {}, model, kind, tin, tout, units)
-    session.add(LlmUsage(
-        organization_id=cfg.organization_id, provider_id=cfg.id, provider=cfg.provider, model=model, task=task,
+    return LlmUsage(
+        organization_id=cfg.organization_id, provider_id=cfg.id, provider=cfg.provider, model=model[:160], task=task[:40],
         kind=kind, input_tokens=tin, output_tokens=tout, units=units,
         cost_usd=c.cost if ok else 0, ok=ok, error=error, latency_ms=latency,
-    ))
+    )
+
+
+def _log(session: AsyncSession, cfg: ProviderConfig, model: str, task: str, kind: str, **kw) -> None:
+    """Record usage in the caller's session (saved with the caller's own work)."""
+    session.add(_usage(cfg, model, task, kind, **kw))
+
+
+async def _log_now(cfg: ProviderConfig, model: str, task: str, kind: str, **kw) -> None:
+    """Record usage in its own transaction. Never flushes the caller's session, so a problem saving the caller's
+    work surfaces where the caller saves it (with its real error), not inside an AI call it may choose to ignore."""
+    from app.core.db import SessionLocal, set_tenant
+
+    try:
+        async with SessionLocal() as s:
+            set_tenant(s, cfg.organization_id)
+            s.add(_usage(cfg, model, task, kind, **kw))
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - usage records are best effort
+        import logging
+
+        logging.getLogger("llm").warning("couldn't record AI usage: %s", e)
 
 
 async def complete(
     session: AsyncSession, task: str, prompt: str | None = None, *, messages: list[dict] | None = None,
     system: str | None = None, json_mode: bool = False, temperature: float = 0.7, max_tokens: int = 1500,
 ) -> LlmResult:
+    # The router's own lookups must not save the caller's unsaved work (autoflush): a problem with that work should
+    # surface where the caller saves it, with its real error, not inside an AI call the caller may treat as optional.
+    with session.no_autoflush:
+        return await _complete(session, task, prompt, messages=messages, system=system, json_mode=json_mode,
+                               temperature=temperature, max_tokens=max_tokens)
+
+
+async def _complete(session: AsyncSession, task: str, prompt: str | None, *, messages: list[dict] | None,
+                    system: str | None, json_mode: bool, temperature: float, max_tokens: int) -> LlmResult:
     chain = await resolve_chain(session, task)
     if not chain:
         raise NoProviderError(
@@ -132,19 +185,26 @@ async def complete(
             waits.append(None)
             continue
         try:
-            r = await keys.with_keys(cfg, lambda: llm.chat(conn_from(cfg), model, msgs, system=system, json_mode=json_mode,
-                                                           temperature=temperature, max_tokens=max_tokens))
+            try:
+                r = await keys.with_keys(cfg, lambda: llm.chat(conn_from(cfg), model, msgs, system=system,
+                                                               json_mode=json_mode, temperature=temperature,
+                                                               max_tokens=max_tokens))
+            except Exception as e:  # noqa: BLE001
+                if max_tokens <= SMALLER or not health.too_large(health.describe(e)):
+                    raise
+                # bigger than this model / free plan allows: ask the same model for a shorter answer before moving on
+                r = await keys.with_keys(cfg, lambda: llm.chat(conn_from(cfg), model, msgs, system=system,
+                                                               json_mode=json_mode, temperature=temperature,
+                                                               max_tokens=SMALLER))
         except Exception as e:  # noqa: BLE001 - try the next model in the chain
-            _log(session, cfg, model, task, "chat", ok=False, error=health.describe(e)[:1000])
+            await _log_now(cfg, model, task, "chat", ok=False, error=health.describe(e)[:1000])
             v = await health.record_failure(cfg, model, e)
             errors.append(f"{cfg.name} ({model}): {_short(e, v)}")
             waits.append(v.seconds if v.state == "cooldown" else None)
             continue
-        _log(session, cfg, model, task, "chat", tin=r.input_tokens, tout=r.output_tokens, latency=r.latency_ms)
-        await session.flush()
+        await _log_now(cfg, model, task, "chat", tin=r.input_tokens, tout=r.output_tokens, latency=r.latency_ms)
         await health.record_success(cfg, model)
         return LlmResult(r.text, cfg.provider, cfg.id, model)
-    await session.flush()
     temporary = [w for w in waits if w is not None]
     # the soonest any of them can be used again, if at least one is only resting (others may be out for good)
     retry_after = max(30, min(temporary)) if temporary else None
@@ -193,19 +253,21 @@ async def complete_json(session: AsyncSession, task: str, prompt: str, *, system
 
 async def embed_texts(session: AsyncSession, texts: list[str]) -> tuple[list[list[float]] | None, str | None]:
     """Embeddings via the 'embed' route. Returns (None, None) when no embedding model is set up."""
-    chain, _ = await health.order_chain(session, await resolve_chain(session, "embed"))
+    with session.no_autoflush:
+        chain, _ = await health.order_chain(session, await resolve_chain(session, "embed"))
     for cfg, model in chain:
-        if await over_budget(session, cfg):
-            continue
+        with session.no_autoflush:
+            if await over_budget(session, cfg):
+                continue
         try:
             vecs: list[list[float]] = []
             for i in range(0, len(texts), 32):
                 part = [t[:8000] for t in texts[i:i + 32]]
                 batch, tokens = await keys.with_keys(cfg, lambda: llm.embed(conn_from(cfg), model, part))
                 vecs.extend(batch)
-                _log(session, cfg, model, "embed", "embed", tin=tokens or sum(len(t) // 4 for t in texts[i:i + 32]))
+                await _log_now(cfg, model, "embed", "embed", tin=tokens or sum(len(t) // 4 for t in texts[i:i + 32]))
         except Exception as e:  # noqa: BLE001
-            _log(session, cfg, model, "embed", "embed", ok=False, error=health.describe(e)[:1000])
+            await _log_now(cfg, model, "embed", "embed", ok=False, error=health.describe(e)[:1000])
             await health.record_failure(cfg, model, e)
             continue
         await health.record_success(cfg, model)

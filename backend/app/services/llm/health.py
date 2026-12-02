@@ -93,6 +93,18 @@ def describe(exc: BaseException) -> str:
     return text
 
 
+TOO_LARGE = re.compile(
+    r"request too large|too large for model|payload too large|context.?length|maximum context|context window"
+    r"|reduce the length|max_tokens|max_completion_tokens|max_new_tokens|max_output_tokens|maximum number of tokens"
+    r"|requested \d+[^.]{0,40}limit|exceeds? the (?:maximum|limit|model)|\b413\b", re.I)
+
+
+def too_large(msg: str) -> bool:
+    """The request (prompt + room for the answer) is bigger than this model or plan allows, e.g. Groq's free
+    tokens-per-minute limit for a long lesson, or a 4k/8k model asked for a 9k-token answer."""
+    return bool(TOO_LARGE.search(re.sub(r"https?://\S+", " ", msg or "")))
+
+
 def classify(exc: BaseException, *, local: bool = False, now: datetime | None = None) -> Verdict:
     now = now or datetime.now(UTC)
     msg = describe(exc)
@@ -103,6 +115,8 @@ def classify(exc: BaseException, *, local: bool = False, now: datetime | None = 
         m = re.match(r"\s*(?:[\w .()-]+:\s*)?(\d{3})\b", msg)
         status = int(m.group(1)) if m else None
 
+    if too_large(msg):  # not the model's fault and not a wait: the request was bigger than its limits allow
+        return Verdict("none", 0, "Request too large for this model's limits")
     out_of_credit = re.search(r"credit|insufficient[_ ]quota|payment required|prepay|exceeded your current quota|balance"
                               r"|billing (?:is )?not (?:set ?up|active|enabled)|billing details|no billing", low)
     rate_limited = status == 429 and re.search(r"rate.?limit|too many requests|tokens per minute|requests per minute|\btpm\b|\brpm\b", low)

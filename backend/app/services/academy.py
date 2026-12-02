@@ -370,8 +370,10 @@ async def write_draft(session: AsyncSession, post: Post, *, fix_issues: list[str
     user = f"Write lesson {m.get('lesson')}: {post.topic}."
     if m.get("regenerate_note"):
         user += f" This is a new version, clearly different from the previous one: {m['regenerate_note']}"
-    raw = await llm_router.complete_json(session, "write", user, system=system, temperature=0.6,
-                                         max_tokens=9000 if fmt == "lesson" else 3000)
+    from app.services.content import clean_ai
+
+    raw = clean_ai(await llm_router.complete_json(session, "write", user, system=system, temperature=0.6,
+                                                  max_tokens=9000 if fmt == "lesson" else 3000))
     if isinstance(raw, list) and raw and isinstance(raw[0], dict):
         raw = raw[0]
     draft = normalize_draft(raw, post.platform, post.post_type)

@@ -248,6 +248,12 @@ function MakeLesson({ course, lesson, onClose }: { course: Course; lesson: Lesso
 }
 
 function LessonPosts({ courseId, n }: { courseId: string; n: number }) {
+  const qc = useQueryClient();
+  const { can } = useAuth();
+  const retry = useMutation({
+    mutationFn: (id: string) => api(`/content/posts/${id}/regenerate`, { method: "POST", json: {} }),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ["academy"] }),
+  });
   const q = useQuery({ queryKey: ["academy", "lesson", courseId, n], queryFn: () => api<{ posts: LessonPost[] }>(`/academy/courses/${courseId}/lessons/${n}`),
     refetchInterval: (x) => (x.state.data?.posts.some((p) => ["planned", "generating"].includes(p.status)) ? 10_000 : false) });
   if (!q.data) return <Spinner />;
@@ -260,7 +266,12 @@ function LessonPosts({ courseId, n }: { courseId: string; n: number }) {
           <Link to={`/posts/${p.id}`} className="hover:underline">
             {p.format === "lesson" ? "Full lesson" : p.format === "short" ? "Short" : "Carousel"} · {p.platform} · {LANG_NAME[p.lang] ?? p.lang}
           </Link>
-          {p.error && <span className="text-xs text-danger [overflow-wrap:anywhere]">{p.error.slice(0, 160)}</span>}
+          {p.status === "failed" && can("content.create") && (
+            <Button variant="secondary" className="h-7 px-2.5 text-xs" disabled={retry.isPending && retry.variables === p.id}
+              onClick={() => retry.mutate(p.id)}><RefreshCw size={12} /> Try again</Button>
+          )}
+          {retry.error && retry.variables === p.id && <span className="w-full text-xs text-danger">{(retry.error as Error).message}</span>}
+          {p.error && <span className="w-full whitespace-pre-wrap pl-1 text-xs text-danger [overflow-wrap:anywhere]">{p.error}</span>}
         </li>
       ))}
     </ul>
