@@ -30,6 +30,7 @@ from app.schemas import (
     TokenOut,
     UserOut,
 )
+from app.core.demo import is_demo
 from app.services import audit, twofa
 from app.services.jobs import enqueue
 
@@ -70,12 +71,15 @@ async def _session_out(session: AsyncSession, user: User, org: Organization | No
     if org is not None:
         current = next((m for m, o in pairs if o.id == org.id), None)
         perms = await permission_codes(session, current.id) if current else set(ALL_CODES)
+        if is_demo(user):
+            perms = set(ALL_CODES)  # every module, read-only (core/demo.py)
     return SessionOut(
         user=UserOut.model_validate(user),
         organization=OrganizationOut.model_validate(org) if org else None,
         permissions=sorted(perms),
         memberships=summaries,
-        two_factor_setup_required=twofa.setup_required(user, org),
+        two_factor_setup_required=twofa.setup_required(user, org) and not is_demo(user),
+        demo=is_demo(user),
     )
 
 
@@ -155,7 +159,7 @@ async def _complete_login(session: AsyncSession, user: User, org: Organization |
     )
     known = [d for d in (user.known_devices or []) if isinstance(d, str)]
     key = (device or "").strip().lower()
-    if key and key not in known:
+    if key and key not in known and not is_demo(user):  # demo sign-ins come from many devices: no emails
         if known and org is not None:
             # A device we haven't seen this person sign in from: tell them by email (sent by the worker).
             await enqueue(session, "security.signin_notice", org.id,
@@ -174,7 +178,7 @@ async def login(body: LoginIn, request: Request) -> TokenOut | TwoFactorChalleng
         if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, BAD_LOGIN)
         org = await _resolve_org(session, user, body.organization_id)
-        if user.totp_enabled:
+        if user.totp_enabled and not is_demo(user):  # demo sign-ins skip the authenticator code
             return TwoFactorChallengeOut(challenge=twofa.challenge_token(user, org.id if org else None, device),
                                          expires_in=twofa.CHALLENGE_MINUTES * 60)
         tokens = await _complete_login(session, user, org, device, ip)

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session, set_tenant
+from app.core.demo import VIEW_ONLY, is_demo, write_allowed
 from app.core.permissions import ALL_CODES
 from app.core.security import decode_access_token
 from app.models import Membership, MembershipRole, Organization, RolePermission, User
@@ -69,6 +70,11 @@ async def get_context(
     user = await session.get(User, user_id)
     if user is None or not user.is_active or user.token_version != payload.get("tv"):
         raise _unauthorized()
+    demo = is_demo(user)
+    if demo:
+        request.state.demo = True  # main.py hides errors and problems in this user's responses
+        if not write_allowed(request.method, request.url.path, bool(user.must_change_password)):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, VIEW_ONLY)
 
     org = membership = None
     perms: set[str] = set()
@@ -82,7 +88,8 @@ async def get_context(
             select(Membership).where(Membership.organization_id == org_id, Membership.user_id == user.id)
         )
         if membership and membership.is_active:
-            perms = await permission_codes(session, membership.id)
+            # a demo account sees every module (its changes are refused above)
+            perms = set(ALL_CODES) if demo else await permission_codes(session, membership.id)
         elif user.is_platform_admin:
             perms = set(ALL_CODES)  # platform support access
         else:

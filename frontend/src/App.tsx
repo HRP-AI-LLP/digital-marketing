@@ -54,7 +54,7 @@ export default function App() {
   if (!ready) return <div className="grid h-full place-items-center text-muted">Loading…</div>;
   if (!session) return <Login />;
   if (session.user.must_change_password) return <ChangePassword forced />;
-  if (session.two_factor_setup_required) return <AccountSecurity forced />;
+  if (session.two_factor_setup_required && !session.demo) return <AccountSecurity forced />;
 
   return (
     <Routes>

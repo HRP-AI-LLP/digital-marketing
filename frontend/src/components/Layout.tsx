@@ -227,7 +227,11 @@ export default function Layout() {
         </div>
         <main className="flex-1 overflow-y-auto">
           <div className="mx-auto max-w-[1120px] px-4 py-8 sm:px-8">
-            <SystemBanner />
+            {session.demo ? (
+              <div className="mb-4 rounded-lg border border-primary-200 bg-primary-50 px-4 py-2 text-sm text-primary-800">
+                <span className="font-semibold">Demo</span>: explore every part of the studio. This account is view only.
+              </div>
+            ) : <SystemBanner />}
             <div className="relative z-20 -mb-2 flex justify-end empty:hidden"><ExportPdf /></div>
             <Outlet />
             <FileEmailOffer />

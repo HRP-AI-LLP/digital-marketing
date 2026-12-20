@@ -22,15 +22,26 @@ export type Session = {
   user: SessionUser; organization: Organization | null; permissions: string[]; memberships: Membership[];
   /** The organization requires two-step sign-in and this person hasn't set it up yet. */
   two_factor_setup_required?: boolean;
+  /** Demo sign-in: read-only, every module, problems hidden (the server refuses changes too). */
+  demo?: boolean;
 };
 export type Tokens = Session & { access_token: string; refresh_token: string; expires_in: number };
 /** Returned by /auth/login instead of tokens when two-step sign-in is on. */
 export type TwoFactorChallenge = { two_factor_required: true; challenge: string; expires_in: number };
 
 let accessToken: string | null = null;
+let demo = false;
+let demoMustChangePassword = false;
 let onSessionChange: (s: Session | null) => void = () => {};
 
-export function bindSession(cb: (s: Session | null) => void) { onSessionChange = cb; }
+export function bindSession(cb: (s: Session | null) => void) {
+  onSessionChange = (s) => { demo = !!s?.demo; demoMustChangePassword = !!s?.user?.must_change_password; cb(s); };
+}
+
+export const DEMO_VIEW_ONLY = "This is a demo account: you can explore everything, but changes are switched off.";
+// Changes a demo sign-in may still make (the server checks the same list).
+const DEMO_WRITES = ["/auth/logout", "/auth/refresh", "/auth/switch-organization", "/reports/pdf", "/me/preferences",
+  "/i18n/lookup", "/i18n/translate"];
 
 function readRefresh(): string | null {
   try { return localStorage.getItem(REFRESH_KEY); } catch { return null; }
@@ -89,6 +100,11 @@ export async function refreshSession(): Promise<boolean> {
 }
 
 export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}, retry = true): Promise<T> {
+  const method = (init.method || "GET").toUpperCase();
+  const bare = path.split("?")[0];
+  if (demo && !["GET", "HEAD", "OPTIONS"].includes(method) && !DEMO_WRITES.some((p) => bare.endsWith(p))
+      && !(demoMustChangePassword && bare.endsWith("/auth/change-password")))
+    throw new ApiError(403, DEMO_VIEW_ONLY);
   const headers = new Headers(init.headers);
   if (init.json !== undefined) headers.set("Content-Type", "application/json");
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);

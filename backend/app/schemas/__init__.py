@@ -211,6 +211,8 @@ class SessionOut(BaseModel):
     memberships: list[MembershipSummary]
     # The organization requires two-step sign-in and this person hasn't set it up yet (forced setup screen).
     two_factor_setup_required: bool = False
+    # demo sign-in (core/demo.py): read-only, every module, problems hidden
+    demo: bool = False
 
 
 class TokenOut(SessionOut):

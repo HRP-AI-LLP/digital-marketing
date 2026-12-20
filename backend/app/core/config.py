@@ -111,6 +111,8 @@ class Settings(BaseSettings):
     # sleeps; otherwise it runs only while someone uses it. "exact" = hourly ticks plus a wake-up at each post's time.
     # "manual" = like daily, but the daily Cloud Scheduler job is paused: nothing runs unless someone uses the app.
     wake_mode: str = "exact"
+    # Demo sign-ins (comma-separated emails): password only, read-only, every module, problems hidden (core/demo.py)
+    demo_emails: str = "demo@hrpai.in"
     # daily/manual: housekeeping (cleanup of old webhook deliveries and temp files, AI model / price list refresh)
     # is off unless this is true. Turned off, not removed.
     cloud_housekeeping: bool = False

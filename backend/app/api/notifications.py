@@ -21,6 +21,10 @@ def _org(ctx: Context) -> uuid.UUID:
 
 @router.get("")
 async def list_notifications(unread: bool = False, limit: int = 30, ctx: Context = Depends(get_context)):
+    from app.core.demo import is_demo
+
+    if is_demo(ctx.user):  # demo sign-ins: a quiet bell (notifications are mostly problems and approvals)
+        return {"unread": 0, "items": []}
     if ctx.org is None:  # platform admin with no organization open: nothing to show yet
         return {"unread": 0, "items": []}
     q = select(Notification).where(Notification.user_id == ctx.user.id, Notification.organization_id == _org(ctx))

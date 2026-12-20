@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from sqlalchemy import text
 
 from app.api import (
@@ -88,6 +88,32 @@ TUNNEL_ALLOWED = re.compile(
 
 def _public_host() -> str:
     return (urlsplit(settings.public_base_url).hostname or "").lower() if settings.public_base_url else ""
+
+
+@app.middleware("http")
+async def demo_view(request: Request, call_next):
+    """Demo sign-ins (core/demo.py): take every error, failure and warning out of the JSON they're shown."""
+    response = await call_next(request)
+    if not getattr(request.state, "demo", False) or "application/json" not in response.headers.get("content-type", ""):
+        return response
+    import json as _json
+
+    from app.core import demo
+
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    if response.status_code >= 400:  # a refused change says so plainly; other errors say nothing specific
+        try:
+            detail = _json.loads(body).get("detail")
+        except Exception:  # noqa: BLE001
+            detail = None
+        msg = detail if detail == demo.VIEW_ONLY else "This isn't available in the demo."
+        return JSONResponse({"detail": msg}, status_code=response.status_code)
+    try:
+        data = demo.scrub(_json.loads(body))
+    except ValueError:
+        return Response(body, status_code=response.status_code, media_type=response.media_type)
+    headers = {k: v for k, v in response.headers.items() if k.lower() not in ("content-length", "content-type")}
+    return JSONResponse(data, status_code=response.status_code, headers=headers)
 
 
 @app.middleware("http")
