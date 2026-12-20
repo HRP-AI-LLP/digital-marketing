@@ -558,7 +558,11 @@ async def reconnect_options(ctx: Context, acc: SocialAccount) -> dict:
     st = state.get(str(acc.id)) or {}
     replied = await ctx.session.scalar(select(InboxItem.id).where(
         InboxItem.social_account_id == acc.id, InboxItem.is_own.is_(True)).limit(1))
-    return {"include_instagram": "instagram" in have, "company_pages": "linkedin_org" in have, "include_profile": True,
+    # LinkedIn: a personal profile signs in again through the profile app with profile permissions, a company page
+    # through the company-pages app. (Using whether any company page exists sent a profile to the pages app, which
+    # asks only for page permissions and may not list this studio's redirect URL.)
+    pages = acc.platform == "linkedin_org" or (acc.settings or {}).get("app_variant") == "pages"
+    return {"include_instagram": "instagram" in have, "company_pages": pages, "include_profile": acc.platform != "linkedin_org",
             "enable_replies": bool(replied or st.get("missing_permission") or st.get("reply_missing_permission"))}
 
 

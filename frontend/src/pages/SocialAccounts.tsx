@@ -662,6 +662,15 @@ function ConnectedCard({ c, connected, onAddAnother, onAdd, onReconnect }: {
           );
         })}
       </ul>
+      {!ok && c.redirect_uri && (
+        <div className="mt-3">
+          <div className="mb-1 text-xs text-muted">
+            If the sign-in page says the redirect URI doesn't match, add this to the developer app's authorized
+            redirect URLs{c.id === "linkedin" ? " (both LinkedIn apps, if you use a separate one for company pages)" : ""}:
+          </div>
+          <CopyField value={c.redirect_uri} />
+        </div>
+      )}
       {onAdd && addable.length > 0 && (
         <div className="mt-4 flex flex-wrap gap-2">
           {addable.map((p) => (

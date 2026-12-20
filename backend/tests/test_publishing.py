@@ -797,6 +797,7 @@ async def test_reconnect_keeps_what_the_connection_does(client, hrp):
     ig = await make_account(org, "instagram", f"ig-{tag}", status="expired")
     fb = await make_account(org, "facebook_page", f"fb-{tag}", status="connected")
     li = await make_account(org, "linkedin_org", f"li-{tag}", status="error")
+    lp = await make_account(org, "linkedin_person", f"lp-{tag}", status="expired")
     bs = await make_account(org, "bluesky", f"did:plc:{tag}", status="expired")
     man = await make_account(org, "manual", f"manual:{tag}", status="manual")
     try:
@@ -816,6 +817,14 @@ async def test_reconnect_keeps_what_the_connection_does(client, hrp):
         async with platform_session() as s:
             assert (await s.get(OAuthState, state)).data["options"]["company_pages"] is True
 
+        # a personal LinkedIn profile next to a company page: the profile app and profile permissions, not the pages app
+        r = await client.post(f"/social/accounts/{lp.id}/reconnect", headers=auth(hrp))
+        assert r.status_code == 200, r.text
+        q = parse_qs(urlsplit(r.json()["authorize_url"]).query)
+        assert "w_member_social" in q["scope"][0] and "rw_organization_admin" not in q["scope"][0]
+        async with platform_session() as s:
+            assert (await s.get(OAuthState, q["state"][0])).data["options"]["company_pages"] is False
+
         r = await client.post(f"/social/accounts/{bs.id}/reconnect", headers=auth(hrp))
         assert r.status_code == 200 and r.json() == {"form": "bluesky"}
 
@@ -823,6 +832,6 @@ async def test_reconnect_keeps_what_the_connection_does(client, hrp):
         assert r.status_code == 400
     finally:
         async with platform_session() as s:
-            for a in (ig, fb, li, bs, man):
+            for a in (ig, fb, li, lp, bs, man):
                 (await s.get(SocialAccount, a.id)).status = "removed"
             await s.commit()
