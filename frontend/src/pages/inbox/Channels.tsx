@@ -39,24 +39,31 @@ export default function Channels({ status }: { status: Status }) {
                         : a.last_synced_at ? <CheckCircle2 size={14} className="shrink-0 text-emerald-600" aria-label="Working" /> : null}
                     </div>
                     <div className="text-xs text-muted">
-                      {a.platform_label} · {a.last_synced_at ? `checked ${ago(a.last_synced_at)}` : "not checked yet"}
-                      {a.like ? " · replies and likes" : " · replies"}
+                      {a.platform_label} · {a.last_synced_at ? `checked ${ago(a.last_synced_at)}`
+                        : a.last_attempt_at ? `last tried ${ago(a.last_attempt_at)}` : "not checked yet"}
+                      {a.platform === "linkedin_person" ? " · comment and reaction counts" : a.like ? " · replies and likes" : " · replies"}
                       {a.messages?.supported && a.messages.ok ? " · messages" : ""}
                     </div>
                     {a.missing_permission ? (
                       <div className="mt-1.5 rounded-md bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
                         <strong className="font-semibold">Needs {a.missing_permission}.</strong> {a.permission_help}
+                        {a.message && <p className="mt-1.5 border-t border-amber-200 pt-1.5"><span className="font-semibold">What LinkedIn answered: </span>{a.message.split(": needs the ")[0]}</p>}
                       </div>
                     ) : a.ok === false && a.message ? (
                       <div className="mt-1.5 rounded-md bg-amber-50 px-2.5 py-2 text-xs text-amber-900">{a.message}</div>
                     ) : null}
+                    {bad && a.granted && a.granted.length > 0 && (
+                      <p className="mt-1 text-xs text-muted">LinkedIn granted this connection: {a.granted.join(", ")}</p>
+                    )}
                     {a.messages?.supported && a.messages.ok === false && a.messages.message && (
                       <details className="mt-1 text-xs text-muted">
                         <summary className="cursor-pointer">Messages: not available yet</summary>
                         <p className="mt-1">{a.messages.message}</p>
                       </details>
                     )}
-                    {(a.reconnect || !!a.missing_permission) && can("integration.manage") && (
+                    {a.platform === "linkedin_person" && a.missing_permission && can("integration.view") ? (
+                      <Link to="/settings/accounts" className="mt-1.5 inline-block text-xs font-medium text-primary-700 hover:underline">Go to Social accounts</Link>
+                    ) : (a.reconnect || !!a.missing_permission) && can("integration.manage") && (
                       <div className="mt-1.5"><ReconnectButton accountId={a.id} name={a.name} returnTo="/inbox" compact /></div>
                     )}
                   </div>

@@ -23,6 +23,7 @@ log = logging.getLogger("inbox")
 COLLECTORS = {
     "facebook_page": meta.collect_facebook, "instagram": meta.collect_instagram, "threads": threads.collect,
     "youtube": youtube.collect, "bluesky": bluesky.collect, "mastodon": mastodon.collect, "linkedin_org": linkedin.collect,
+    "linkedin_person": linkedin.collect_person,
 }
 REPLIERS = {
     "facebook_page": meta.reply_facebook, "instagram": meta.reply_instagram, "threads": threads.reply,
@@ -221,6 +222,8 @@ async def thread_of(session: AsyncSession, item: InboxItem) -> list[InboxItem]:
 def can_reply(item: InboxItem) -> tuple[bool, str | None]:
     if item.is_own:
         return False, "This is your own reply."
+    if item.kind == "count":
+        return False, "LinkedIn doesn't let apps read or answer profile comments. Open the post to reply there."
     if item.kind in ACTIVITY_KINDS:
         return False, "Nothing to answer here: it's a reaction or a reshare."
     if item.platform == "linkedin_org" and str(item.external_id or "").startswith("li-note:"):

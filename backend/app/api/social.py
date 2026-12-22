@@ -166,7 +166,10 @@ async def platforms(ctx: Context = Depends(require("integration.view"))):
             "guide": guide(c["id"]),
             "options": ([{"name": "company_pages", "label": "Include company pages (needs the Community Management API)",
                           "default": False},
-                         {"name": "include_profile", "label": "Also sign in with OpenID Connect (profile)", "default": True}]
+                         {"name": "include_profile", "label": "Also sign in with OpenID Connect (profile)", "default": True},
+                         {"name": "profile_activity", "default": False,
+                          "label": "Also count comments and reactions on my profile's posts in the Inbox (with company "
+                                   "pages; first check r_member_postAnalytics is in the company-pages app's Auth tab)"}]
                         if c["id"] == "linkedin" else
                         [{"name": "include_instagram",
                           "label": "Include Instagram (needs the Instagram use case with Facebook Login on your Meta app)",
@@ -227,6 +230,7 @@ class ConnectIn(BaseModel):
     include_instagram: bool = False
     enable_replies: bool = False
     enable_messages: bool = False
+    profile_activity: bool = False
 
 
 @router.post("/connect/{provider}")
@@ -601,7 +605,9 @@ async def reconnect_options(ctx: Context, acc: SocialAccount) -> dict:
     return {"include_instagram": "instagram" in have, "company_pages": pages, "include_profile": acc.platform != "linkedin_org",
             "enable_replies": bool(replied or wants_replies or granted & REPLY_GRANTS),
             # only when Meta already granted it: asking for an unapproved permission fails the whole sign-in
-            "enable_messages": bool(granted & MESSAGE_GRANTS)}
+            "enable_messages": bool(granted & MESSAGE_GRANTS),
+            # LinkedIn profile post counts: kept when LinkedIn already granted it (same rule as messages)
+            "profile_activity": "r_member_postAnalytics" in granted}
 
 
 @router.post("/accounts/{aid}/reconnect")

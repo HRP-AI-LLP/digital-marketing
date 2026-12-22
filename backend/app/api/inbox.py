@@ -18,6 +18,7 @@ from app.models.inbox import SENTIMENTS, InboxItem
 from app.services import audit
 from app.services.inbox import autoreply
 from app.services.inbox import listening as listen_svc
+from app.services.inbox import linkedin as li_inbox
 from app.services.inbox.base import (
     ACTIVITY_KINDS,
     CAPABILITIES, LISTEN_REPLY_PLATFORMS, LISTENING_SOURCES, OPEN_ONLY_PLATFORMS, SYNC_DAYS, SYNC_PLATFORMS,
@@ -364,12 +365,14 @@ async def inbox_status(ctx: Context = Depends(require("inbox.view"))):
             "permission_help": permission_help(a.platform, missing) if missing else None,
             "reconnect": bool(st.get("reconnect") or st.get("reply_missing_permission")),
             "read_permissions": list(cap.read_permissions), "reply_permissions": list(cap.reply_permissions),
-            "notes": st.get("notes") or [],
+            "notes": st.get("notes") or [], "last_attempt_at": st.get("last_attempt_at"),
+            # LinkedIn: what the sign-in actually granted (permission problems are easier to see)
+            "granted": li_inbox.granted(a) if a.platform.startswith("linkedin") else None,
             "messages": {"supported": cap.messages, "note": cap.message_note, **_messages_state(a.platform, st)},
         })
     if is_demo(ctx.user):  # demo sign-ins: every account looks healthy (core/demo.py)
         for x in accounts:
-            x.update(ok=True, message=None, missing_permission=None, permission_help=None, reconnect=False, notes=[])
+            x.update(ok=True, message=None, missing_permission=None, permission_help=None, reconnect=False, notes=[], granted=None)
             x["messages"] = {**x["messages"], "ok": True, "message": None, "missing_permission": None}
     # Platforms without comment APIs: link to each recent post instead.
     since = datetime.now(UTC) - timedelta(days=SYNC_DAYS)

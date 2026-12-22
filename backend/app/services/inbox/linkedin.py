@@ -14,6 +14,7 @@ messaging API.
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -37,11 +38,35 @@ def granted(account: SocialAccount) -> list[str]:
     return sorted(set((scope if isinstance(scope, str) else " ".join(scope)).replace(",", " ").split()))
 
 
-def _check(r: httpx.Response, what: str, permission: str, account: SocialAccount | None = None) -> dict:
+def _linkedin_said(r: httpx.Response) -> str:
+    try:
+        d = r.json()
+    except ValueError:
+        return (r.text or "")[:200]
+    return str(d.get("message") or d.get("error_description") or d.get("serviceErrorCode") or "")[:300]
+
+
+def _has(got: list[str], permission: str) -> bool:
+    return permission in got or f"{permission}_feed" in got or permission.removesuffix("_feed") in got
+
+
+def _check(r: httpx.Response, what: str, permission: str, account: SocialAccount | None = None,
+           platform: str = "linkedin_org") -> dict:
+    """LinkedIn's answer, or a clear error. A 403 says what LinkedIn granted and what it said, and tells a missing
+    permission apart from a refusal with the permission granted (page role, API access not active)."""
     if r.status_code == 403:
         got = granted(account) if account is not None else []
-        raise InboxPermissionError("linkedin_org", permission,
-                                   what + (f" (LinkedIn granted this app only: {', '.join(got)})" if got else ""))
+        said = _linkedin_said(r)
+        said_txt = f" LinkedIn said: \u201c{said}\u201d." if said else ""
+        if got and _has(got, permission):
+            raise common.PublishError(
+                f"LinkedIn refused {what} although it granted {permission}.{said_txt} Usually the LinkedIn user who "
+                "connected the page isn't a Super admin of it (LinkedIn → the page → Settings → Manage admins), or the "
+                "app's Community Management API access isn't active yet (developer portal → the app → Products).",
+                reconnect=False)
+        extra = "; ".join(x for x in (f"LinkedIn granted only: {', '.join(got)}" if got else "",
+                                      f"it said \u201c{said}\u201d" if said else "") if x)
+        raise InboxPermissionError(platform, permission, what + (f" ({extra})" if extra else ""))
     return common.ok_json(r, what)
 
 
@@ -60,7 +85,9 @@ async def page_posts(c: httpx.AsyncClient, tok: str, org_urn: str, account: Soci
     r = await c.get(f"{li.REST}/posts", params={"q": "author", "author": org_urn, "count": MAX_POSTS,
                                                 "sortBy": "LAST_MODIFIED"},
                     headers={**li.headers(tok, False), "X-RestLi-Method": "FINDER"})
-    if r.status_code not in (401, 403) and r.status_code >= 400:  # not available: the app's own posts still work
+    got = granted(account)
+    if r.status_code >= 400 and r.status_code != 401 and not (r.status_code == 403 and got and not _has(got, "r_organization_social")):
+        # not available (the permission itself is there): the studio's own posts are still checked
         log.info("linkedin page posts: %s %s", r.status_code, r.text[:200])
         return {}
     d = _check(r, "LinkedIn page posts", "r_organization_social", account)
@@ -212,3 +239,79 @@ async def reply(session, account: SocialAccount, item: InboxItem, text: str, sta
     d = common.ok_json(r, "Replying on LinkedIn") if r.content else {}
     new = (d or {}).get("commentUrn") or (d or {}).get("$URN") or r.headers.get("x-restli-id") or r.headers.get("x-linkedin-id")
     return str(new or ""), item.external_post_url
+
+
+# ------------------------------------------------------------------ personal profile: counts only
+# LinkedIn doesn't let apps read the comments or reactions on a member's own posts (r_member_social is closed). What it
+# does share, through the Community Management API's r_member_postAnalytics, is how many comments, reactions and
+# reshares each post has. The Activity tab shows those counts as they grow, with a link to open the post and reply.
+POST_ANALYTICS = "r_member_postAnalytics"
+COUNT_POSTS = 10
+METRICS = (("COMMENT", "comment", "comments"), ("REACTION", "reaction", "reactions"), ("RESHARE", "reshare", "reshares"))
+
+
+async def _analytics_token(session, account: SocialAccount) -> str | None:
+    """A token with r_member_postAnalytics for this member: the profile's own, or the company-pages app's (same
+    LinkedIn user signs in to both)."""
+    from sqlalchemy import select
+
+    if POST_ANALYTICS in granted(account):
+        return account_tokens(account).get("access_token")
+    rows = (await session.scalars(select(SocialAccount).where(
+        SocialAccount.platform == "linkedin_org", SocialAccount.status == "connected"))).all()
+    for a in rows:
+        if POST_ANALYTICS in granted(a) and a.connected_by in (None, account.connected_by):
+            return account_tokens(a).get("access_token")
+    return None
+
+
+def _entity(urn: str) -> str:
+    kind = "ugc" if ":ugcPost:" in urn else "share"
+    return f"({kind}:{quote(urn, safe='')})"
+
+
+async def collect_person(session, account: SocialAccount, ctx: CollectContext) -> list[Incoming]:
+    tok = await _analytics_token(session, account)
+    if not tok:
+        raise InboxPermissionError("linkedin_person", POST_ANALYTICS, "Comment and reaction counts on your profile's posts")
+    counts: dict = dict(ctx.state.get("counts") or {})
+    out: list[Incoming] = []
+    refused = 0
+    posts = list(ctx.posts.items())[:COUNT_POSTS]
+    async with net.client() as c:
+        for urn, ref in posts:
+            now: dict[str, int] = {}
+            for metric, key, _ in METRICS:
+                r = await c.get(f"{li.REST}/memberCreatorPostAnalytics?q=entity&entity={_entity(urn)}"
+                                f"&queryType={metric}&aggregation=TOTAL", headers=li.headers(tok, False))
+                if r.status_code in (403, 404):
+                    refused += 1
+                    break
+                d = common.ok_json(r, "LinkedIn post analytics")
+                now[key] = sum(int(el.get("count") or 0) for el in d.get("elements") or [])
+            if len(now) < len(METRICS):
+                continue
+            before = counts.get(urn) or {}
+            counts[urn] = now
+            if now == before or not any(now.values()):
+                continue
+            parts = []
+            for _, key, label in METRICS:
+                n, grew = now[key], now[key] - int(before.get(key) or 0)
+                if n:
+                    parts.append(f"{n} {label if n != 1 else label[:-1]}" + (f" (+{grew})" if before and grew > 0 else ""))
+            out.append(Incoming(
+                external_id=f"li-count:{urn}:{now['comment']}:{now['reaction']}:{now['reshare']}", kind="count",
+                text="Your post has " + ", ".join(parts) + ". LinkedIn doesn't let apps read profile comments: "
+                     "open the post to read and answer them.",
+                published_at=datetime.now(UTC), author_name="LinkedIn", url=ref.url or _post_url(urn),
+                thread_key=f"counts:{urn}", external_post_id=urn, external_post_url=ref.url or _post_url(urn),
+                post_snippet=(ref.text or "")[:500] or None, engagement=now["reaction"],
+                raw={"post_urn": urn, **now}))
+    if posts and refused >= len(posts):
+        raise InboxPermissionError("linkedin_person", POST_ANALYTICS, "Comment and reaction counts on your profile's posts")
+    if not posts:
+        ctx.notes.append("No posts published from the studio on this profile in the last 30 days: counts are kept for "
+                         "those posts (LinkedIn doesn't let apps list a profile's posts).")
+    ctx.state["counts"] = counts
+    return out

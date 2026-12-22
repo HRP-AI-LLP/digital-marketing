@@ -50,8 +50,13 @@ function writeRefresh(v: string | null) {
   try { v ? localStorage.setItem(REFRESH_KEY, v) : localStorage.removeItem(REFRESH_KEY); } catch { /* storage unavailable */ }
 }
 
+// When the access token runs out (ms). Requests refresh it shortly before, so the browser never sends an expired
+// token (which showed up as a burst of red "401 Unauthorized" lines in the console after the app sat idle).
+let accessExpiresAt = 0;
+
 export function applyTokens(t: Tokens): Session {
   accessToken = t.access_token;
+  accessExpiresAt = Date.now() + (t.expires_in || 900) * 1000;
   writeRefresh(t.refresh_token);
   const { access_token: _a, refresh_token: _r, expires_in: _e, ...session } = t;
   onSessionChange(session);
@@ -60,6 +65,7 @@ export function applyTokens(t: Tokens): Session {
 
 export function clearTokens() {
   accessToken = null;
+  accessExpiresAt = 0;
   writeRefresh(null);
   onSessionChange(null);
 }
@@ -99,12 +105,21 @@ export async function refreshSession(): Promise<boolean> {
   return refreshing;
 }
 
+/** Refresh first when there's a refresh token and the access token is missing or about to run out. */
+async function ensureFresh(path: string): Promise<void> {
+  if (path.startsWith("/auth/") && !path.startsWith("/auth/me")) return;
+  if (!readRefresh()) return;
+  if (accessToken && Date.now() < accessExpiresAt - 30_000) return;
+  await refreshSession();
+}
+
 export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}, retry = true): Promise<T> {
   const method = (init.method || "GET").toUpperCase();
   const bare = path.split("?")[0];
   if (demo && !["GET", "HEAD", "OPTIONS"].includes(method) && !DEMO_WRITES.some((p) => bare.endsWith(p))
       && !(demoMustChangePassword && bare.endsWith("/auth/change-password")))
     throw new ApiError(403, DEMO_VIEW_ONLY);
+  if (retry) await ensureFresh(bare);
   const headers = new Headers(init.headers);
   if (init.json !== undefined) headers.set("Content-Type", "application/json");
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
@@ -119,6 +134,7 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
 
 /** POST that returns a file (PDF reports). Resolves with the blob and the server's file name. */
 export async function apiFile(path: string, json: unknown, retry = true): Promise<{ blob: Blob; filename: string }> {
+  if (retry) await ensureFresh(path);
   const headers = new Headers({ "Content-Type": "application/json" });
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
   const res = await fetch(`${API}${path}`, { method: "POST", headers, body: JSON.stringify(json) });
@@ -148,6 +164,7 @@ export async function reloadSession(): Promise<Session> {
 
 /** GET a file (image, zip…) with the signed-in user's token, as a Blob. */
 export async function apiBlob(path: string, retry = true): Promise<Blob> {
+  if (retry) await ensureFresh(path);
   const headers = new Headers();
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
   const res = await fetch(`${API}${path}`, { headers });
@@ -158,6 +175,7 @@ export async function apiBlob(path: string, retry = true): Promise<Blob> {
 
 /** GET a file with the signed-in user's token and hand it to the browser as a download. */
 export async function downloadFile(path: string, filename: string, retry = true): Promise<void> {
+  if (retry) await ensureFresh(path);
   const headers = new Headers();
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
   const res = await fetch(`${API}${path}`, { headers });

@@ -123,9 +123,10 @@ CAPABILITIES: dict[str, Capability] = {
              "LinkedIn itself), plus posts that mention your page and reshares. LinkedIn doesn't share members' "
              "names with apps, so they show as LinkedIn member, and it has no API for page messages."),
     "linkedin_person": Capability(
-        "LinkedIn profile", False, False,
-        note="LinkedIn doesn't offer comment access for personal profiles to apps like this one. Open each post on "
-             "LinkedIn to read and answer comments."),
+        "LinkedIn profile", True, False, read_permissions=("r_member_postAnalytics",),
+        note="LinkedIn doesn't let apps read the comments or reactions on a personal profile's posts (only approved "
+             "partners get that). It does share how many comments, reactions and reshares each post has: the Activity "
+             "tab shows them as they grow, for posts published from the studio. Open the post on LinkedIn to reply."),
     "pinterest": Capability(
         "Pinterest", False, False,
         note="Pinterest's API has no access to comments. Open each pin on Pinterest to read and answer comments."),
@@ -133,8 +134,8 @@ CAPABILITIES: dict[str, Capability] = {
                       note="Reviews and Q&A aren't part of the inbox yet. Answer them in Google Business Profile."),
 }
 SYNC_PLATFORMS = [p for p, c in CAPABILITIES.items() if c.sync]
-# Activity: reactions and reshares. Shown in the Activity tab, already read: nothing to answer, no notifications.
-ACTIVITY_KINDS = ("reaction", "share")
+# Activity: reactions, reshares and (LinkedIn profiles) comment / reaction counts. Shown in the Activity tab, already read: nothing to answer, no notifications.
+ACTIVITY_KINDS = ("reaction", "share", "count")  # count: LinkedIn profile post counts
 MESSAGE_REPLY_CHARS = {"facebook_page": 2000, "instagram": 1000, "bluesky": 1000, "mastodon": 500}
 OPEN_ONLY_PLATFORMS = ["linkedin_person", "pinterest"]
 
@@ -170,12 +171,20 @@ _MASTODON_STEPS = ("On your Mastodon server open Preferences → Development →
 _LINKEDIN_STEPS = ("The company page app needs the Community Management API with {perm}. Check the app's Auth tab on "
                    "LinkedIn, then reconnect LinkedIn with Include company pages in Settings → Social accounts.")
 
+_LINKEDIN_PROFILE_STEPS = (
+    "Counts come from your company-pages LinkedIn app (the one with the Community Management API): in the LinkedIn "
+    "developer portal open that app's Auth tab and check r_member_postAnalytics is listed. Then in Settings → Social "
+    "accounts press Connect on LinkedIn, tick Include company pages and Also count comments and reactions on my "
+    "profile's posts, and sign in with the same LinkedIn user as this profile.")
+
 
 def permission_help(platform: str, permission: str) -> str:
     if permission in ("pages_messaging", "instagram_manage_messages"):
         return _META_MESSAGES_STEPS.format(perm=permission)
     if platform == "bluesky" and permission == "direct-message":
         return _BLUESKY_CHAT_STEPS
+    if platform == "linkedin_person":
+        return _LINKEDIN_PROFILE_STEPS
     if platform == "linkedin_org":
         return _LINKEDIN_STEPS.format(perm=permission)
     if platform == "facebook_page":

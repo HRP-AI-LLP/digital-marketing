@@ -166,7 +166,7 @@ export default function Inbox() {
         action={can("inbox.manage") ? <Button onClick={() => setShowListening(true)}><SlidersHorizontal size={15} /> Add keywords</Button> : undefined} />;
     else if (tab === "activity")
       empty = <EmptyState title="No reactions or reshares yet"
-        body="Reactions to your LinkedIn company page posts, and reshares of them, show up here. There's nothing to answer: it shows who's engaging." />;
+        body="Reactions to your LinkedIn company page posts, reshares of them, and how many comments and reactions your LinkedIn profile's posts get show up here. There's nothing to answer: it shows who's engaging." />;
     else if (tab === "messages")
       empty = <EmptyState title="No direct messages yet"
         body="Direct messages from Bluesky and Mastodon show up here, and from Facebook and Instagram once Meta approves messaging for your app (see Channels). LinkedIn doesn't let apps read messages."

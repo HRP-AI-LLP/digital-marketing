@@ -6,7 +6,7 @@ import json
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 import pytest
@@ -816,7 +816,7 @@ async def test_status_lists_open_only_platforms_and_refresh(client, org1):
     await make_post(org, li, "urn:li:share:1", text="Hiring trends 2026", url="https://www.linkedin.com/feed/update/urn:li:share:1")
     s = (await client.get("/inbox/status", headers=auth(org1))).json()
     row = next(a for a in s["accounts"] if a["id"] == str(li.id))
-    assert row["sync"] is False and "personal profiles" in row["note"]
+    assert row["sync"] is True and "personal profile" in row["note"]  # counts only (r_member_postAnalytics)
     assert any(p["url"].startswith("https://www.linkedin.com/") and p["platform"] == "linkedin_person" for p in s["open_posts"])
     assert {x["id"] for x in s["sources"]} >= {"web", "news", "bluesky", "mastodon", "youtube", "instagram"}
     r = await client.post("/inbox/refresh", headers=auth(org1), json={"what": "all"})
@@ -1026,3 +1026,69 @@ async def test_linkedin_page_comments_reactions_mentions_and_reshares(client, or
     s2 = next(a for a in st["accounts"] if a["id"] == str(acc2.id))
     assert s2["missing_permission"] == "r_organization_social"
     assert "rw_organization_admin, w_organization_social" in (s2["message"] or "")
+
+
+async def test_linkedin_page_refused_with_permission_granted_says_why(client, org1, mock):
+    org = org_of(org1)
+    acc = await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
+                             {"access_token": "lt", "scope": "r_organization_social,rw_organization_admin,w_organization_social"})
+    mock.on("GET", r"/rest/posts$", (403, {"message": "Not enough permissions to access: partnerApiPostsExternal.FINDER-author"}))
+    mock.on("GET", r"/rest/socialActions/.+/comments$", (403, {"message": "Member is not an admin of the organization"}))
+    await make_post(org, acc, "urn:li:share:8801")
+    await run_sync(org, acc.id)
+    st = (await client.get("/inbox/status", headers=auth(org1))).json()
+    a = next(x for x in st["accounts"] if x["id"] == str(acc.id))
+    assert a["missing_permission"] is None and a["ok"] is False
+    assert "Super admin" in a["message"] and "Member is not an admin" in a["message"]
+    assert "r_organization_social" in a["granted"] and a["last_attempt_at"]
+
+
+async def test_linkedin_profile_post_counts(client, org1, mock):
+    org = org_of(org1)
+    person = await make_account(org, "linkedin_person", f"urn:li:person:{uuid.uuid4().hex[:8]}", {"access_token": "pt",
+                                "scope": "openid,profile,email,w_member_social"}, name="Prashant")
+    post = f"urn:li:share:{uuid.uuid4().int % 10**10}"
+    await make_post(org, person, post, text="Why factories lose payroll hours",
+                    url=f"https://www.linkedin.com/feed/update/{post}/")
+    await run_sync(org, person.id)
+    st = (await client.get("/inbox/status", headers=auth(org1))).json()
+    a = next(x for x in st["accounts"] if x["id"] == str(person.id))
+    assert a["missing_permission"] == "r_member_postAnalytics" and "Include company pages" in a["permission_help"]
+
+    # the company-pages app's sign-in (same LinkedIn user) granted the counts
+    await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
+                       {"access_token": "ot", "scope": "rw_organization_admin,w_organization_social,r_organization_social,"
+                                                       "r_member_postAnalytics"})
+    counts = {"COMMENT": 2, "REACTION": 5, "RESHARE": 0}
+
+    def analytics(req):
+        assert req.headers["Authorization"] == "Bearer ot"
+        assert f"entity=(share:{quote(post, safe='')})" in str(req.url)
+        return httpx.Response(200, json={"elements": [{"count": counts[query(req)["queryType"]]}]})
+    mock.on("GET", r"/rest/memberCreatorPostAnalytics$", analytics)
+    await run_sync(org, person.id)
+    rows = await items(org, social_account_id=person.id)
+    assert len(rows) == 1 and rows[0].kind == "count" and rows[0].status == "read"
+    assert "2 comments, 5 reactions" in rows[0].text and rows[0].url.endswith(f"{post}/")
+    await run_sync(org, person.id)  # nothing changed: nothing new
+    assert len(await items(org, social_account_id=person.id)) == 1
+    counts.update(COMMENT=4)
+    await run_sync(org, person.id)
+    rows = await items(org, social_account_id=person.id)
+    assert len(rows) == 2 and "4 comments (+2)" in rows[1].text
+    r = await client.get("/inbox/items?tab=activity", headers=auth(org1))
+    got = r.json()["items"] if isinstance(r.json(), dict) else r.json()
+    assert str(rows[1].id) in {i["id"] for i in got}
+    one = (await client.get(f"/inbox/items/{rows[1].id}", headers=auth(org1))).json()
+    assert one["can_reply"] is False and "Open the post" in one["reply_blocked_reason"]
+    st = (await client.get("/inbox/status", headers=auth(org1))).json()
+    a = next(x for x in st["accounts"] if x["id"] == str(person.id))
+    assert a["ok"] and a["missing_permission"] is None
+
+
+def test_linkedin_profile_counts_scope_is_opt_in():
+    from app.services.social import linkedin as li
+
+    assert "r_member_postAnalytics" not in li.scopes({"company_pages": True, "app_variant": "pages"})
+    assert "r_member_postAnalytics" in li.scopes({"company_pages": True, "app_variant": "pages", "profile_activity": True})
+    assert "r_member_postAnalytics" not in li.scopes({"profile_activity": True})  # profile app: never

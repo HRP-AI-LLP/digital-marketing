@@ -43,12 +43,18 @@ def headers(tok: str, json_body: bool = True) -> dict:
     return h
 
 
+# Counts of comments / reactions / reshares on the member's own posts (Community Management API, opt-in: asking for a
+# permission the app doesn't have fails the whole sign-in).
+PROFILE_ACTIVITY_SCOPES = ["r_member_postAnalytics"]
+
+
 def scopes(options: dict) -> list[str]:
+    extra = PROFILE_ACTIVITY_SCOPES if options.get("profile_activity") and options.get("company_pages") else []
     if options.get("app_variant") == "pages":
-        return ORG_SCOPES  # the company-pages app has only the Community Management API
+        return ORG_SCOPES + extra  # the company-pages app has only the Community Management API
     if options.get("company_pages"):
         base = MEMBER_SCOPES if options.get("include_profile", True) else ["w_member_social"]
-        return base + ORG_SCOPES
+        return base + ORG_SCOPES + extra
     return MEMBER_SCOPES
 
 
