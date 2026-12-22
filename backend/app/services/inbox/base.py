@@ -172,10 +172,9 @@ _LINKEDIN_STEPS = ("The company page app needs the Community Management API with
                    "LinkedIn, then reconnect LinkedIn with Include company pages in Settings → Social accounts.")
 
 _LINKEDIN_PROFILE_STEPS = (
-    "Counts come from your company-pages LinkedIn app (the one with the Community Management API): in the LinkedIn "
-    "developer portal open that app's Auth tab and check r_member_postAnalytics is listed. Then in Settings → Social "
-    "accounts press Connect on LinkedIn, tick Include company pages and Also count comments and reactions on my "
-    "profile's posts, and sign in with the same LinkedIn user as this profile.")
+    "LinkedIn gives post counts only to your company-pages LinkedIn app (the one with the Community Management API; "
+    "its Auth tab must list r_member_postAnalytics). Press Turn on post counts and sign in to LinkedIn as the person "
+    "of this profile: the company page keeps its permissions.")
 
 
 def permission_help(platform: str, permission: str) -> str:

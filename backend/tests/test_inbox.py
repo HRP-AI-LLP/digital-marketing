@@ -1053,7 +1053,7 @@ async def test_linkedin_profile_post_counts(client, org1, mock):
     await run_sync(org, person.id)
     st = (await client.get("/inbox/status", headers=auth(org1))).json()
     a = next(x for x in st["accounts"] if x["id"] == str(person.id))
-    assert a["missing_permission"] == "r_member_postAnalytics" and "Include company pages" in a["permission_help"]
+    assert a["missing_permission"] == "r_member_postAnalytics" and "Turn on post counts" in a["permission_help"]
 
     # the company-pages app's sign-in (same LinkedIn user) granted the counts
     await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
@@ -1109,3 +1109,30 @@ async def test_linkedin_comments_need_the_feed_permission(client, org1, mock):
     assert a["missing_permission"] == "r_organization_social_feed" and a["reconnect"]
     from app.services.social import linkedin as li
     assert {"r_organization_social_feed", "w_organization_social_feed"} <= set(li.scopes({"company_pages": True, "app_variant": "pages"}))
+
+
+async def test_linkedin_reactions_error_keeps_the_comments(client, org1, mock):
+    org = org_of(org1)
+    acc = await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
+                             {"access_token": "lt", "scope": "r_organization_social,r_organization_social_feed"})
+    post = "urn:li:share:6601"
+    await make_post(org, acc, post)
+    mock.on("GET", r"/rest/posts$", (200, {"elements": []}))
+    t = int(NOW.timestamp() * 1000)
+    mock.on("GET", r"/rest/socialActions/.+/comments$", (200, {"elements": [{
+        "commentUrn": "urn:li:comment:(urn:li:share:6601,5)", "actor": "urn:li:person:x", "message": {"text": "Price?"},
+        "created": {"time": t}}]}))
+    seen = []
+
+    def reactions(req):
+        seen.append(str(req.url))
+        return httpx.Response(400, json={"message": "Invalid param. Please see errorDetails for more information."})
+    mock.on("GET", r"/rest/reactions/", reactions)
+    mock.on("GET", r"/rest/organizationalEntityNotifications$", (400, {"message": "Invalid param."}))
+    await run_sync(org, acc.id)
+    assert "sort=(value:REVERSE_CHRONOLOGICAL)" in seen[0]
+    rows = await items(org, social_account_id=acc.id)
+    assert [r.text for r in rows] == ["Price?"]
+    st = (await client.get("/inbox/status", headers=auth(org1))).json()
+    a = next(x for x in st["accounts"] if x["id"] == str(acc.id))
+    assert a["ok"] and any("reactions" in n for n in a["notes"])

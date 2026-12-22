@@ -825,6 +825,18 @@ async def test_reconnect_keeps_what_the_connection_does(client, hrp):
         async with platform_session() as s:
             assert (await s.get(OAuthState, q["state"][0])).data["options"]["company_pages"] is False
 
+        # profile post counts: the company-pages sign-in with r_member_postAnalytics, back to the inbox
+        r = await client.post(f"/social/accounts/{lp.id}/profile-counts", headers=auth(hrp), json={"return_to": "/inbox"})
+        assert r.status_code == 200, r.text
+        q = parse_qs(urlsplit(r.json()["authorize_url"]).query)
+        assert "r_member_postAnalytics" in q["scope"][0] and "r_organization_social_feed" in q["scope"][0]
+        async with platform_session() as s:
+            st = (await s.get(OAuthState, q["state"][0])).data
+        assert st["options"]["company_pages"] is True and st["options"]["profile_activity"] is True
+        assert st["return_to"] == "/inbox"
+        r = await client.post(f"/social/accounts/{li.id}/profile-counts", headers=auth(hrp))
+        assert r.status_code == 400
+
         r = await client.post(f"/social/accounts/{bs.id}/reconnect", headers=auth(hrp))
         assert r.status_code == 200 and r.json() == {"form": "bluesky"}
 

@@ -171,12 +171,15 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
 
 async def _reactions(c: httpx.AsyncClient, tok: str, post_urn: str, ref, org_urn: str, ctx: CollectContext) -> list[Incoming]:
     """Who reacted to a page post (newest first). Reactions are activity, not things to answer."""
-    r = await c.get(f"{li.REST}/reactions/(entity:{quote(post_urn, safe='')})",
-                    params={"q": "entity", "sort": "(value:REVERSE_CHRONOLOGICAL)", "count": 50},
-                    headers=li.headers(tok, False))
-    if r.status_code in (403, 404):
-        if r.status_code == 403:
-            ctx.notes.append(f"LinkedIn didn't share reactions (the sign-in needs {FEED_READ}).")
+    # Rest.li wants the parentheses of sort as they are (an encoded "(value:…)" is an "Invalid param")
+    r = await c.get(f"{li.REST}/reactions/(entity:{quote(post_urn, safe='')})"
+                    "?q=entity&sort=(value:REVERSE_CHRONOLOGICAL)&count=50", headers=li.headers(tok, False))
+    if r.status_code >= 400 and r.status_code != 401:  # reactions are extra: comments are still collected
+        note = (f"LinkedIn didn't share reactions (the sign-in needs {FEED_READ})." if r.status_code == 403
+                else f"LinkedIn didn't share reactions: {_linkedin_said(r) or r.status_code}")
+        if note not in ctx.notes:
+            ctx.notes.append(note)
+        log.info("linkedin reactions %s: %s %s", post_urn, r.status_code, r.text[:300])
         return []
     out: list[Incoming] = []
     for el in common.ok_json(r, "LinkedIn reactions").get("elements") or []:
@@ -201,12 +204,12 @@ async def _reactions(c: httpx.AsyncClient, tok: str, post_urn: str, ref, org_urn
 
 async def _page_activity(c: httpx.AsyncClient, tok: str, org_urn: str, posts: dict, ctx: CollectContext) -> list[Incoming]:
     """Mentions of the page in other posts, and reshares of the page's posts (LinkedIn's page activity feed)."""
-    r = await c.get(f"{li.REST}/organizationalEntityNotifications",
-                    params={"q": "criteria", "actions": "List(SHARE_MENTION,SHARE)", "organizationalEntity": org_urn,
-                            "count": 50}, headers=li.headers(tok, False))
-    if r.status_code in (400, 403, 404):
-        if r.status_code == 403:
-            ctx.notes.append("LinkedIn didn't share page mentions and reshares (needs the Community Management API).")
+    r = await c.get(f"{li.REST}/organizationalEntityNotifications?q=criteria&actions=List(SHARE_MENTION,SHARE)"
+                    f"&organizationalEntity={quote(org_urn, safe='')}&count=50", headers=li.headers(tok, False))
+    if r.status_code >= 400 and r.status_code != 401:  # extra: comments are still collected
+        ctx.notes.append("LinkedIn didn't share page mentions and reshares"
+                         + (f": {_linkedin_said(r)}" if r.status_code != 403 else " (needs the Community Management API)."))
+        log.info("linkedin page activity: %s %s", r.status_code, r.text[:300])
         return []
     out: list[Incoming] = []
     for el in common.ok_json(r, "LinkedIn page activity").get("elements") or []:

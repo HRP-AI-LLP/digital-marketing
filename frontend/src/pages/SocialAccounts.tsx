@@ -283,8 +283,9 @@ function AccountRow({ acc, canManage, autoForm }: { acc: SocialAccount; canManag
       </div>
       {canManage && (
         <div className="flex flex-wrap items-start gap-1">
-          {reconnect && <ReconnectButton accountId={acc.id} name={acc.name} onForm={setForm}
-            variant={acc.status === "connected" ? "secondary" : "primary"} />}
+          {/* always offered: signing in again also picks up permissions added since (comments, counts …) */}
+          {acc.status !== "manual" && <ReconnectButton accountId={acc.id} name={acc.name} onForm={setForm}
+            variant={!reconnect ? "ghost" : acc.status === "connected" ? "secondary" : "primary"} />}
           {acc.status !== "manual" && (
             <Button variant="secondary" onClick={() => check.mutate()} disabled={check.isPending} title="Refresh access and check the account works">
               <RefreshCw size={14} className={check.isPending ? "animate-spin" : ""} /> {check.isPending ? "Checking…" : "Check now"}

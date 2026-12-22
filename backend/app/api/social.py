@@ -628,6 +628,26 @@ async def reconnect(aid: uuid.UUID, body: ReconnectIn | None = None, ctx: Contex
     return out
 
 
+@router.post("/accounts/{aid}/profile-counts")
+async def profile_counts(aid: uuid.UUID, body: ReconnectIn | None = None,
+                         ctx: Context = Depends(require("integration.manage"))):
+    """LinkedIn profile: turn on comment / reaction counts in the Inbox. LinkedIn gives them (r_member_postAnalytics)
+    only to the company-pages app (Community Management API), so this signs in there, keeping the company page's
+    permissions, and adds the counts permission. Sign in as the LinkedIn user of this profile."""
+    acc = await _get(ctx, aid)
+    if acc.platform != "linkedin_person":
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Post counts are for LinkedIn profiles.")
+    opts = {"company_pages": True, "include_profile": False, "profile_activity": True}
+    page = await ctx.session.scalar(select(SocialAccount).where(SocialAccount.platform == "linkedin_org",
+                                                                SocialAccount.status != "disconnected").limit(1))
+    if page is not None:
+        opts = {**(await reconnect_options(ctx, page)), **opts}
+    out = await start_oauth(ctx, "linkedin", opts, (body.return_to if body else None))
+    _audit(ctx, "social.reconnect", acc, f"Started turning on LinkedIn post counts for {acc.name}")
+    await ctx.session.commit()
+    return out
+
+
 @router.delete("/accounts/{aid}", status_code=204)
 async def remove_account(aid: uuid.UUID, ctx: Context = Depends(require("integration.manage"))):
     acc = await _get(ctx, aid)

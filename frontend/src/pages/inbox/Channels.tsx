@@ -1,7 +1,9 @@
 import { Link } from "react-router-dom";
-import { AlertTriangle, CheckCircle2, ExternalLink, Link2Off } from "lucide-react";
+import { useMutation } from "@tanstack/react-query";
+import { AlertTriangle, CheckCircle2, ExternalLink, Link2Off, PlugZap } from "lucide-react";
+import { api } from "../../api/client";
 import { useAuth } from "../../auth/AuthContext";
-import { Card } from "../../components/ui";
+import { Button, Card } from "../../components/ui";
 import { ReconnectButton } from "../../components/ReconnectButton";
 import { PlatformMark, ago, type Status } from "./shared";
 
@@ -61,8 +63,8 @@ export default function Channels({ status }: { status: Status }) {
                         <p className="mt-1">{a.messages.message}</p>
                       </details>
                     )}
-                    {a.platform === "linkedin_person" && a.missing_permission && can("integration.view") ? (
-                      <Link to="/settings/accounts" className="mt-1.5 inline-block text-xs font-medium text-primary-700 hover:underline">Go to Social accounts</Link>
+                    {a.platform === "linkedin_person" && a.missing_permission ? (
+                      can("integration.manage") ? <ProfileCountsButton accountId={a.id} /> : null
                     ) : (a.reconnect || !!a.missing_permission) && can("integration.manage") && (
                       <div className="mt-1.5"><ReconnectButton accountId={a.id} name={a.name} returnTo="/inbox" compact /></div>
                     )}
@@ -107,5 +109,22 @@ export default function Channels({ status }: { status: Status }) {
         </section>
       </div>
     </Card>
+  );
+}
+
+
+// LinkedIn profile: post counts come from the company-pages app; this signs in there (keeping the page's permissions).
+function ProfileCountsButton({ accountId }: { accountId: string }) {
+  const go = useMutation({
+    mutationFn: () => api<{ authorize_url: string }>(`/social/accounts/${accountId}/profile-counts`, { method: "POST", json: { return_to: "/inbox" } }),
+    onSuccess: (d) => { window.location.href = d.authorize_url; },
+  });
+  return (
+    <div className="mt-1.5">
+      <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => go.mutate()} disabled={go.isPending}>
+        <PlugZap size={13} /> {go.isPending ? "Opening LinkedIn…" : "Turn on post counts"}
+      </Button>
+      {go.error && <p className="mt-1 text-xs text-danger">{(go.error as Error).message}</p>}
+    </div>
   );
 }
