@@ -459,3 +459,84 @@ async def next_idea(session: AsyncSession, rnd: random.Random | None = None) -> 
     opp.used_count = (opp.used_count or 0) + 1
     await session.flush()
     return opp
+
+
+# ----------------------------------------------------------------------------- which product is this about?
+FACTS_CHARS = 5000
+
+
+async def _profiles(session: AsyncSession) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for e in (await session.scalars(select(CompanyEntity).where(CompanyEntity.type == "product"))).all():
+        prof = (e.data or {}).get("demo_profile")
+        if prof:
+            out[key(e.name)] = prof
+    return out
+
+
+def facts_text(demo: media_policy.Demo, prof: dict | None) -> str:
+    """Everything the studio knows about a product, for writing about it (replies, posts)."""
+    parts = [brief_text(demo.product, prof, max_chars=FACTS_CHARS) if prof else f"Product: {demo.product}"]
+    if demo.notes:
+        parts.append(f"In the owner's words: {demo.notes}")
+    if demo.urls:
+        parts.append(f"Product page: {demo.urls[0]}")
+    if not prof:
+        parts.append("(Not analysed yet: only the facts above are known.)")
+    return "\n".join(parts)[:FACTS_CHARS + 600]
+
+
+async def identify(session: AsyncSession, *, comment: str | None = None, post_text: str | None = None,
+                   post_id=None, thread: list[str] | None = None, limit: int = 2) -> list[dict]:
+    """The My Products the conversation is about, most likely first: [{"product", "facts", "why"}].
+    1. the post was planned from a product idea (post.meta.product); 2. the product's name or keywords appear in the
+    post, the comment or the thread (the post counts most); 3. otherwise the product profile that company-knowledge
+    search ranks first for the comment and the post."""
+    brand = await session.scalar(select(BrandProfile).limit(1))
+    demos_ = media_policy.from_settings(brand.settings if brand else None).demos
+    if not demos_:
+        return []
+    by_key = {key(d.product): d for d in demos_}
+    score: dict[str, float] = {}
+    why: dict[str, str] = {}
+    post = None
+    if post_id:
+        from app.models import Post
+
+        post = await session.get(Post, post_id)
+    if post is not None:
+        named = key(str((post.meta or {}).get("product") or ""))
+        if named in by_key:
+            score[named] = score.get(named, 0) + 10
+            why[named] = "the post was written about it"
+        post_text = post_text or post.text
+        extra = " ".join(str(x) for x in (post.topic, getattr(post, "title", None)) if x)
+        post_text = f"{extra} {post_text or ''}".strip()
+    for weight, label, text in ((3, "named in the post", post_text), (2, "named in the comment", comment),
+                                (1, "named in the conversation", " ".join(thread or []))):
+        if not text:
+            continue
+        for k, d in by_key.items():
+            if d.matches(text):
+                score[k] = score.get(k, 0) + weight
+                why.setdefault(k, label)
+    if not score:
+        from app.services import knowledge
+
+        query = " ".join(x for x in (comment, (post_text or "")[:600]) if x).strip()
+        try:
+            hits = await knowledge.retrieve(session, query, k=4) if query else []
+        except Exception:  # noqa: BLE001
+            hits = []
+        for h in hits[:2]:
+            title = str(h.get("title") or "")
+            if title.endswith(": product profile"):
+                k = key(title.removesuffix(": product profile"))
+                if k in by_key:
+                    score[k] = 0.5
+                    why[k] = "closest match in company knowledge"
+                    break
+    profiles = await _profiles(session)
+    ranked = sorted(score, key=lambda k: -score[k])[:limit]
+    return [{"product": by_key[k].product, "facts": facts_text(by_key[k], profiles.get(k)), "why": why.get(k, "")}
+            for k in ranked]

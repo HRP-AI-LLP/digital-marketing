@@ -1136,3 +1136,15 @@ async def test_linkedin_reactions_error_keeps_the_comments(client, org1, mock):
     st = (await client.get("/inbox/status", headers=auth(org1))).json()
     a = next(x for x in st["accounts"] if x["id"] == str(acc.id))
     assert a["ok"] and any("reactions" in n for n in a["notes"])
+
+
+def test_suggested_replies_are_short_plain_and_whole_sentences():
+    from app.services.inbox import suggest
+
+    out = suggest._clean([
+        "Spot on, ambiguous policy language *is* the real pain point. Thank you for sharing this. " * 4,
+        "Thank you! See [https://hrpai.in/ai-studio](https://hrpai.in/ai-studio) for **details**.",
+    ], suggest.short_limit("linkedin_org", "comment"), [])
+    assert len(out[0]) <= 280 and out[0].endswith(".") and "*" not in out[0]
+    assert out[1] == "Thank you! See https://hrpai.in/ai-studio for details."
+    assert suggest.short_limit("bluesky") == 280 and suggest.short_limit("facebook_page", "message") == 400

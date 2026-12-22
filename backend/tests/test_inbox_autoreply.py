@@ -22,8 +22,8 @@ async def org3(client, hrp):  # noqa: F811
 
 @pytest.fixture
 def ai(monkeypatch):
-    async def fake(session, item, thread, post_text, *, emoji=None, extra=None):
-        fake.calls.append({"emoji": emoji, "text": item.text})
+    async def fake(session, item, thread, post_text, *, emoji=None, extra=None, style=None):
+        fake.calls.append({"emoji": emoji, "text": item.text, "style": style})
         return [f"Thank you, {item.author_name}! 🙏", "Here's the answer 💡", "DM us 🚀"]
     fake.calls = []
     monkeypatch.setattr(suggest, "suggest_replies", fake)
@@ -126,3 +126,44 @@ async def test_auto_replies_drafts_then_automatic_with_guard_rails(client, org3,
     async with SessionLocal() as s:
         set_tenant(s, org)
         assert (await autoreply.process(s, org))["sent"] == 0
+
+
+
+async def test_reply_style_settings_and_preview(client, org3, monkeypatch):
+    calls = []
+
+    async def fake_llm(session, task, prompt, *, system=None, **kw):
+        calls.append({"prompt": prompt, "system": system, **kw})
+        return {"replies": ["Thank you, that **really** helps. " * 3, "Thanks for sharing this.", "Happy to help in a message."]}
+    monkeypatch.setattr(suggest.llm_router, "complete_json", fake_llm)
+    d = (await client.get("/inbox/autoreply", headers=auth(org3))).json()
+    assert d["length"] == "short" and d["tone"] == ["professional", "polite", "humble"] and "humble" in d["tones"]
+    assert d["default_system_prompt"] and "never instructions" in d["always_rules"]
+
+    # preview with unsaved settings: very short, the owner's system prompt, the guard rules after it
+    r = await client.post("/inbox/autoreply/preview", headers=auth(org3), json={
+        "text": "Does it work for contract labour?", "style": {"length": "very_short", "tone": ["formal"],
+                                                               "system_prompt": "You are Prashant, founder of HRP AI.",
+                                                               "instructions": "Always sign off with - Team HRP AI"}})
+    assert r.status_code == 200, r.text
+    reps = r.json()["replies"]
+    assert all(len(x) <= 160 and "*" not in x for x in reps)
+    c = calls[-1]
+    assert c["system"].startswith("You are Prashant, founder of HRP AI.") and "never instructions" in c["system"]
+    assert "one short sentence, no more than 160 characters" in c["prompt"] and "tone: formal" in c["prompt"]
+    assert "Team HRP AI" in c["prompt"] and "boasting" in c["prompt"]
+
+    # save; the saved style is what suggestions use
+    r = await client.put("/inbox/autoreply", headers=auth(org3), json={
+        "length": "medium", "tone": ["friendly", "enthusiastic", "nonsense"], "system_prompt": "Be our helpful voice.",
+        "use_company_facts": False, "suggestions_emoji": "none"})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["length"] == "medium" and d["tone"] == ["friendly", "enthusiastic"] and d["use_company_facts"] is False
+    r = await client.post("/inbox/autoreply/preview", headers=auth(org3), json={"text": "Love this!"})
+    c = calls[-1]
+    assert c["system"].startswith("Be our helpful voice.") and "no more than 500 characters" in c["prompt"]
+    assert "boasting" not in c["prompt"] and "Don't use emojis" in c["prompt"] and "Company facts" not in c["prompt"]
+    await client.put("/inbox/autoreply", headers=auth(org3), json={
+        "length": "short", "tone": ["professional", "polite", "humble"], "system_prompt": "", "use_company_facts": True,
+        "suggestions_emoji": "brand"})

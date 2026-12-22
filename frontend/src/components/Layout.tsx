@@ -212,7 +212,11 @@ export default function Layout() {
   );
 
   return (
-    <div className="flex h-full">
+    // The shell is exactly the window's height and only <main> scrolls. "relative" on <main> keeps absolutely placed
+    // helpers (screen-reader-only text, hidden inputs) inside its scroll area: without it they were placed against the
+    // page itself, made the page taller than the window, and focusing the reply box scrolled the whole page into
+    // blank space.
+    <div className="flex h-full overflow-hidden">
       <aside className="hidden w-64 shrink-0 lg:block">{rail}</aside>
       {mobileOpen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
@@ -226,7 +230,7 @@ export default function Layout() {
           <img src="/logo-mark.png" alt="" className="h-6 w-6" />
           <span className="font-semibold truncate">{session.organization?.name ?? "Platform"}</span>
         </div>
-        <main className="flex-1 overflow-y-auto">
+        <main className="relative flex-1 overflow-y-auto">
           <div className="mx-auto max-w-[1120px] px-4 py-8 sm:px-8">
             {session.demo ? (
               <div className="mb-4 rounded-lg border border-primary-200 bg-primary-50 px-4 py-2 text-sm text-primary-800">

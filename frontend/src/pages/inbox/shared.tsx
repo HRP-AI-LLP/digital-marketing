@@ -1,5 +1,6 @@
 import { AlertTriangle, AtSign, Globe, HelpCircle, Newspaper, Smile, Frown, Minus } from "lucide-react";
 import type { ReactNode } from "react";
+import { PlatformLogo, hasPlatformLogo } from "../../components/PlatformLogo";
 
 export type Author = { name: string | null; handle: string | null; avatar_url: string | null; url: string | null };
 export type AccountRef = {
@@ -14,7 +15,7 @@ export type InboxItem = {
   text: string | null; title: string | null; published_at: string | null; created_at: string; language: string | null;
   is_own: boolean; status: "new" | "read" | "replied" | "archived"; assigned_to: { id: string; name: string } | null;
   sentiment: Sentiment | null; sentiment_source: string | null; priority: boolean; keyword: string | null;
-  engagement: number | null; ai_suggestions: string[]; reply_text: string | null; replied_at: string | null;
+  engagement: number | null; ai_suggestions: string[]; products?: { product: string; why: string }[]; reply_text: string | null; replied_at: string | null;
   reply_error: string | null; liked_at: string | null; can_reply: boolean; can_like: boolean;
   auto_reply?: { state: "drafted" | "sent" | "skipped" | "failed" | "approved"; text?: string; reason?: string; at?: string } | null;
   auto_sent?: boolean;
@@ -53,6 +54,7 @@ const MARKS: Record<string, string> = {
 };
 
 export function PlatformMark({ platform, label, size = "sm" }: { platform: string; label: string; size?: "sm" | "xs" }) {
+  if (hasPlatformLogo(platform)) return <PlatformLogo platform={platform} size={size === "xs" ? 16 : 20} title={label} />;
   const cls = size === "xs" ? "h-4 min-w-4 text-[9px]" : "h-5 min-w-5 text-[10px]";
   const icon = platform === "web" ? <Globe size={size === "xs" ? 10 : 12} /> : platform === "news" ? <Newspaper size={size === "xs" ? 10 : 12} /> : MARKS[platform] ?? platform.slice(0, 2);
   return (

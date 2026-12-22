@@ -29,9 +29,15 @@ from app.services.inbox.base import CAPABILITIES
 
 log = logging.getLogger("inbox.autoreply")
 
+# How replies are written (suggestions in the Inbox and automatic replies alike): see suggest.py.
+LENGTHS = ("very_short", "short", "medium", "platform")
+TONES = ("professional", "polite", "humble", "friendly", "warm", "formal", "casual", "enthusiastic", "witty", "empathetic")
+DEFAULT_TONE = ["professional", "polite", "humble"]
 DEFAULTS = {"enabled": False, "mode": "draft", "platforms": [], "emoji": "rich",
             "sentiments": ["positive", "neutral", "question"], "delay_minutes": 5, "max_per_day": 30,
-            "instructions": "", "started_at": None}
+            "instructions": "", "started_at": None,
+            "length": "short", "tone": DEFAULT_TONE, "system_prompt": "", "use_company_facts": True,
+            "suggestions_emoji": "brand"}
 MAX_AGE = timedelta(days=3)
 PER_PERSON_PER_THREAD = 2
 BATCH = 15
@@ -45,7 +51,19 @@ def settings_of(org: Organization | None) -> dict:
     out["delay_minutes"] = max(0, min(720, int(out.get("delay_minutes") or 0)))
     out["max_per_day"] = max(1, min(500, int(out.get("max_per_day") or 30)))
     out["sentiments"] = [s for s in out.get("sentiments") or [] if s in ("positive", "neutral", "question")]
+    out["length"] = out["length"] if out.get("length") in LENGTHS else "short"
+    out["tone"] = [t for t in out.get("tone") or [] if t in TONES][:5]
+    out["system_prompt"] = str(out.get("system_prompt") or "")[:4000]
+    out["instructions"] = str(out.get("instructions") or "")[:1000]
+    out["use_company_facts"] = bool(out.get("use_company_facts", True))
+    out["suggestions_emoji"] = out["suggestions_emoji"] if out.get("suggestions_emoji") in ("none", "light", "rich", "brand") else "brand"
     return out
+
+
+def style_of(cfg: dict) -> dict:
+    """The reply-writing part of the settings (what suggest_replies uses)."""
+    return {k: cfg[k] for k in ("length", "tone", "system_prompt", "instructions", "use_company_facts",
+                                "suggestions_emoji")}
 
 
 def save_settings(org: Organization, patch: dict) -> dict:
@@ -175,11 +193,10 @@ async def process(session: AsyncSession, org_id: uuid.UUID) -> dict:
             continue
         post = await session.get(Post, item.post_id) if item.post_id else None
         emoji = None if cfg["emoji"] == "brand" else cfg["emoji"]
-        extra = ("Write it as the company, sounding like a real person. Keep it short (one or two sentences). "
-                 + (cfg["instructions"] or ""))
+        extra = "Write it as the company, sounding like a real person."
         try:
             options = await suggest_replies(session, item, await thread_of(session, item), post.text if post else None,
-                                            emoji=emoji, extra=extra)
+                                            emoji=emoji, extra=extra, style=style_of(cfg))
         except Exception as e:  # noqa: BLE001 - no AI model: try again next run
             log.info("auto-reply suggestion failed for %s: %s", item.id, e)
             _mark(item, state="failed", reason=f"AI writer unavailable: {str(e)[:160]}", tries=st.get("tries", 0) + 1)

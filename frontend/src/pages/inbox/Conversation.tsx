@@ -85,8 +85,8 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
     onError: () => qc.invalidateQueries({ queryKey: ["inbox-item", id] }),
   });
   const suggest = useMutation({
-    mutationFn: () => api<{ suggestions: string[] }>(`/inbox/items/${id}/suggest`, { method: "POST" }),
-    onSuccess: (r) => qc.setQueryData<Detail>(["inbox-item", id], (d) => d && { ...d, item: { ...d.item, ai_suggestions: r.suggestions } }),
+    mutationFn: () => api<{ suggestions: string[]; products: { product: string; why: string }[] }>(`/inbox/items/${id}/suggest`, { method: "POST" }),
+    onSuccess: (r) => qc.setQueryData<Detail>(["inbox-item", id], (d) => d && { ...d, item: { ...d.item, ai_suggestions: r.suggestions, products: r.products } }),
   });
   const insertSaved = (snippet: string, note: string | null) => {
     const el = document.getElementById("inbox-reply") as HTMLTextAreaElement | null;
@@ -236,7 +236,11 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
             )}
             {it.ai_suggestions.length > 0 && (
               <div className="mb-3">
-                <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted"><Sparkles size={13} className="text-secondary-600" /> Suggested replies — pick one to edit</div>
+                <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted"><Sparkles size={13} className="text-secondary-600" /> Suggested replies — pick one to edit
+                  {(it.products ?? []).map((p) => (
+                    <span key={p.product} title={`Written with everything known about ${p.product} (${p.why})`}
+                      className="ml-1 rounded-full bg-primary-50 px-2 py-0.5 text-[11px] font-medium text-primary-800 ring-1 ring-primary-100">About {p.product}</span>
+                  ))}</div>
                 <div className="flex flex-col gap-1.5">
                   {it.ai_suggestions.map((s, i) => (
                     <button key={i} type="button" onClick={() => { setText(s); document.getElementById("inbox-reply")?.focus(); }}

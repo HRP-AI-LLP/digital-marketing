@@ -66,6 +66,7 @@ def _item_out(i: InboxItem, users: dict[uuid.UUID, User], accounts: dict[uuid.UU
         "reply_text": i.reply_text, "replied_at": i.replied_at, "reply_error": i.reply_error, "liked_at": i.liked_at,
         "can_reply": ok, "can_like": can_like(i), "auto_reply": autoreply.state_of(i),
         "auto_sent": bool((i.raw or {}).get("auto_reply")) and i.is_own,
+        "products": (i.raw or {}).get("products") or [],  # My Products the AI found this is about
     }
 
 
@@ -298,7 +299,7 @@ async def suggest(item_id: uuid.UUID, ctx: Context = Depends(require("inbox.repl
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "The AI model didn't return usable suggestions. Try again.")
     it.ai_suggestions = options
     await ctx.session.commit()
-    return {"suggestions": options}
+    return {"suggestions": options, "products": (it.raw or {}).get("products") or []}
 
 
 @router.post("/items/{item_id}/like")
@@ -481,10 +482,45 @@ class AutoReplyIn(BaseModel):
     delay_minutes: int | None = Field(None, ge=0, le=720)
     max_per_day: int | None = Field(None, ge=1, le=500)
     instructions: str | None = Field(None, max_length=1000)
+    # how replies are written (suggestions and automatic replies)
+    length: Literal["very_short", "short", "medium", "platform"] | None = None
+    tone: list[str] | None = Field(None, max_length=5)
+    system_prompt: str | None = Field(None, max_length=4000)
+    use_company_facts: bool | None = None
+    suggestions_emoji: Literal["none", "light", "rich", "brand"] | None = None
 
 
 def _autoreply_out(cfg: dict) -> dict:
-    return {**cfg, "available_platforms": [{"id": p, "label": _label(p)} for p in autoreply.replyable_platforms()]}
+    from app.services.inbox.suggest import GUARD, PERSONA
+
+    return {**cfg, "available_platforms": [{"id": p, "label": _label(p)} for p in autoreply.replyable_platforms()],
+            "tones": list(autoreply.TONES), "default_system_prompt": PERSONA, "always_rules": GUARD}
+
+
+class PreviewIn(BaseModel):
+    text: str = Field(min_length=1, max_length=1500)  # a sample comment
+    platform: str = "linkedin_org"
+    post: str | None = Field(None, max_length=1500)
+    style: AutoReplyIn | None = None  # unsaved settings to try (default: the saved ones)
+
+
+@router.post("/autoreply/preview")
+async def preview_replies(body: PreviewIn, ctx: Context = Depends(require("inbox.view"))):
+    """Suggestions for a sample comment with the given (or saved) reply settings: nothing is stored or sent."""
+    from app.models import Organization
+
+    org = await ctx.session.get(Organization, ctx.org_id)
+    cfg = autoreply.settings_of(org)
+    if body.style is not None:
+        patch = {k: v for k, v in body.style.model_dump(exclude_unset=True).items() if v is not None}
+        cfg = autoreply.settings_of(type("O", (), {"publishing": {"inbox_autoreply": {**cfg, **patch}}})())
+    item = InboxItem(organization_id=ctx.org_id, platform=body.platform if body.platform in CAPABILITIES else "linkedin_org",
+                     kind="comment", text=body.text, author_name="Sample commenter", source="account")
+    try:
+        options = await suggest_replies(ctx.session, item, [], body.post, style=autoreply.style_of(cfg))
+    except (NoProviderError, AllProvidersFailed) as e:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, f"AI writer unavailable: {e}") from None
+    return {"replies": options}
 
 
 @router.get("/autoreply")
@@ -508,7 +544,7 @@ async def put_autoreply(body: AutoReplyIn, ctx: Context = Depends(require("inbox
     audit.record(ctx.session, action="inbox.autoreply", organization_id=ctx.org_id, actor=ctx.user,
                  entity_type="organization", entity_id=ctx.org_id,
                  summary=("Turned on" if cfg["enabled"] else "Turned off") + f" AI replies ({cfg['mode']})",
-                 details={k: v for k, v in patch.items() if k != "instructions"})
+                 details={k: v for k, v in patch.items() if k not in ("instructions", "system_prompt")})
     await ctx.session.commit()
     if cfg["enabled"]:
         await enqueue(ctx.session, "inbox.sync", ctx.org_id, {}, dedupe_key=f"inbox.sync:{ctx.org_id}", priority=7)

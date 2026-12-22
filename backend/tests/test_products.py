@@ -259,3 +259,55 @@ async def test_validation(client):
     assert r.status_code == 400
     r = await client.post("/products", headers=o["h"], json={"product": "X", "login_url": "x.example"})
     assert r.status_code == 422
+
+
+async def test_replies_know_the_product_they_are_about(client, monkeypatch):
+    """A comment on a post about a product: the reply prompt carries everything known about that product."""
+    from app.models import Post
+    from app.models.inbox import InboxItem
+    from app.services.inbox import suggest
+
+    o = await new_org(client)
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        from app.services import content as svc
+        b = await svc.get_brand(s, o["id"])
+        b.settings = {**(b.settings or {}), "media": {"demos": [
+            {"product": "HRP HRMS", "keywords": ["payroll"], "urls": ["https://hrpai.in/products/hrms"]},
+            {"product": "Vision AI", "keywords": ["camera", "machine utilisation"], "urls": ["https://hrpai.in/vision"]}]}}
+        demo = media_policy.from_settings(b.settings).demos[0]
+        await products.save_profile(s, o["id"], demo, products.normalize(PROFILE, "HRP HRMS"), [])
+        await s.commit()
+
+    prompts = []
+
+    async def fake(session, task, prompt, **kw):
+        prompts.append(prompt)
+        return {"replies": ["Thank you."]}
+    monkeypatch.setattr(suggest.llm_router, "complete_json", fake)
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        # 1. named in the post
+        it = InboxItem(organization_id=uuid.UUID(str(o["id"])), platform="linkedin_org", kind="comment", source="account",
+                       text="Does it handle ESI too?", author_name="Asha")
+        await suggest.suggest_replies(s, it, [], "Close payroll in a day with HRP HRMS.")
+        assert "about our product HRP HRMS (named in the post)" in prompts[-1]
+        assert "Runs monthly payroll with PF and ESI" in prompts[-1] and "https://hrpai.in/products/hrms" in prompts[-1]
+        assert "Vision AI" not in prompts[-1]
+        assert it.raw["products"] == [{"product": "HRP HRMS", "why": "named in the post"}]
+        # 2. a post written from a product idea, comment naming nothing
+        post = Post(organization_id=uuid.UUID(str(o["id"])), text="Plant downtime costs more than you think.",
+                    meta={"product": "Vision AI"}, status="published", platform="linkedin_org")
+        s.add(post)
+        await s.flush()
+        it2 = InboxItem(organization_id=uuid.UUID(str(o["id"])), platform="linkedin_org", kind="comment", source="account",
+                        text="Interesting, how does it work?", author_name="Ravi", post_id=post.id)
+        await suggest.suggest_replies(s, it2, [], None)
+        assert "about our product Vision AI (the post was written about it)" in prompts[-1]
+        assert "Not analysed yet" in prompts[-1]
+        # 3. nothing to go on: no product facts
+        it3 = InboxItem(organization_id=uuid.UUID(str(o["id"])), platform="linkedin_org", kind="comment", source="account",
+                        text="Happy new year!", author_name="Meena")
+        await suggest.suggest_replies(s, it3, [], "Wishing everyone a great year.")
+        assert "about our product" not in prompts[-1] and it3.raw["products"] == []
+        await s.rollback()
