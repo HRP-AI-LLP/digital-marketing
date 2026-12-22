@@ -50,6 +50,12 @@ class Conn:
         spec = BY_ID.get(self.provider)
         return bool(spec and spec.local)
 
+    @property
+    def slow(self) -> bool:
+        """Runs on a single GPU (local, or a local model reached over a tunnel): long timeouts, one call at a time."""
+        spec = BY_ID.get(self.provider)
+        return bool(spec and (spec.local or spec.slow))
+
 
 def _err(resp: httpx.Response) -> ProviderError:
     try:
@@ -75,7 +81,7 @@ async def chat(
     c: Conn, model: str, messages: list[dict], *, system: str | None = None, json_mode: bool = False,
     temperature: float = 0.7, max_tokens: int = 1500,
 ) -> ChatResult:
-    if c.local:
+    if c.slow:
         async with LOCAL_GPU_LOCK:
             return await _chat(c, model, messages, system, json_mode, temperature, max_tokens)
     return await _chat(c, model, messages, system, json_mode, temperature, max_tokens)
@@ -83,7 +89,7 @@ async def chat(
 
 async def _chat(c, model, messages, system, json_mode, temperature, max_tokens) -> ChatResult:
     t0 = time.perf_counter()
-    async with httpx.AsyncClient(timeout=LOCAL_TIMEOUT if c.local else TIMEOUT) as http:
+    async with httpx.AsyncClient(timeout=LOCAL_TIMEOUT if c.slow else TIMEOUT) as http:
         if c.style == "anthropic":
             body = {"model": model, "max_tokens": max_tokens, "temperature": temperature, "messages": messages}
             sys = system or ""
@@ -130,7 +136,7 @@ async def embed(c: Conn, model: str, texts: list[str]) -> tuple[list[list[float]
         raise ProviderError("Anthropic has no embeddings API; route 'embed' to another provider.", retryable=False)
 
     async def go():
-        async with httpx.AsyncClient(timeout=LOCAL_TIMEOUT if c.local else TIMEOUT) as http:
+        async with httpx.AsyncClient(timeout=LOCAL_TIMEOUT if c.slow else TIMEOUT) as http:
             r = await http.post(f"{c.base_url.rstrip('/')}/embeddings", json={"model": model, "input": texts}, headers=_headers(c))
             if r.status_code >= 400:
                 raise _err(r)
@@ -138,7 +144,7 @@ async def embed(c: Conn, model: str, texts: list[str]) -> tuple[list[list[float]
             vecs = [d["embedding"] for d in sorted(data["data"], key=lambda d: d.get("index", 0))]
             return vecs, (data.get("usage") or {}).get("prompt_tokens", 0)
 
-    if c.local:
+    if c.slow:
         async with LOCAL_GPU_LOCK:
             return await go()
     return await go()

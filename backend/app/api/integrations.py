@@ -120,7 +120,8 @@ async def catalog(ctx: Context = Depends(require("integration.view"))):
     return {
         "providers": [
             {"id": p.id, "kind": p.kind, "label": p.label, "style": p.style, "base_url": p.base_url, "key": p.key,
-             "free": p.free, "docs": p.docs, "examples": list(p.examples), "local": p.local,
+             "free": p.free, "docs": p.docs, "examples": list(p.examples), "local": p.local, "slow": p.slow,
+             "setup": list(p.setup),
              "offered": p.id not in hidden,
              "fields": [{"name": n, "label": lbl, "secret": s} for n, lbl, s in p.fields]}
             for p in CATALOG

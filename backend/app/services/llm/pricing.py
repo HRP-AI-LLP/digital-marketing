@@ -205,7 +205,7 @@ def _custom(settings: dict, model: str, kind: str, tin: int, tout: int, units: i
 
 def default_billing(provider: str) -> str:
     spec = BY_ID.get(provider)
-    if provider in FREE_PROVIDERS or (spec and spec.local):
+    if provider in FREE_PROVIDERS or (spec and (spec.local or spec.slow)):
         return "free"
     note = (spec.free if spec else "").lower()
     return "free" if note.startswith(("free", "limited free")) else "paid"
@@ -232,8 +232,8 @@ def cost(provider: str, settings: dict | None, model: str, kind: str, tin: int =
     value = custom if custom is not None else (listed or 0.0)
     if custom is not None:
         return Cost(round(custom, 6), round(custom, 6), "custom", key)
-    if (spec and spec.local) or provider in FREE_PROVIDERS:
-        return Cost(0.0, round(listed or 0.0, 6), "local" if spec and spec.local else "free", key)
+    if (spec and (spec.local or spec.slow)) or provider in FREE_PROVIDERS:
+        return Cost(0.0, round(listed or 0.0, 6), "local" if spec and (spec.local or spec.slow) else "free", key)
     if provider == "openrouter" and model.endswith(":free"):
         return Cost(0.0, 0.0, "free_model", key)
     if billing_of(provider, settings) == "free":

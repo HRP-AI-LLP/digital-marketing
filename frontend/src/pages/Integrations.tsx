@@ -11,7 +11,7 @@ import {
 
 export type Spec = {
   id: string; kind: string; label: string; style: string; base_url: string; key: boolean; free: string; docs: string;
-  examples: string[]; local: boolean; fields: { name: string; label: string; secret: boolean }[];
+  examples: string[]; local: boolean; slow?: boolean; setup?: string[]; fields: { name: string; label: string; secret: boolean }[];
   /** False for developer apps of switched-off platforms (TikTok in India): not offered for new setups. */
   offered?: boolean;
 };
@@ -109,6 +109,31 @@ function ModelPicker({ value, onChange, list, want, placeholder, className = "",
 }
 
 // ------------------------------------------------------------------ add / edit
+function codeify(text: string) {
+  return text.split("`").map((part, i) => (i % 2 === 1
+    ? <code key={i} className="rounded bg-black/[0.06] px-1 py-0.5 font-mono text-[0.85em] dark:bg-white/10">{part}</code>
+    : <span key={i}>{part}</span>));
+}
+
+function SetupGuide({ spec }: { spec: Spec }) {
+  const [open, setOpen] = useState(true);
+  if (!spec.setup?.length) return null;
+  return (
+    <div className="rounded-lg border border-line p-3">
+      <button type="button" onClick={() => setOpen(!open)} className="flex w-full items-center gap-2 text-sm font-medium">
+        <PlugZap size={15} className="text-primary-700" /> Step-by-step: use your local models through a Cloudflare Tunnel
+        <ArrowDown size={14} className={`ml-auto transition-transform ${open ? "" : "-rotate-90"}`} />
+      </button>
+      {open && (
+        <ol className="mt-3 list-decimal space-y-2 pl-5 text-sm text-muted">
+          {spec.setup.map((step, i) => <li key={i} className="leading-relaxed">{codeify(step)}</li>)}
+          {spec.docs && <li className="leading-relaxed">More detail in the <a className="text-primary-700 underline" href={spec.docs} target="_blank" rel="noreferrer">Cloudflare Tunnel docs <ExternalLink size={12} className="inline" /></a>.</li>}
+        </ol>
+      )}
+    </div>
+  );
+}
+
 function ProviderForm({ spec, existing, onClose }: { spec: Spec; existing?: ProviderCfg; onClose: () => void }) {
   const qc = useQueryClient();
   const st = existing?.settings ?? {};
@@ -190,6 +215,7 @@ function ProviderForm({ spec, existing, onClose }: { spec: Spec; existing?: Prov
         <p className="text-sm text-muted">
           {spec.free}{spec.docs && <> · <a className="text-primary-700 underline" href={spec.docs} target="_blank" rel="noreferrer">Get credentials <ExternalLink size={12} className="inline" /></a></>}
         </p>
+        <SetupGuide spec={spec} />
         {spec.id === "smtp" && (
           <SmtpPresets onPick={(p) => setSecrets({ ...secrets, host: p.host, port: p.port, security: p.security,
             from_email: secrets.from_email || secrets.username || "" })} />

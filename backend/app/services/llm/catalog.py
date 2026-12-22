@@ -24,6 +24,8 @@ class ProviderSpec:
     examples: tuple[str, ...] = ()  # example model ids (the form can also fetch the live list)
     fields: tuple[tuple[str, str, bool], ...] = field(default_factory=tuple)
     local: bool = False
+    slow: bool = False  # reachable from the cloud but runs on a single GPU (e.g. a tunnelled Ollama): long timeouts, one request at a time
+    setup: tuple[str, ...] = ()  # step-by-step integration guide shown in the UI
 
 
 P = ProviderSpec
@@ -43,6 +45,32 @@ CATALOG: list[ProviderSpec] = [
       docs="https://docs.ollama.com/faq#how-do-i-configure-ollama-server",
       examples=("qwen2.5:7b", "llama3.1:8b", "nomic-embed-text"),
       fields=(("api_key", "API key or bearer token (optional, if your server or proxy needs one)", True),)),
+    P("cloudflare_tunnel", "llm", "Local models via Cloudflare Tunnel", "openai",
+      "https://your-tunnel.trycloudflare.com/v1", key=False, slow=True,
+      free="Free \u2014 the models run on your own machine; the Cloudflare Tunnel makes them reachable from the cloud",
+      docs="https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/",
+      examples=("llama3.1:8b", "qwen2.5:7b", "nomic-embed-text"),
+      fields=(("api_key", "Access token (optional \u2014 only if you put a bearer token or Cloudflare Access in front of the tunnel)", True),),
+      setup=(
+          "On the machine with your GPU, install Ollama (ollama.com) and pull the models you want, e.g. run "
+          "`ollama pull llama3.1:8b` for writing and `ollama pull nomic-embed-text` for embeddings. Ollama serves an "
+          "OpenAI-compatible API at http://localhost:11434/v1.",
+          "Install Cloudflare's tunnel tool `cloudflared` (macOS: `brew install cloudflared`; Windows: "
+          "`winget install --id Cloudflare.cloudflared`; or download it from Cloudflare).",
+          "Start a tunnel to Ollama: run `cloudflared tunnel --url http://localhost:11434`. It prints a public HTTPS URL "
+          "like https://two-words-xyz.trycloudflare.com \u2014 that URL now reaches your local Ollama.",
+          "For a URL that doesn't change, create a named tunnel instead: in the Cloudflare dashboard go to "
+          "Zero Trust \u2192 Networks \u2192 Tunnels, create a tunnel, and route a hostname you own "
+          "(e.g. ollama.hrpai.in) to http://localhost:11434.",
+          "Recommended: protect the tunnel so only this app can use your GPU \u2014 put Cloudflare Access or a bearer "
+          "token in front of it, and paste that token in the Access token field below.",
+          "Back here: paste the tunnel URL with /v1 on the end as the Base URL (e.g. https://ollama.hrpai.in/v1), save, "
+          "then press Fetch models \u2014 the models you pulled will appear.",
+          "Open Task routing and point each task (Write posts, Plan, Review drafts, Read websites, SEO articles, "
+          "Embeddings) at the local model you want. Keep a cloud model below it as a fallback for when your machine is off.",
+          "Keep Ollama and `cloudflared` running whenever you want these tasks to use your local models. If the machine "
+          "is off, the app automatically falls back to the next model in each task's chain.",
+      )),
     P("lmstudio", "llm", "LM Studio (local)", "openai", "http://localhost:1234/v1", key=False, local=True,
       free="Free, runs on this laptop", docs="https://lmstudio.ai"),
     P("gemini", "llm", "Google Gemini", "openai", "https://generativelanguage.googleapis.com/v1beta/openai",
