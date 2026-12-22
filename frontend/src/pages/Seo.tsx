@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Route, Routes, useNavigate, useSearchParams } from "react-router-dom";
-import { Plus } from "lucide-react";
+import { Plus, RefreshCw } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, EmptyState, PageHeader, Spinner, StatusBadge, formatDate } from "../components/ui";
@@ -21,6 +21,11 @@ function ArticleList() {
     refetchInterval: (query) => (query.state.data?.some((a) => a.status === "queued" || a.status === "writing") ? 5000 : false),
   });
   const close = () => { setOpen(false); if (prefill) setParams({}, { replace: true }); };
+  const qc = useQueryClient();
+  const retry = useMutation({
+    mutationFn: (id: string) => api(`/seo/articles/${id}/retry`, { method: "POST" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["seo-articles"] }),
+  });
 
   return (
     <>
@@ -53,7 +58,18 @@ function ArticleList() {
                 <tr key={a.id} className="cursor-pointer border-b border-line last:border-0 hover:bg-primary-50/50" onClick={() => navigate(`/seo/${a.id}`)}>
                   <td className="px-4 py-2.5"><Link to={`/seo/${a.id}`} className="font-medium hover:text-primary-700" onClick={(e) => e.stopPropagation()}>{a.title}</Link></td>
                   <td className="px-4 py-2.5 text-muted">{a.keyword}</td>
-                  <td className="px-4 py-2.5"><StatusBadge status={a.status} /></td>
+                  <td className="px-4 py-2.5">
+                    <span className="inline-flex items-center gap-2">
+                      <StatusBadge status={a.status} />
+                      {a.status === "error" && can("seo.manage") && (
+                        <button type="button" title="Write it again" disabled={retry.isPending}
+                          onClick={(e) => { e.stopPropagation(); retry.mutate(a.id); }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-primary-700 hover:underline">
+                          <RefreshCw size={12} /> Try again
+                        </button>
+                      )}
+                    </span>
+                  </td>
                   <td className={`px-4 py-2.5 text-right font-semibold tabular-nums ${a.word_count ? scoreTone(a.seo_score) : "text-muted"}`}>{a.word_count ? a.seo_score : "—"}</td>
                   <td className="px-4 py-2.5 text-right tabular-nums">{a.word_count ? a.word_count.toLocaleString() : "—"}</td>
                   <td className="px-4 py-2.5 text-muted">{formatDate(a.updated_at)}</td>

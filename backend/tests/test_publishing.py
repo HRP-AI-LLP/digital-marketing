@@ -875,6 +875,10 @@ async def test_reconnect_keeps_inbox_permissions_of_the_whole_connection(client,
         r = await client.post(f"/social/accounts/{fb.id}/reconnect", headers=auth(hrp))
         scope = parse_qs(urlsplit(r.json()["authorize_url"]).query)["scope"][0]
         assert "pages_manage_engagement" in scope and "pages_messaging" not in scope
+        # "Turn on messages" in the Inbox asks for the message permissions too
+        r = await client.post(f"/social/accounts/{fb.id}/reconnect", headers=auth(hrp),
+                              json={"return_to": "/inbox", "enable_messages": True})
+        assert "pages_messaging" in parse_qs(urlsplit(r.json()["authorize_url"]).query)["scope"][0]
         async with SessionLocal() as s:
             set_tenant(s, org)
             st = await inbox_settings(s, org)

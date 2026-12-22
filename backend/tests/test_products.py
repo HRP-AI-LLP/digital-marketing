@@ -294,7 +294,7 @@ async def test_replies_know_the_product_they_are_about(client, monkeypatch):
         assert "about our product HRP HRMS (named in the post)" in prompts[-1]
         assert "Runs monthly payroll with PF and ESI" in prompts[-1] and "https://hrpai.in/products/hrms" in prompts[-1]
         assert "Vision AI" not in prompts[-1]
-        assert it.raw["products"] == [{"product": "HRP HRMS", "why": "named in the post"}]
+        assert it.raw["products"] == [{"product": "HRP HRMS", "why": "named in the post", "kind": "product"}]
         # 2. a post written from a product idea, comment naming nothing
         post = Post(organization_id=uuid.UUID(str(o["id"])), text="Plant downtime costs more than you think.",
                     meta={"product": "Vision AI"}, status="published", platform="linkedin_org")

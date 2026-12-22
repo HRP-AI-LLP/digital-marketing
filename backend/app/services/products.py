@@ -341,7 +341,8 @@ async def replace_ideas(session: AsyncSession, org_id, name: str, prof: dict, id
         for o in rows:
             if o.status == "new":
                 await session.delete(o)
-    used = {key(o.title) for o in rows if o.status != "new"}
+    # never the same idea twice: used ones always, and (when adding to them) the ones still planned
+    used = {key(o.title) for o in rows if o.status != "new" or keep_unused}
     start = 0 if not keep_unused else 1 + max((int((o.data or {}).get("idx") or 0) for o in rows if o.status == "new"), default=-1)
     brief = brief_text(name, prof)
     n = 0

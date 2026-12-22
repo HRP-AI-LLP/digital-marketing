@@ -1,0 +1,199 @@
+"""My Offerings: found on the website, analysed into a profile and post ideas, planned at their share of posts,
+known by Inbox replies, and managed through the API."""
+
+import random
+import uuid
+
+import pytest
+from sqlalchemy import select
+
+import app.modules.offerings  # noqa: F401 - registers the job handlers
+from app.core.db import SessionLocal, set_tenant
+from app.models import CompanyEntity, KnowledgeDocument, KnowledgeSource, Opportunity
+from app.services import knowledge, offerings
+from tests.test_content import new_org
+from tests.test_products import run_job
+
+PAGES = [
+    {"url": "https://acme.example/", "title": "Acme AI", "text": "We help factories with AI. " * 20},
+    {"url": "https://acme.example/services/ai-consulting", "title": "AI consulting",
+     "text": "Our AI consulting finds the 3 processes worth automating in 2 weeks. Workshops with your plant team. " * 5},
+    {"url": "https://acme.example/blog/hello", "title": "Hello", "text": "A blog post. " * 30},
+]
+FOUND = {"offerings": [
+    {"name": "AI Consulting", "category": "consultancy", "summary": "Find what to automate first.",
+     "urls": ["https://acme.example/services/ai-consulting", "https://made-up.example/x"], "keywords": ["AI strategy"]},
+    {"name": "Custom Vision Systems", "category": "ai_solution", "summary": "Cameras that count.", "urls": []},
+    {"name": "HRP HRMS", "category": "service", "summary": "Our product", "urls": []},
+]}
+PROFILE = {
+    "tagline": "Know what to automate first", "summary": "A two-week AI consulting engagement for manufacturers.",
+    "audience": ["Plant heads"], "problems": ["Unclear where AI pays off"], "deliverables": ["A ranked automation roadmap"],
+    "approach": [{"step": "Discovery workshop", "what": "with your plant team"}, "Roadmap"],
+    "outcomes": ["Three processes worth automating"], "industries": ["Manufacturing"], "differentiators": ["Plant-floor first"],
+    "engagement": ["Two-week project"],
+    "post_ideas": [{"title": f"Idea {i}", "angle": "hook", "format": "carousel"} for i in range(12)],
+}
+
+
+@pytest.fixture
+def ai(monkeypatch):
+    calls = []
+
+    async def fake(session, task, prompt, **kw):
+        calls.append({"task": task, "prompt": prompt, "system": kw.get("system")})
+        if "List every offering" in prompt:
+            return FOUND
+        if task == "plan":
+            return {"post_ideas": [{"title": "AI Consulting: a new one"}, {"title": "AI Consulting: Idea 0"}]}
+        return PROFILE
+
+    monkeypatch.setattr(offerings.llm_router, "complete_json", fake)
+    return calls
+
+
+async def _site(org_id):
+    async with SessionLocal() as s:
+        set_tenant(s, org_id)
+        src = KnowledgeSource(organization_id=uuid.UUID(str(org_id)), kind="website", title="Acme", url="https://acme.example/",
+                              status="ready")
+        s.add(src)
+        await s.flush()
+        for p in PAGES:
+            await knowledge.add_document(s, src, url=p["url"], title=p["title"], text=p["text"])
+        from app.services import content as svc
+        b = await svc.get_brand(s, org_id)
+        b.settings = {**(b.settings or {}), "media": {"demos": [{"product": "HRP HRMS", "urls": ["https://acme.example/hrms"]}]}}
+        await s.commit()
+
+
+async def test_find_analyse_plan_and_reply(client, ai, monkeypatch):
+    o = await new_org(client)
+    await _site(o["id"])
+    r = await client.post("/offerings/discover", headers=o["h"])
+    assert r.status_code == 202, r.text
+    job = await run_job(r.json()["job_id"])
+    assert job.status == "done", job.error
+    found_prompt = ai[0]["prompt"]
+    assert found_prompt.index("services/ai-consulting") < found_prompt.index("blog/hello")  # offering pages first
+    assert "leave them out: HRP HRMS" in found_prompt
+    d = (await client.get("/offerings", headers=o["h"])).json()
+    names = [x["name"] for x in d["offerings"]]
+    assert names == ["AI Consulting", "Custom Vision Systems"]  # the product is left out
+    ac = d["offerings"][0]
+    assert ac["urls"] == ["https://acme.example/services/ai-consulting"] and ac["origin"] == "website"
+    assert ac["category_label"] == "Consultancy" and ac["status"] == "queued" and d["discovery"]["added"] == 2
+
+    # analyse: its own page from company knowledge goes into the prompt
+    from app.core.db import platform_session
+    async with platform_session() as s:
+        from app.models import Job
+        jobs = (await s.scalars(select(Job).where(Job.kind == "offerings.analyse", Job.organization_id == uuid.UUID(str(o["id"]))))).all()
+        ids = [j.id for j in jobs]
+    for jid in ids:
+        assert (await run_job(jid)).status == "done"
+    prof_prompt = next(c["prompt"] for c in ai if c["prompt"].startswith("Offering: AI Consulting"))
+    assert "finds the 3 processes worth automating" in prof_prompt
+    d = (await client.get("/offerings", headers=o["h"])).json()
+    ac = d["offerings"][0]
+    assert ac["status"] == "ready" and ac["profile"]["deliverables"] == ["A ranked automation roadmap"]
+    assert ac["profile"]["approach"][0] == {"step": "Discovery workshop", "what": "with your plant team"}
+    assert len(ac["ideas"]) == 12 and all(i["title"].startswith("AI Consulting") for i in ac["ideas"])
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        ent = await s.scalar(select(CompanyEntity).where(CompanyEntity.type == "service", CompanyEntity.name == "AI Consulting"))
+        assert ent.data["offering_profile"]["tagline"] == "Know what to automate first"
+        hits = await knowledge.retrieve(s, "automation roadmap manufacturers", k=5)
+        assert any("AI Consulting" in (h["title"] or "") for h in hits)
+
+        # the planner: offerings get their share of what My Products leaves
+        from app.services import content as svc
+        b = await svc.get_brand(s, o["id"])
+        b.settings = {**b.settings, "products": {"share": 0}, "offerings": {**b.settings["offerings"], "share": 100}}
+        await s.flush()
+        opp = await knowledge.next_opportunity(s, None)
+        assert opp.source == "offering" and opp.data["offering"] in ("AI Consulting", "Custom Vision Systems")
+        b.settings = {**b.settings, "offerings": {**b.settings["offerings"], "share": 0}}
+        await s.flush()
+        assert await knowledge.next_opportunity(s, None) is None
+        # share is of all posts: with products at 50%, a 25% offering share is half of the rest
+        b.settings = {**b.settings, "products": {"share": 50}, "offerings": {**b.settings["offerings"], "share": 25}}
+        await s.flush()
+        rnd = random.Random(3)
+        hits = 0
+        for _ in range(200):
+            hits += 1 if await offerings.next_idea(s, rnd, of_remaining=50) else 0
+        assert 12 <= hits <= 24  # 12 + 12 ideas exist; about half of the draws pick one until they run out
+        await s.rollback()
+
+    # replies about the offering carry its facts
+    from app.models.inbox import InboxItem
+    from app.services.inbox import suggest
+    prompts = []
+    earlier = suggest.llm_router.complete_json  # the offering fake (same router module)
+
+    async def fake_reply(session, task, prompt, **kw):
+        if task != "write":
+            return await earlier(session, task, prompt, **kw)
+        prompts.append(prompt)
+        return {"replies": ["Thank you."]}
+    monkeypatch.setattr(suggest.llm_router, "complete_json", fake_reply)
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        it = InboxItem(organization_id=uuid.UUID(str(o["id"])), platform="linkedin_org", kind="comment", source="account",
+                       text="How long does your AI strategy work take?", author_name="Asha")
+        await suggest.suggest_replies(s, it, [], "Where should a plant start with AI?")
+        assert "about our offering AI Consulting (named in the comment)" in prompts[-1]
+        assert "Two-week project" in prompts[-1]
+        assert it.raw["products"][0] == {"product": "AI Consulting", "why": "named in the comment", "kind": "offering"}
+        await s.rollback()
+
+    # edit, more ideas, delete (and it isn't found again)
+    r = await client.put("/offerings/AI Consulting", headers=o["h"], json={"name": "AI Consulting", "category": "consultancy",
+                                                                           "urls": ["https://acme.example/services/ai-consulting"],
+                                                                           "summary": "Find what to automate first.", "keywords": ["AI strategy"], "enabled": False})
+    assert r.status_code == 200 and r.json()["enabled"] is False and r.json()["job_id"] is None
+    r = await client.post("/offerings/AI Consulting/ideas", headers=o["h"])
+    assert r.status_code == 202, r.text
+    assert (await run_job(r.json()["job_id"])).status == "done"
+    titles = [i["title"] for i in (await client.get("/offerings", headers=o["h"])).json()["offerings"][0]["ideas"]]
+    assert "AI Consulting: a new one" in titles and titles.count("AI Consulting: Idea 0") == 1
+    assert (await client.delete("/offerings/AI Consulting", headers=o["h"])).status_code == 204
+    r = await client.post("/offerings/discover", headers=o["h"])
+    await run_job(r.json()["job_id"])
+    assert [x["name"] for x in (await client.get("/offerings", headers=o["h"])).json()["offerings"]] == ["Custom Vision Systems"]
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        assert await offerings._source(s, "AI Consulting") is None
+        assert not [x for x in await offerings.offering_ideas(s, "AI Consulting") if x.status == "new"]
+
+
+async def test_manual_offering_and_share_cap(client, ai):
+    o = await new_org(client)
+    r = await client.post("/offerings", headers=o["h"], json={"name": "Data labelling", "category": "service",
+                                                              "notes": "We label factory images for model training."})
+    assert r.status_code == 201, r.text
+    assert (await run_job(r.json()["job_id"])).status == "done"
+    assert "We label factory images" in ai[-1]["prompt"]
+    r = await client.post("/offerings", headers=o["h"], json={"name": "data labelling"})
+    assert r.status_code == 409
+    r = await client.post("/offerings", headers=o["h"], json={"name": "X", "category": "nonsense"})
+    assert r.status_code == 422
+    await client.put("/products/settings", headers=o["h"], json={"share": 80})
+    r = await client.put("/offerings/settings", headers=o["h"], json={"share": 50})
+    assert r.json() == {"share": 20, "capped": True}
+
+
+async def test_discover_needs_a_website(client, ai):
+    o = await new_org(client)
+    from app.models import Organization
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        org = await s.get(Organization, uuid.UUID(str(o["id"])))
+        org.website = None
+        await s.commit()
+    r = await client.post("/offerings/discover", headers=o["h"])
+    job = await run_job(r.json()["job_id"])
+    assert job.status == "failed"
+    d = (await client.get("/offerings", headers=o["h"])).json()
+    assert "company website" in d["discovery"]["error"]

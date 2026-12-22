@@ -1,6 +1,7 @@
 """AI reply suggestions in the brand voice (task "write"), grounded in the comment, its thread and the post."""
 
 import json
+import logging
 import re
 
 from sqlalchemy import select
@@ -16,6 +17,7 @@ EMOJI = {"none": "Don't use emojis.", "light": "At most one emoji, only if it fi
          "rich": "Use one to three fitting emojis (for example 🙏 for thanks, 🚀 for launches, 💡 for ideas, 🙌 for "
                  "praise) placed naturally, never a row of them."}
 
+log = logging.getLogger("inbox.suggest")
 PERSONA = "You are the community manager for a company and draft replies to comments and mentions on social media."
 # always added, also after the owner's own system prompt: these keep replies safe and parseable
 GUARD = (
@@ -91,16 +93,28 @@ def short_limit(platform: str, kind: str | None = None, length: str = "short") -
 
 async def _products_for(session: AsyncSession, item: InboxItem, thread: list[InboxItem], post_text: str | None) -> list[dict]:
     """Which of My Products the comment / post is about (kept on the item as raw["products"] for the Inbox)."""
-    from app.services import products
+    from app.models import Post
+    from app.services import offerings, products
 
+    others = [t.text or "" for t in thread if t.id != item.id][-8:]
+    about: list[dict] = []
     try:
-        about = await products.identify(
+        about = [{**p, "kind": "product"} for p in await products.identify(
             session, comment=item.text or item.title, post_text=post_text or item.post_snippet, post_id=item.post_id,
-            thread=[t.text or "" for t in thread if t.id != item.id][-8:])
+            thread=others)]
     except Exception:  # noqa: BLE001 - replies still work without product facts
-        return []
+        log.info("product identification failed", exc_info=True)
+    try:  # My Offerings (consultancy, services, solutions) the same way
+        post = await session.get(Post, item.post_id) if item.post_id else None
+        ptext = post_text or item.post_snippet or (post.text if post is not None else None)
+        about += [{"product": o["offering"], "facts": o["facts"], "why": o["why"], "kind": "offering"}
+                  for o in await offerings.identify(session, comment=item.text or item.title, post_text=ptext, post=post,
+                                                    thread=others)]
+    except Exception:  # noqa: BLE001
+        log.info("offering identification failed", exc_info=True)
+    about = about[:3]
     raw = dict(item.raw or {})
-    raw["products"] = [{"product": p["product"], "why": p["why"]} for p in about]
+    raw["products"] = [{"product": p["product"], "why": p["why"], "kind": p.get("kind", "product")} for p in about]
     item.raw = raw  # a new dict: saved with the item
     return about
 
@@ -194,7 +208,7 @@ async def suggest_replies(session: AsyncSession, item: InboxItem, thread: list[I
     prompt = (
         ("\n".join(lines) + "\n\n" if lines else "")
         + (f"Company facts you may use:\n{company}\n\n" if company else "")
-        + "".join(f"This conversation is about our product {p['product']} ({p['why']}). Everything we know about it "
+        + "".join(f"This conversation is about our {p.get('kind', 'product')} {p['product']} ({p['why']}). Everything we know about it "
                   f"(use these facts, and only these, for anything about the product):\n{p['facts']}\n\n" for p in about)
         + f"Conversation (JSON):\n{json.dumps(payload, ensure_ascii=False)}\n\n"
         + style_text(style, limit) + "\n"

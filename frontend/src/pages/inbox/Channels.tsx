@@ -57,11 +57,23 @@ export default function Channels({ status }: { status: Status }) {
                     {bad && a.granted && a.granted.length > 0 && (
                       <p className="mt-1 text-xs text-muted">LinkedIn granted this connection: {a.granted.join(", ")}</p>
                     )}
-                    {a.messages?.supported && a.messages.ok === false && a.messages.message && (
-                      <details className="mt-1 text-xs text-muted">
-                        <summary className="cursor-pointer">Messages: not available yet</summary>
-                        <p className="mt-1">{a.messages.message}</p>
-                      </details>
+                    {a.messages?.supported && a.messages.ok === false && (
+                      <div className="mt-1.5 rounded-md bg-slate-50 px-2.5 py-2 text-xs text-muted">
+                        <span className="font-semibold text-ink">Direct messages are off{a.messages.missing_permission ? `: needs ${a.messages.missing_permission}` : ""}.</span>{" "}
+                        {a.messages.message}
+                        {can("integration.manage") && (a.platform === "facebook_page" || a.platform === "instagram" || a.platform === "bluesky") && (
+                          <div className="mt-1.5">
+                            <ReconnectButton accountId={a.id} name={a.name} returnTo="/inbox" compact variant="secondary"
+                              enableMessages={a.platform !== "bluesky"} label={a.platform === "bluesky" ? "Use a new app password" : "Turn on messages"} />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {a.messages?.supported && a.messages.ok === true && (
+                      <p className="mt-1 text-xs text-muted">Messages: read{a.messages.last_synced_at ? ` ${ago(a.messages.last_synced_at)}` : ""}</p>
+                    )}
+                    {a.messages && !a.messages.supported && (
+                      <p className="mt-1 text-xs text-muted">Messages: {a.messages.note || `${a.platform_label} doesn't let apps like this read direct messages.`}</p>
                     )}
                     {a.platform === "linkedin_person" && a.missing_permission ? (
                       can("integration.manage") ? <ProfileCountsButton accountId={a.id} /> : null

@@ -19,6 +19,7 @@ from sqlalchemy import case, delete, func, literal, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
+    BrandProfile,
     CompanyEntity,
     CompanyProfile,
     KnowledgeChunk,
@@ -33,7 +34,7 @@ log = logging.getLogger(__name__)
 
 CHUNK_SIZE = 900
 CHUNK_OVERLAP = 150
-GROUNDING_KINDS = ("website", "upload", "note", "product")  # product: My Products profiles
+GROUNDING_KINDS = ("website", "upload", "note", "product", "offering")  # product: My Products profiles
 _ENGLISH = literal_column("'english'::regconfig")
 
 ENTITY_TYPES = ("product", "studio", "service", "use_case", "client", "industry", "case_study", "team")
@@ -360,7 +361,18 @@ async def next_opportunity(session: AsyncSession, pillar_id: uuid.UUID | None) -
         opp = None
     if opp is not None:
         return opp
-    base = select(Opportunity).where(Opportunity.status == "new", Opportunity.source != products.SOURCE)
+    from app.services import offerings
+
+    try:  # My Offerings: its share of all posts (out of what My Products left)
+        brand = await session.scalar(select(BrandProfile).limit(1))
+        opp = await offerings.next_idea(session, of_remaining=100 - products.settings_of(brand)["share"])
+    except Exception:  # noqa: BLE001
+        log.exception("offering idea failed")
+        opp = None
+    if opp is not None:
+        return opp
+    base = select(Opportunity).where(Opportunity.status == "new",
+                                     Opportunity.source.not_in((products.SOURCE, offerings.SOURCE)))
     order = (Opportunity.score.desc(), Opportunity.created_at)
     opp = None
     if pillar_id is not None:

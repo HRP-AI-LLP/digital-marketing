@@ -138,6 +138,23 @@ async def create_article(body: ArticleIn, ctx: Context = Depends(require("seo.ma
     return {"article": article_out(a, ctx.org), "job_id": job.id}
 
 
+@router.post("/articles/{aid}/retry", status_code=202)
+async def retry_article(aid: uuid.UUID, ctx: Context = Depends(require("seo.manage"))):
+    """Write an article again after it failed (or came back empty)."""
+    a = await _get(ctx, aid)
+    if a.status in ("queued", "writing"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "The article is already being written.")
+    if a.status != "error" and (a.body_md or "").strip():
+        raise HTTPException(status.HTTP_409_CONFLICT, "The article is written. Edit it, or rewrite a section.")
+    a.status, a.error = "queued", None
+    job = await enqueue(ctx.session, "seo.write", ctx.org_id, {"article_id": str(a.id)}, created_by=ctx.user.id,
+                        dedupe_key=f"seo.write:{a.id}", max_attempts=2)
+    audit.record(ctx.session, action="seo.article_retry", organization_id=ctx.org_id, actor=ctx.user,
+                 entity_type="seo_article", entity_id=a.id, summary=f"Writing “{a.keyword}” again", ip=ctx.ip)
+    await ctx.session.commit()
+    return {"article": article_out(a, ctx.org), "job_id": job.id}
+
+
 @router.get("/articles/{aid}")
 async def get_article(aid: uuid.UUID, ctx: Context = Depends(require("seo.view"))):
     return await _full(ctx, await _get(ctx, aid))

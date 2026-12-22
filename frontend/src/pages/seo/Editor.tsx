@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Check, Download, FileOutput, Plus, Share2, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
+import { ArrowLeft, Check, Download, FileOutput, Plus, RefreshCw, Share2, Trash2, TriangleAlert, Wand2, X } from "lucide-react";
 import { api } from "../../api/client";
 import { useJob } from "../../api/hooks";
 import { useAuth } from "../../auth/AuthContext";
@@ -179,6 +179,10 @@ export function ArticleEditor() {
     onSuccess: (r) => setExportJob(r.job_id),
   });
   const exportStatus = useJob(exportJob, () => q.refetch());
+  const retry = useMutation({
+    mutationFn: () => api<{ article: Article }>(`/seo/articles/${id}/retry`, { method: "POST" }),
+    onSuccess: () => { q.refetch(); qc.invalidateQueries({ queryKey: ["seo-articles"] }); },
+  });
   const del = useMutation({
     mutationFn: () => api(`/seo/articles/${id}`, { method: "DELETE" }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["seo-articles"] }); navigate("/seo"); },
@@ -219,7 +223,19 @@ export function ArticleEditor() {
         }
       />
       <div className="mb-4 space-y-2">
-        {article.status === "error" && article.error && <Alert>{article.error}</Alert>}
+        {(article.status === "error" || (article.word_count === 0 && !article.body_md?.trim())) && (
+          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-danger/30 bg-danger-tint px-4 py-3 text-sm text-danger">
+            <span className="min-w-0 flex-1">
+              {article.status === "error" ? "Writing this article failed" : "This article is empty"}
+              {article.error && <>: {/did not return valid JSON/i.test(article.error)
+                ? "the AI model's answer was cut off or malformed (this happens now and then with free models)."
+                : article.error.replace(/^\w+Error: /, "")}</>}
+              {retry.error && <span className="block">{(retry.error as Error).message}</span>}
+            </span>
+            {manage && <Button onClick={() => retry.mutate()} disabled={retry.isPending}>
+              <RefreshCw size={16} /> {retry.isPending ? "Starting…" : "Try again"}</Button>}
+          </div>
+        )}
         {save.error && <Alert>{(save.error as Error).message}</Alert>}
         {exp.error && <Alert>{(exp.error as Error).message}</Alert>}
         {exportJob && <JobProgress job={exportStatus} label="Exporting" />}

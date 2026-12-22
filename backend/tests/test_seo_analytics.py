@@ -244,6 +244,10 @@ async def test_no_text_model_fails_permanently(client, admin, monkeypatch):
         await run_inline("seo.write", st["org_id"], {"article_id": aid})
     a = (await client.get(f"/seo/articles/{aid}", headers=auth(st["admin"]))).json()
     assert a["status"] == "error" and "Integrations" in a["error"]
+    # Try again: queued for writing once more (refused while it's being written)
+    r = await client.post(f"/seo/articles/{aid}/retry", headers=auth(st["admin"]))
+    assert r.status_code == 202 and r.json()["article"]["status"] == "queued" and r.json()["article"]["error"] is None
+    assert (await client.post(f"/seo/articles/{aid}/retry", headers=auth(st["admin"]))).status_code == 409
     assert (await client.delete(f"/seo/articles/{aid}", headers=auth(st["admin"]))).status_code == 204
 
 

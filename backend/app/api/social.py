@@ -567,6 +567,9 @@ FORM_RECONNECT = {"bluesky", "mastodon", "telegram", "discord"}
 
 class ReconnectIn(BaseModel):
     return_to: str | None = Field(None, max_length=200)  # where the sign-in comes back to (default: Social accounts)
+    # Facebook / Instagram: also ask for the direct-message permissions ("Turn on messages" in the Inbox). Asking for
+    # a permission the Meta app doesn't have makes Meta's sign-in show an error, so it's only asked when pressed.
+    enable_messages: bool = False
 
 
 REPLY_GRANTS = {"pages_manage_engagement", "instagram_manage_comments", "threads_manage_replies", "youtube.force-ssl",
@@ -622,7 +625,10 @@ async def reconnect(aid: uuid.UUID, body: ReconnectIn | None = None, ctx: Contex
         return {"form": module}
     if module not in OAUTH_PROVIDERS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{acc.platform} can't be reconnected from here.")
-    out = await start_oauth(ctx, module, await reconnect_options(ctx, acc), (body.return_to if body else None))
+    opts = await reconnect_options(ctx, acc)
+    if body is not None and body.enable_messages and module == "meta":
+        opts = {**opts, "enable_messages": True}
+    out = await start_oauth(ctx, module, opts, (body.return_to if body else None))
     _audit(ctx, "social.reconnect", acc, f"Started reconnecting {acc.name}")
     await ctx.session.commit()
     return out
