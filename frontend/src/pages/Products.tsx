@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, KeyRound, Lightbulb, Pencil, Plus, RefreshCw, ScanSearch, Trash2, Wand2, X } from "lucide-react";
+import { Boxes, DownloadCloud, KeyRound, Lightbulb, Pencil, Plus, RefreshCw, ScanSearch, Trash2, Wand2, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Spinner, Textarea, Toggle, formatDate } from "../components/ui";
@@ -251,6 +251,50 @@ function ProductCard({ p, canEdit, onEdit }: { p: Product; canEdit: boolean; onE
 }
 
 // ------------------------------------------------------------------ page
+const SANCHALAN_SLUG_KEY = "dm.sanchalan.workspace";
+
+function ImportModal({ onClose }: { onClose: () => void }) {
+  const qc = useQueryClient();
+  const [workspace, setWorkspace] = useState(() => {
+    try { return localStorage.getItem(SANCHALAN_SLUG_KEY) || ""; } catch { return ""; }
+  });
+  const [result, setResult] = useState<{ imported: number; updated: number; found: number } | null>(null);
+  const run = useMutation({
+    mutationFn: () => api<{ imported: number; updated: number; found: number }>(
+      "/products/import/sanchalan", { method: "POST", json: { workspace: workspace.trim() } }),
+    onSuccess: (r) => { try { localStorage.setItem(SANCHALAN_SLUG_KEY, workspace.trim()); } catch { /* ignore */ }
+      setResult(r); qc.invalidateQueries({ queryKey: KEY }); },
+  });
+  return (
+    <Modal title="Import from SanchalanOS" onClose={onClose}>
+      <div className="space-y-4">
+        <p className="text-sm text-muted">
+          Pull products from your SanchalanOS Showcase into My Products, so you don't re-enter them. Only products
+          you've <strong>published and made public</strong> in the Showcase are imported. Each one is queued for the
+          usual analysis automatically.
+        </p>
+        <Field label="SanchalanOS workspace" hint="Your workspace slug on SanchalanOS (e.g. the part shown in Settings).">
+          <Input value={workspace} onChange={(e) => setWorkspace(e.target.value)} placeholder="hrp-ai-llp" autoFocus />
+        </Field>
+        {run.error && <Alert>{(run.error as Error).message}</Alert>}
+        {result && (
+          <Alert tone="info">
+            {result.found === 0
+              ? "No published, public products found in that workspace's Showcase."
+              : `Imported ${result.imported} and updated ${result.updated} product${result.imported + result.updated === 1 ? "" : "s"}. Analysis has been queued.`}
+          </Alert>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" onClick={onClose}>{result ? "Done" : "Cancel"}</Button>
+          <Button type="button" disabled={!workspace.trim() || run.isPending} onClick={() => run.mutate()}>
+            <DownloadCloud size={16} /> {run.isPending ? "Importing…" : "Import"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 export default function Products() {
   const { can } = useAuth();
   const canEdit = can("content.create");
@@ -260,6 +304,7 @@ export default function Products() {
     refetchInterval: (query) => ((query.state.data as List | undefined)?.products.some(busy) ? 5000 : false),
   });
   const [editing, setEditing] = useState<Product | "new" | null>(null);
+  const [importing, setImporting] = useState(false);
   const [share, setShare] = useState(40);
   useEffect(() => { if (q.data) setShare(q.data.share); }, [q.data]);
   const saveShare = useMutation({
@@ -271,7 +316,12 @@ export default function Products() {
     <div className="space-y-6">
       <PageHeader title="My Products"
         description="Your products, learned from their demos. The studio signs in to each demo, reads every screen, and plans, writes and publishes posts and blogs about them at your daily time, with real screenshots, to bring in clients."
-        action={canEdit && <Button onClick={() => setEditing("new")}><Plus size={16} /> Add a product</Button>} />
+        action={canEdit && (
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" onClick={() => setImporting(true)}><DownloadCloud size={16} /> Import from SanchalanOS</Button>
+            <Button onClick={() => setEditing("new")}><Plus size={16} /> Add a product</Button>
+          </div>
+        )} />
       {q.isLoading ? <Spinner /> : q.error ? <Alert>{(q.error as Error).message}</Alert> : (
         <>
           {list.length > 0 && (
@@ -296,6 +346,7 @@ export default function Products() {
         </>
       )}
       {editing && <ProductForm initial={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}
+      {importing && <ImportModal onClose={() => setImporting(false)} />}
     </div>
   );
 }

@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     # Public HTTPS address that external services can reach (a Cloudflare Tunnel, e.g. https://studio.hrpai.in).
     # Only OAuth callbacks and signed media links are served through it; everything else is refused.
     public_base_url: str = ""
+    # SanchalanOS (HRP CRM) base URL — the showcase products are pulled from its public API.
+    sanchalan_base_url: str = "https://sanchalan.hrpai.in"
     # Sign-in callbacks that must use the public HTTPS address (Meta refuses http://localhost once an app is Live).
     # Google, LinkedIn and Reddit accept http://localhost, so they keep using it. X and Canva refuse "localhost"
     # callbacks (TikTok needs HTTPS too: add "tiktok" here if you switch it back on). Use "*" for all.

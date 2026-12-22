@@ -28,6 +28,8 @@ from app.models import BrandProfile, KnowledgeDocument, KnowledgeSource, Opportu
 from app.services import audit, demos, media_policy, products
 from app.services import content as content_svc
 from app.services.jobs import enqueue
+from app.services import sanchalan
+from app.core.config import get_settings
 
 router = APIRouter(prefix="/products", tags=["products"])
 
@@ -174,6 +176,56 @@ async def add_product(body: ProductIn, ctx: Context = Depends(require("content.c
     job = await _queue_analysis(ctx, d.product)
     await ctx.session.commit()
     return {**await _out(ctx, b, d), "job_id": job.id}
+
+
+class ImportIn(BaseModel):
+    workspace: str = Field(min_length=2, max_length=40)  # SanchalanOS workspace slug (x-tenant)
+    base_url: str | None = Field(None, max_length=300)   # optional override of the default SanchalanOS URL
+
+
+@router.post("/import/sanchalan")
+async def import_from_sanchalan(body: ImportIn, ctx: Context = Depends(require("content.create"))):
+    """Import published products from a SanchalanOS workspace's showcase into My Products (upsert),
+    then queue the usual analysis so content ideas are generated. No manual re-entry."""
+    base = (body.base_url or get_settings().sanchalan_base_url)
+    items = await sanchalan.fetch_showcase_products(base, body.workspace)
+    if not items:
+        return {"imported": 0, "updated": 0, "found": 0}
+    b = await _brand(ctx)
+    pol = media_policy.from_settings(b.settings)
+    imported = updated = 0
+    touched: list[str] = []
+    for it in items:
+        name = str(it.get("name") or "").strip()[:80]
+        if not name:
+            continue
+        urls = [u for u in [it.get("prod_url"), it.get("demo_url")] if isinstance(u, str) and u.strip()][:6]
+        if not urls:
+            continue  # a product needs at least one public page; demo logins are not imported
+        notes = str(it.get("summary") or it.get("tagline") or "")[:2000]
+        kws = [str(k).strip()[:60] for k in (it.get("tech_stack") or []) if str(k).strip()][:12]
+        existing = _find(pol, name)
+        demo = media_policy.Demo(
+            product=name, keywords=kws, urls=urls,
+            asset_ids=existing.asset_ids if existing else [],
+            login_url="", username="", secret="", explore=True, notes=notes)
+        if existing:
+            pol.demos = [demo if products.key(d.product) == products.key(name) else d for d in pol.demos]
+            updated += 1
+        else:
+            if len(pol.demos) >= MAX_PRODUCTS:
+                break
+            pol.demos.append(demo)
+            imported += 1
+        touched.append(name)
+    _save(b, pol)
+    audit.record(ctx.session, action="products.import", organization_id=ctx.org_id, actor=ctx.user,
+                 entity_type="brand", entity_id=b.id,
+                 summary=f"My Products: imported {imported}, updated {updated} from SanchalanOS showcase", ip=ctx.ip)
+    for name in touched:
+        await _queue_analysis(ctx, name)
+    await ctx.session.commit()
+    return {"imported": imported, "updated": updated, "found": len(items)}
 
 
 @router.put("/{name}")
