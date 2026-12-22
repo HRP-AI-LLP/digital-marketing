@@ -47,7 +47,7 @@ LOW_WATER = 3
 TOPUP_EVERY = timedelta(days=2)
 DISCOVER_PAGES = 40
 PAGE_CHARS = 2500
-PROMPT_CHARS = 16000
+PROMPT_CHARS = 12000  # fits the free providers' per-minute token limits with the answer
 FACTS_CHARS = 5000
 CATEGORIES = {
     "consultancy": "Consultancy", "service": "Service", "custom_solution": "Custom solution",
@@ -208,7 +208,7 @@ async def discover(session: AsyncSession, org_id, progress=None) -> dict:
         '"urls": ["the page(s) about it, copied from the list above"], "keywords": ["2-5 words that identify it"]}]}',
     ) if x)
     data = await llm_router.complete_json(session, "extract", prompt, system=DISCOVER_SYSTEM, temperature=0.2,
-                                          max_tokens=3000)
+                                          max_tokens=2500)
     found = data.get("offerings") if isinstance(data, dict) else data
     known_urls = {p["url"] for p in pages}
     brand = await brand_of(session, fresh=True)  # after the slow part: add to the list as it is now

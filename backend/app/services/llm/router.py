@@ -88,7 +88,9 @@ async def resolve_chain(session: AsyncSession, task: str, kind: str = "llm") -> 
             if cfg and cfg.enabled and step.get("model"):
                 chain.append((cfg, step["model"]))
     key = "embed_model" if task == "embed" else "default_model"
-    enabled = [(c, m) for c in cfgs.values() if c.enabled and (m := model_for(c, key))]
+    enabled = [(c, m) for c in cfgs.values() if c.enabled and (m := model_for(c, key))
+               # Anthropic has no embeddings API: a chat model saved as its embedding model is never tried
+               and not (task == "embed" and (BY_ID.get(c.provider) and BY_ID[c.provider].style == "anthropic"))]
     enabled.sort(key=lambda cm: (BY_ID.get(cm[0].provider).local if BY_ID.get(cm[0].provider) else False, cm[0].created_at))
     if chain:
         # After the task's own models, fall back to every other free or local connection (each with its default model,

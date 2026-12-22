@@ -181,7 +181,7 @@ function ProviderForm({ spec, existing, onClose }: { spec: Spec; existing?: Prov
       if (isAI && !spec.local) settings.billing = billing;
       if (spec.kind === "llm") {
         settings.default_model = defaultModel || null;
-        settings.embed_model = embedModel || null;
+        settings.embed_model = spec.style === "anthropic" ? null : embedModel || null;
         if (priceIn || priceOut) settings.prices = { ...(st.prices ?? {}), "*": [Number(priceIn || 0), Number(priceOut || 0)] };
       } else if (isAI) {
         settings.default_model = defaultModel || null;
@@ -262,7 +262,7 @@ function ProviderForm({ spec, existing, onClose }: { spec: Spec; existing?: Prov
               <Field label={mainLabel}>
                 <ModelPicker value={defaultModel} onChange={setDefaultModel} list={list} want={mainWant} placeholder={spec.examples[0] ?? ""} sourceLabel={spec.label} />
               </Field>
-              {spec.kind === "llm" && (
+              {spec.kind === "llm" && spec.style !== "anthropic" && (  /* Anthropic has no embeddings API */
                 <Field label="Embedding model (optional)" hint="Catches duplicate posts and searches your company knowledge.">
                   <ModelPicker value={embedModel} onChange={setEmbedModel} list={list} want={["embed"]} sourceLabel={spec.label} />
                 </Field>

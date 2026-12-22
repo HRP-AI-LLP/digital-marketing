@@ -441,3 +441,30 @@ async def test_falls_through_to_every_connection(client, a, monkeypatch, no_disc
     await client.put("/integrations/routes", headers=auth(a), json={"routes": {"write": []}})
     for p in (p1, p2):
         await client.delete(f"/integrations/providers/{p}", headers=auth(a))
+
+
+async def test_anthropic_models_that_refuse_temperature(monkeypatch):
+    """Newer Claude models refuse `temperature`: the call is sent again without it, and later calls skip it."""
+    import httpx
+
+    from app.services.llm import client as llm_client
+
+    seen = []
+
+    def handler(req):
+        body = __import__("json").loads(req.content)
+        seen.append("temperature" in body)
+        if "temperature" in body:
+            return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error",
+                                                                          "message": "`temperature` is deprecated for this model."}})
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "output_tokens": 1},
+                                         "model": "claude-x"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler)))
+    llm_client._NO_TEMPERATURE.discard("claude-x")
+    c = llm_client.Conn("anthropic", "https://api.anthropic.com", "k", {})
+    r = await llm_client.chat(c, "claude-x", [{"role": "user", "content": "hi"}])
+    assert r.text == "ok" and seen == [True, False]
+    await llm_client.chat(c, "claude-x", [{"role": "user", "content": "hi"}])
+    assert seen == [True, False, False]

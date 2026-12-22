@@ -77,6 +77,9 @@ def _headers(c: Conn) -> dict:
     return h
 
 
+_NO_TEMPERATURE: set[str] = set()  # Anthropic models that refuse the temperature setting (learned on first refusal)
+
+
 async def chat(
     c: Conn, model: str, messages: list[dict], *, system: str | None = None, json_mode: bool = False,
     temperature: float = 0.7, max_tokens: int = 1500,
@@ -97,10 +100,16 @@ async def _chat(c, model, messages, system, json_mode, temperature, max_tokens) 
                 sys = (sys + "\n\nRespond with a single valid JSON object only, no prose.").strip()
             if sys:
                 body["system"] = sys
-            r = await http.post(
-                f"{c.base_url.rstrip('/')}/v1/messages", json=body,
-                headers={"x-api-key": c.api_key or "", "anthropic-version": "2023-06-01", "content-type": "application/json"},
-            )
+            if model in _NO_TEMPERATURE:
+                body.pop("temperature", None)
+            url = f"{c.base_url.rstrip('/')}/v1/messages"
+            headers = {"x-api-key": c.api_key or "", "anthropic-version": "2023-06-01", "content-type": "application/json"}
+            r = await http.post(url, json=body, headers=headers)
+            if r.status_code == 400 and "temperature" in body and "temperature" in r.text.lower():
+                # newer Claude models choose their own sampling and refuse `temperature`: send it without
+                _NO_TEMPERATURE.add(model)
+                body.pop("temperature", None)
+                r = await http.post(url, json=body, headers=headers)
             if r.status_code >= 400:
                 raise _err(r)
             data = r.json()
