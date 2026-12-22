@@ -118,7 +118,7 @@ CAPABILITIES: dict[str, Capability] = {
                            message_note="Direct messages (private mentions)."),
     "linkedin_org": Capability(
         "LinkedIn company page", True, True, max_reply_chars=1250,
-        read_permissions=("r_organization_social",), reply_permissions=("w_organization_social",),
+        read_permissions=("r_organization_social", "r_organization_social_feed"), reply_permissions=("w_organization_social_feed",),
         note="Comments, replies and reactions on your company page posts from the last 30 days (also posts made on "
              "LinkedIn itself), plus posts that mention your page and reshares. LinkedIn doesn't share members' "
              "names with apps, so they show as LinkedIn member, and it has no API for page messages."),

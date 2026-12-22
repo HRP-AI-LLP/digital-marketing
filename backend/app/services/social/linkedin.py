@@ -23,7 +23,9 @@ MEMBER_SCOPES = ["openid", "profile", "email", "w_member_social"]
 # These are the scopes LinkedIn grants with the Community Management API (Development and Standard tiers).
 # rw_organization_admin covers reading the pages you administer (the older r_organization_admin belongs to the
 # retired Marketing Developer Platform and is refused for new apps).
-ORG_SCOPES = ["rw_organization_admin", "w_organization_social", "r_organization_social"]
+ORG_SCOPES = ["rw_organization_admin", "w_organization_social", "r_organization_social",
+              # comments, replies and reactions (Inbox): LinkedIn moved these APIs to the *_feed permissions in 2023
+              "r_organization_social_feed", "w_organization_social_feed"]
 
 VIDEO_POLLS = 60
 VIDEO_POLL_SECONDS = 5

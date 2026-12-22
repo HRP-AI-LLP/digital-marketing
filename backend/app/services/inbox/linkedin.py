@@ -46,8 +46,15 @@ def _linkedin_said(r: httpx.Response) -> str:
     return str(d.get("message") or d.get("error_description") or d.get("serviceErrorCode") or "")[:300]
 
 
+# Since June 2023 LinkedIn's comment, reaction and social-metadata APIs (/socialActions, /reactions,
+# /socialMetadata) need the *_feed permissions; r_organization_social alone gets "Not enough permissions to access:
+# partnerApiSocialActions.GET_ALL". r_organization_social still covers the page's posts (/posts).
+FEED_READ = "r_organization_social_feed"
+FEED_WRITE = "w_organization_social_feed"
+
+
 def _has(got: list[str], permission: str) -> bool:
-    return permission in got or f"{permission}_feed" in got or permission.removesuffix("_feed") in got
+    return permission in got
 
 
 def _check(r: httpx.Response, what: str, permission: str, account: SocialAccount | None = None,
@@ -142,7 +149,7 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
             ref = SimpleNamespace(url=ref["url"], text=ref["text"])
             d = _check(await c.get(f"{li.REST}/socialActions/{quote(post_urn, safe='')}/comments",
                                    params={"count": 50}, headers=li.headers(tok, False)),
-                       "LinkedIn comments", "r_organization_social", account)
+                       "LinkedIn comments", FEED_READ, account)
             for el in d.get("elements") or []:
                 it = _to_incoming(el, post_urn=post_urn, post_url=ref.url, org_urn=org_urn, parent=None)
                 if it is None or (it.published_at and it.published_at < ctx.since):
@@ -151,7 +158,7 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
                 if int(((el.get("commentsSummary") or {}).get("aggregatedTotalComments")) or 0) > 0:
                     rd = _check(await c.get(f"{li.REST}/socialActions/{quote(it.external_id, safe='')}/comments",
                                             params={"count": 50}, headers=li.headers(tok, False)),
-                                "LinkedIn replies", "r_organization_social", account)
+                                "LinkedIn replies", FEED_READ, account)
                     for rel in rd.get("elements") or []:
                         rit = _to_incoming(rel, post_urn=post_urn, post_url=ref.url, org_urn=org_urn,
                                            parent=it.external_id)
@@ -169,7 +176,7 @@ async def _reactions(c: httpx.AsyncClient, tok: str, post_urn: str, ref, org_urn
                     headers=li.headers(tok, False))
     if r.status_code in (403, 404):
         if r.status_code == 403:
-            ctx.notes.append("LinkedIn didn't share reactions (the app needs r_organization_social).")
+            ctx.notes.append(f"LinkedIn didn't share reactions (the sign-in needs {FEED_READ}).")
         return []
     out: list[Incoming] = []
     for el in common.ok_json(r, "LinkedIn reactions").get("elements") or []:
@@ -235,7 +242,7 @@ async def reply(session, account: SocialAccount, item: InboxItem, text: str, sta
         r = await c.post(f"{li.REST}/socialActions/{quote(comment_urn, safe='')}/comments", json=body,
                          headers=li.headers(tok))
     if r.status_code == 403:
-        raise InboxPermissionError("linkedin_org", "w_organization_social", "Replying on LinkedIn")
+        raise InboxPermissionError("linkedin_org", FEED_WRITE, "Replying on LinkedIn")
     d = common.ok_json(r, "Replying on LinkedIn") if r.content else {}
     new = (d or {}).get("commentUrn") or (d or {}).get("$URN") or r.headers.get("x-restli-id") or r.headers.get("x-linkedin-id")
     return str(new or ""), item.external_post_url

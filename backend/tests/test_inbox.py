@@ -956,7 +956,7 @@ async def test_facebook_messages_when_meta_approves_and_quiet_until_then(client,
 async def test_linkedin_page_comments_reactions_mentions_and_reshares(client, org1, mock):
     org = org_of(org1)
     oid = f"urn:li:organization:{uuid.uuid4().int % 10**8}"
-    acc = await make_account(org, "linkedin_org", oid, {"access_token": "lt", "scope": "rw_organization_admin,w_organization_social,r_organization_social"})
+    acc = await make_account(org, "linkedin_org", oid, {"access_token": "lt", "scope": "rw_organization_admin,w_organization_social,r_organization_social,r_organization_social_feed"})
     app_post = "urn:li:share:7001"
     await make_post(org, acc, app_post, text="AI Agent for HRMS audits", url=f"https://www.linkedin.com/feed/update/{app_post}/")
     site_post = "urn:li:ugcPost:7002"  # posted on LinkedIn itself, not from the studio
@@ -1031,7 +1031,7 @@ async def test_linkedin_page_comments_reactions_mentions_and_reshares(client, or
 async def test_linkedin_page_refused_with_permission_granted_says_why(client, org1, mock):
     org = org_of(org1)
     acc = await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
-                             {"access_token": "lt", "scope": "r_organization_social,rw_organization_admin,w_organization_social"})
+                             {"access_token": "lt", "scope": "r_organization_social,r_organization_social_feed,rw_organization_admin,w_organization_social"})
     mock.on("GET", r"/rest/posts$", (403, {"message": "Not enough permissions to access: partnerApiPostsExternal.FINDER-author"}))
     mock.on("GET", r"/rest/socialActions/.+/comments$", (403, {"message": "Member is not an admin of the organization"}))
     await make_post(org, acc, "urn:li:share:8801")
@@ -1092,3 +1092,20 @@ def test_linkedin_profile_counts_scope_is_opt_in():
     assert "r_member_postAnalytics" not in li.scopes({"company_pages": True, "app_variant": "pages"})
     assert "r_member_postAnalytics" in li.scopes({"company_pages": True, "app_variant": "pages", "profile_activity": True})
     assert "r_member_postAnalytics" not in li.scopes({"profile_activity": True})  # profile app: never
+
+
+async def test_linkedin_comments_need_the_feed_permission(client, org1, mock):
+    """LinkedIn's comment APIs need r_organization_social_feed (r_organization_social alone is refused)."""
+    org = org_of(org1)
+    acc = await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
+                             {"access_token": "lt", "scope": "r_organization_social,rw_organization_admin,w_organization_social"})
+    await make_post(org, acc, "urn:li:share:7701")
+    mock.on("GET", r"/rest/posts$", (200, {"elements": []}))
+    mock.on("GET", r"/rest/socialActions/.+/comments$",
+            (403, {"message": "Not enough permissions to access: partnerApiSocialActions.GET_ALL.20260601"}))
+    await run_sync(org, acc.id)
+    st = (await client.get("/inbox/status", headers=auth(org1))).json()
+    a = next(x for x in st["accounts"] if x["id"] == str(acc.id))
+    assert a["missing_permission"] == "r_organization_social_feed" and a["reconnect"]
+    from app.services.social import linkedin as li
+    assert {"r_organization_social_feed", "w_organization_social_feed"} <= set(li.scopes({"company_pages": True, "app_variant": "pages"}))
