@@ -152,15 +152,56 @@ USER_FIELD = ("input[type=email]:visible, input[autocomplete=username]:visible, 
               "input[name*=email i]:visible, input[name*=login i]:visible, input[id*=user i]:visible, "
               "input[id*=email i]:visible, input[type=text]:visible")
 PASSWORD_FIELD = "input[type=password]:visible"
+# the organisation / workspace / company / tenant code box some sign-in pages have
+WORKSPACE_WORDS = ("workspace", "organisation", "organization", "org", "company", "tenant", "domain", "subdomain",
+                   "client", "account code", "corporate", "code")
+MARK = "data-dm-field"
+
+
+async def _mark_workspace_field(page) -> bool:
+    """Find the workspace-code box (by its name, id, placeholder or label) and mark it, so the username box isn't it."""
+    return bool(await page.evaluate("""([words, mark]) => {
+      const vis = (el) => el.offsetParent !== null && !el.disabled && !el.readOnly;
+      const label = (el) => {
+        const l = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
+        return [el.name, el.id, el.placeholder, el.getAttribute('aria-label'), l && l.innerText].join(' ').toLowerCase();
+      };
+      const boxes = [...document.querySelectorAll('input:not([type]), input[type=text], input[type=search]')].filter(vis);
+      for (const el of boxes) {
+        const t = label(el);
+        if (/otp|captcha|verification|one.?time|search/.test(t)) continue;
+        if (/user|e-?mail|login id|password|phone|mobile/.test(t) && !/company|organi[sz]ation|workspace|tenant/.test(t)) continue;
+        if (words.some(w => new RegExp('(^|[^a-z])' + w + '([^a-z]|$)').test(t))) { el.setAttribute(mark, 'ws'); return true; }
+      }
+      return false;
+    }""", [list(WORKSPACE_WORDS), MARK]))
+
+
+def _not_ws(selector: str) -> str:
+    return ", ".join(f"{part.strip()}:not([{MARK}=ws])" for part in selector.split(","))
 
 
 async def _sign_in(page, demo: media_policy.Demo) -> str:
-    """Sign in with the demo account; returns the page the app lands on. One-page and two-step (username, then
-    password) sign-ins work; codes sent by SMS/email and CAPTCHAs don't."""
+    """Sign in with the demo account; returns the page the app lands on. One-page and step-by-step sign-ins work
+    (workspace code, then username, then password, in any of those steps); codes sent by SMS/email and CAPTCHAs
+    don't. A workspace / organisation code is typed into its own box when the product has one."""
     await page.goto(demo.login_url, wait_until="networkidle", timeout=45_000)
     await page.wait_for_timeout(800)
     await _dismiss_banners(page)
-    user = page.locator(USER_FIELD).first
+    workspace = demo.workspace
+    if workspace and await _mark_workspace_field(page):
+        ws = page.locator(f"[{MARK}=ws]").first
+        await ws.fill(workspace)
+        if not await page.locator(PASSWORD_FIELD).count() and not await page.locator(_not_ws(USER_FIELD)).count():
+            await ws.press("Enter")  # a workspace-first step (then the sign-in page of that workspace)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=20_000)
+            except Exception:  # noqa: BLE001, S110
+                pass
+            await page.wait_for_timeout(1200)
+            if workspace and await _mark_workspace_field(page):
+                await page.locator(f"[{MARK}=ws]").first.fill(workspace)
+    user = page.locator(_not_ws(USER_FIELD)).first
     if not await user.count():
         raise DemoError(f"{demo.product}: no username or email box on {demo.login_url}. Use the address of the sign-in page.")
     await user.fill(demo.username)
@@ -179,8 +220,9 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
         pass
     await page.wait_for_timeout(2000)
     if await page.locator(PASSWORD_FIELD).count():
-        raise DemoError(f"{demo.product}: couldn't sign in with the demo account (check the username and password; "
-                        "sign-ins that need a code or a CAPTCHA can't be automated).")
+        hint = " and the workspace code" if workspace else ""
+        raise DemoError(f"{demo.product}: couldn't sign in with the demo account (check the username, password{hint}; "
+                        "sign-ins that need a code sent to a phone or email, or a CAPTCHA, can't be automated).")
     return page.url
 
 

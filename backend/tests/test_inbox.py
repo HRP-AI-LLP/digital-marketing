@@ -823,3 +823,206 @@ async def test_status_lists_open_only_platforms_and_refresh(client, org1):
     assert r.status_code == 200 and r.json()["jobs"]["comments"]
     r2 = await client.post("/inbox/refresh", headers=auth(org1), json={"what": "comments"})
     assert r2.json()["jobs"]["comments"] == r.json()["jobs"]["comments"]  # de-duplicated while queued
+
+
+# ------------------------------------------------------------------ direct messages
+async def _status(client, tokens, account_id) -> dict:
+    st = (await client.get("/inbox/status", headers=auth(tokens))).json()
+    return next(a for a in st["accounts"] if a["id"] == str(account_id))
+
+
+async def test_bluesky_direct_messages_read_answer_and_skip_unchanged(client, org2, mock):
+    org = org_of(org2)
+    acc = await make_account(org, "bluesky", f"did:plc:dm{uuid.uuid4().hex[:6]}",
+                             {"access_jwt": "a", "refresh_jwt": "r", "did": "did:plc:ours", "service": "https://bsky.social"},
+                             handle="hrpai.bsky.social")
+    mock.on("POST", r"refreshSession$", BSKY_SESSION)
+    mock.on("GET", r"listNotifications$", (200, {"notifications": []}))
+    mock.on("GET", r"listConvos$", (200, {"convos": [{"id": "cv1", "rev": "r1", "members": [
+        {"did": "did:plc:ours", "handle": "hrpai.bsky.social"},
+        {"did": "did:plc:ana", "handle": "ana.bsky.social", "displayName": "Ana"}]}]}))
+    mock.on("GET", r"getMessages$", (200, {"messages": [
+        {"id": "m2", "text": "Thanks!", "sender": {"did": "did:plc:ours"}, "sentAt": iso(NOW)},
+        {"id": "m1", "text": "Do you have a demo of the HRMS?", "sender": {"did": "did:plc:ana"}, "sentAt": iso(NOW)},
+        {"id": "m0", "sender": {"did": "did:plc:ana"}, "sentAt": iso(NOW)},  # deleted
+    ]}))
+    await run_sync(org, acc.id)
+    gm = mock.find("GET", r"getMessages$")
+    assert gm and gm[0].headers["atproto-proxy"] == "did:web:api.bsky.chat#bsky_chat"
+    rows = {i.external_id: i for i in await items(org, social_account_id=acc.id)}
+    msg = rows["bsky-msg:cv1:m1"]
+    assert msg.kind == "message" and msg.author_name == "Ana" and msg.thread_key == "convo:cv1" and not msg.is_own
+    assert rows["bsky-msg:cv1:m2"].is_own and "bsky-msg:cv1:m0" not in rows
+    listed = (await client.get("/inbox/items?tab=messages", headers=auth(org2))).json()
+    listed = listed["items"] if isinstance(listed, dict) else listed
+    assert str(msg.id) in {i["id"] for i in listed}
+    comments = (await client.get("/inbox/items?tab=comments", headers=auth(org2))).json()
+    comments = comments["items"] if isinstance(comments, dict) else comments
+    assert str(msg.id) not in {i["id"] for i in comments}
+    assert (await client.get("/inbox/summary", headers=auth(org2))).json()["messages"] >= 1
+    s = await _status(client, org2, acc.id)
+    assert s["messages"]["supported"] and s["messages"]["ok"] is True
+
+    mock.on("POST", r"sendMessage$", (200, {"id": "m3", "text": "Yes, here it is"}))
+    r = await client.post(f"/inbox/items/{msg.id}/reply", headers=auth(org2), json={"text": "Yes, here it is"})
+    assert r.status_code == 200, r.text
+    sent = mock.find("POST", r"sendMessage$")[-1]
+    assert json.loads(sent.content) == {"convoId": "cv1", "message": {"text": "Yes, here it is"}}
+    assert sent.headers["atproto-proxy"].startswith("did:web:api.bsky.chat")
+    assert not mock.find("POST", r"createRecord$") or all(
+        "bsky-msg" not in str(c.content) for c in mock.find("POST", r"createRecord$"))
+    assert (await client.post(f"/inbox/items/{msg.id}/like", headers=auth(org2))).status_code != 200
+
+    # same conversation revision: not fetched again
+    n = len(mock.find("GET", r"getMessages$"))
+    await run_sync(org, acc.id)
+    assert len(mock.find("GET", r"getMessages$")) == n
+
+
+async def test_bluesky_app_password_without_dm_access_keeps_comments_working(client, org2, mock):
+    org = org_of(org2)
+    acc = await make_account(org, "bluesky", f"did:plc:nodm{uuid.uuid4().hex[:6]}",
+                             {"access_jwt": "a", "refresh_jwt": "r", "did": "did:plc:ours", "service": "https://bsky.social"})
+    mock.on("POST", r"refreshSession$", BSKY_SESSION)
+    mock.on("GET", r"listNotifications$", (200, {"notifications": []}))
+    mock.on("GET", r"listConvos$", (401, {"error": "InvalidToken", "message": "Bad token scope"}))
+    await run_sync(org, acc.id)
+    s = await _status(client, org2, acc.id)
+    assert s["ok"] is True and s["missing_permission"] is None  # comments fine
+    assert s["messages"]["ok"] is False and s["messages"]["missing_permission"] == "direct-message"
+    assert "Allow access to your direct messages" in s["messages"]["message"]
+
+
+async def test_mastodon_private_mentions_are_messages_answered_privately(client, org2, mock):
+    org = org_of(org2)
+    acc = await make_account(org, "mastodon", f"m.social:{uuid.uuid4().hex[:4]}",
+                             {"access_token": "mt", "instance": "https://m.social"}, handle="@hrp@m.social")
+    mock.on("GET", r"m\.social/api/v1/notifications$", (200, [
+        {"id": "9", "type": "mention", "status": {
+            "id": "901", "content": "<p>@hrp can we talk pricing?</p>", "created_at": iso(NOW), "visibility": "direct",
+            "url": "https://m.social/@sam/901", "account": {"id": "88", "acct": "sam", "display_name": "Sam"}}}]))
+    await run_sync(org, acc.id)
+    it = (await items(org, social_account_id=acc.id))[0]
+    assert it.kind == "message" and it.thread_key == "dm:88"
+    mock.on("POST", r"/api/v1/statuses$", (200, {"id": "902", "url": "https://m.social/@hrp/902"}))
+    r = await client.post(f"/inbox/items/{it.id}/reply", headers=auth(org2), json={"text": "Sure, sending details"})
+    assert r.status_code == 200, r.text
+    body = json.loads(mock.find("POST", r"/api/v1/statuses$")[-1].content)
+    assert body["visibility"] == "direct" and body["status"].startswith("@sam ")
+
+
+async def test_facebook_messages_when_meta_approves_and_quiet_until_then(client, org1, mock):
+    org = org_of(org1)
+    page = f"pg{uuid.uuid4().hex[:6]}"
+    acc = await make_account(org, "facebook_page", page, {"access_token": "pt", "user_token": "ut"})
+    mock.on("GET", rf"/{page}/published_posts$", (200, {"data": []}))
+    # not approved yet: comments work, messages say what's needed, no conversation call
+    mock.on("GET", r"/me/permissions$", (200, {"data": [{"permission": "pages_read_engagement", "status": "granted"}]}))
+    await run_sync(org, acc.id)
+    s = await _status(client, org1, acc.id)
+    assert s["ok"] is True and s["messages"]["missing_permission"] == "pages_messaging"
+    assert "App Review" in s["messages"]["message"]
+    assert not mock.find("GET", rf"/{page}/conversations$")
+
+    # approved
+    mock.on("GET", r"/me/permissions$", (200, {"data": [{"permission": p, "status": "granted"}
+                                                         for p in ("pages_read_engagement", "pages_messaging")]}))
+    mock.on("GET", rf"/{page}/conversations$", (200, {"data": [{
+        "id": "t_1", "updated_time": iso(NOW), "link": "/hrpai/inbox/t_1",
+        "participants": {"data": [{"id": page, "name": "HRP AI"}, {"id": "u5", "name": "Ravi"}]},
+        "messages": {"data": [
+            {"id": "mid.2", "message": "Hello, how much is it?", "created_time": iso(NOW), "from": {"id": "u5", "name": "Ravi"}},
+            {"id": "mid.1", "message": "Welcome!", "created_time": iso(NOW), "from": {"id": page, "name": "HRP AI"}},
+        ]}}]}))
+    await run_sync(org, acc.id)
+    rows = {i.external_id: i for i in await items(org, social_account_id=acc.id)}
+    m = rows["mid.2"]
+    assert m.kind == "message" and m.author_name == "Ravi" and rows["mid.1"].is_own and m.thread_key == "conv:t_1"
+    assert (await _status(client, org1, acc.id))["messages"]["ok"] is True
+
+    mock.on("POST", r"/me/messages$", (200, {"recipient_id": "u5", "message_id": "mid.3"}))
+    r = await client.post(f"/inbox/items/{m.id}/reply", headers=auth(org1), json={"text": "Plans start at ₹999"})
+    assert r.status_code == 200, r.text
+    body = json.loads(mock.find("POST", r"/me/messages$")[-1].content)
+    assert body == {"recipient": {"id": "u5"}, "messaging_type": "RESPONSE", "message": {"text": "Plans start at ₹999"}}
+
+    # outside Meta's 24-hour window: a plain explanation
+    mock.on("POST", r"/me/messages$", (400, {"error": {"message": "outside window", "code": 10, "error_subcode": 2018278}}))
+    r = await client.post(f"/inbox/items/{m.id}/reply", headers=auth(org1), json={"text": "Following up"})
+    assert r.status_code in (409, 502) and "24 hours" in r.json()["detail"]
+
+
+# ------------------------------------------------------------------ LinkedIn company page
+async def test_linkedin_page_comments_reactions_mentions_and_reshares(client, org1, mock):
+    org = org_of(org1)
+    oid = f"urn:li:organization:{uuid.uuid4().int % 10**8}"
+    acc = await make_account(org, "linkedin_org", oid, {"access_token": "lt", "scope": "rw_organization_admin,w_organization_social,r_organization_social"})
+    app_post = "urn:li:share:7001"
+    await make_post(org, acc, app_post, text="AI Agent for HRMS audits", url=f"https://www.linkedin.com/feed/update/{app_post}/")
+    site_post = "urn:li:ugcPost:7002"  # posted on LinkedIn itself, not from the studio
+    t = int(NOW.timestamp() * 1000)
+    mock.on("GET", r"/rest/posts$", (200, {"elements": [{"id": site_post, "commentary": "Hiring HR analysts"},
+                                                         {"id": app_post, "commentary": "AI Agent for HRMS audits"}]}))
+    c1 = f"urn:li:comment:(urn:li:ugcPost:7002,11)"
+
+    def comments(req):
+        url = str(req.url)
+        if "7002" in url and "comment%3A" not in url:
+            return httpx.Response(200, json={"elements": [{"commentUrn": c1, "actor": "urn:li:person:abc", "message": {"text": "Is this remote?"},
+                                                            "created": {"time": t}, "commentsSummary": {"aggregatedTotalComments": 0}}]})
+        return httpx.Response(200, json={"elements": []})
+
+    mock.on("GET", r"/rest/socialActions/.+/comments$", comments)
+
+    def reactions(req):
+        url = str(req.url)
+        if "7002" in url:
+            return httpx.Response(200, json={"elements": [
+                {"id": "urn:li:reaction:(urn:li:person:abc,urn:li:ugcPost:7002)", "reactionType": "PRAISE",
+                 "created": {"actor": "urn:li:person:abc", "time": t}},
+                {"id": f"urn:li:reaction:({oid},urn:li:ugcPost:7002)", "reactionType": "LIKE", "created": {"actor": oid, "time": t}}]})
+        return httpx.Response(200, json={"elements": []})
+
+    mock.on("GET", r"/rest/reactions/", reactions)
+    mock.on("GET", r"/rest/organizationalEntityNotifications$", (200, {"elements": [
+        {"notificationId": 91, "action": "SHARE_MENTION", "generatedActivity": "urn:li:share:9900", "sourcePost": None,
+         "lastModifiedAt": t, "organizationalEntity": oid},
+        {"notificationId": 92, "action": "SHARE", "generatedActivity": "urn:li:share:9901", "sourcePost": site_post,
+         "lastModifiedAt": t, "organizationalEntity": oid}]}))
+    await run_sync(org, acc.id)
+
+    q = query(mock.find("GET", r"/rest/posts$")[0])
+    assert q["q"] == "author" and q["author"] == oid
+    rows = {i.external_id: i for i in await items(org, social_account_id=acc.id)}
+    com = rows[c1]
+    assert com.kind == "comment" and com.text == "Is this remote?" and com.author_name == "LinkedIn member"
+    assert com.url == f"https://www.linkedin.com/feed/update/{site_post}/"
+    react = rows["urn:li:reaction:(urn:li:person:abc,urn:li:ugcPost:7002)"]
+    assert react.kind == "reaction" and "Celebrate" in react.text and react.status == "read"
+    assert f"urn:li:reaction:({oid},urn:li:ugcPost:7002)" not in rows  # the page's own reaction
+    men, share = rows["li-note:91"], rows["li-note:92"]
+    assert men.kind == "mention" and men.url == "https://www.linkedin.com/feed/update/urn:li:share:9900/"
+    assert share.kind == "share" and share.status == "read" and share.post_snippet == "Hiring HR analysts"
+
+    def tab(name):
+        return client.get(f"/inbox/items?tab={name}", headers=auth(org1))
+
+    ids = lambda r: {i["id"] for i in (r.json()["items"] if isinstance(r.json(), dict) else r.json())}  # noqa: E731
+    assert {str(react.id), str(share.id)} <= ids(await tab("activity"))
+    assert str(react.id) not in ids(await tab("comments")) and str(com.id) in ids(await tab("comments"))
+    assert str(men.id) in ids(await tab("mentions"))
+    one = (await client.get(f"/inbox/items/{react.id}", headers=auth(org1))).json()
+    assert one["can_reply"] is False and one["can_like"] is False
+    one = (await client.get(f"/inbox/items/{men.id}", headers=auth(org1))).json()
+    assert one["can_reply"] is False and "LinkedIn" in one["reply_blocked_reason"]
+    assert (await client.get("/inbox/summary", headers=auth(org1))).json()["activity"] >= 2
+
+    # without read access: the warning says what LinkedIn did grant
+    acc2 = await make_account(org, "linkedin_org", f"urn:li:organization:{uuid.uuid4().int % 10**8}",
+                              {"access_token": "lt2", "scope": "rw_organization_admin,w_organization_social"})
+    mock.on("GET", r"/rest/posts$", (403, {"message": "Not enough permissions"}))
+    await run_sync(org, acc2.id)
+    st = (await client.get("/inbox/status", headers=auth(org1))).json()
+    s2 = next(a for a in st["accounts"] if a["id"] == str(acc2.id))
+    assert s2["missing_permission"] == "r_organization_social"
+    assert "rw_organization_admin, w_organization_social" in (s2["message"] or "")

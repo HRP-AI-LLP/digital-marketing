@@ -249,3 +249,90 @@ async def reply_instagram(session, account: SocialAccount, item: InboxItem, text
             d = check(await c.post(f"{GRAPH}/{target}/replies", data={"message": text, "access_token": tok}),
                       "Replying on Instagram", "instagram", "instagram_manage_comments")
     return str(d.get("id")) if d.get("id") else None, item.url
+
+
+# ------------------------------------------------------------------ direct messages (Messenger / Instagram)
+# GET /{page}/conversations (platform=instagram for Instagram DMs) with the Page token; answers with POST /me/messages
+# (messaging_type RESPONSE, within 24 hours of the person's last message). Needs pages_messaging, or
+# instagram_manage_messages for Instagram, which Meta grants after App Review.
+MESSAGE_FIELDS = "id,updated_time,link,participants,messages.limit(25){id,message,created_time,from}"
+MESSAGE_PERMISSION = {"facebook_page": "pages_messaging", "instagram": "instagram_manage_messages"}
+MAX_CONVERSATIONS = 25
+WINDOW_SUBCODES = {2018278, 2534022}  # outside the 24-hour answering window
+
+
+def _page_id(account: SocialAccount) -> str:
+    if account.platform == "facebook_page":
+        return str(account.external_id)
+    pid = account_tokens(account).get("page_id") or (account.settings or {}).get("page_id")
+    if not pid:
+        raise PublishError("This Instagram account isn't linked to a Facebook Page. Reconnect Facebook and Instagram.",
+                           reconnect=True)
+    return str(pid)
+
+
+async def collect_messages(session, account: SocialAccount, ctx: CollectContext) -> list[Incoming]:
+    platform = account.platform
+    perm = MESSAGE_PERMISSION[platform]
+    _require(ctx.state, platform, perm, "Direct messages")
+    tok, page = _token(account), _page_id(account)
+    own_ids = {str(page), str(account.external_id)}
+    params = {"fields": MESSAGE_FIELDS, "limit": MAX_CONVERSATIONS, "access_token": tok}
+    if platform == "instagram":
+        params["platform"] = "instagram"
+    seen: dict = dict(ctx.state.get("conversation_times") or {})
+    out: list[Incoming] = []
+    async with net.client() as c:
+        d = check(await c.get(f"{GRAPH}/{page}/conversations", params=params), "Direct messages", platform, perm)
+        for cv in d.get("data", []):
+            cid, updated = cv.get("id"), cv.get("updated_time")
+            if not cid or (updated and seen.get(cid) == updated):
+                continue
+            people = [p for p in ((cv.get("participants") or {}).get("data") or []) if str(p.get("id")) not in own_ids]
+            them = people[0] if people else {}
+            for m in ((cv.get("messages") or {}).get("data") or []):
+                if not m.get("id") or not m.get("message"):
+                    continue  # stickers / attachments only
+                frm = m.get("from") or {}
+                mine = str(frm.get("id")) in own_ids
+                it = Incoming(
+                    external_id=str(m["id"]), kind="message", text=m.get("message"),
+                    published_at=parse_time(m.get("created_time")),
+                    author_name=frm.get("name") or frm.get("username") or ("Instagram user" if platform == "instagram"
+                                                                           else "Facebook user"),
+                    author_handle=frm.get("username"), author_external_id=str(frm.get("id")) if frm.get("id") else None,
+                    url=(f"https://www.facebook.com{cv['link']}" if str(cv.get("link") or "").startswith("/")
+                         else cv.get("link")) or ("https://www.instagram.com/direct/inbox/" if platform == "instagram"
+                                                   else "https://business.facebook.com/latest/inbox"),
+                    thread_key=f"conv:{cid}", is_own=mine,
+                    raw={"conversation_id": cid, "recipient_id": None if mine else frm.get("id"),
+                         "them": them.get("id")},
+                )
+                if it.published_at and it.published_at < ctx.since:
+                    continue
+                out.append(it)
+            if updated:
+                seen[cid] = updated
+    ctx.state["conversation_times"] = dict(list(seen.items())[-300:])
+    return out
+
+
+async def reply_message(session, account: SocialAccount, item: InboxItem, text: str, state: dict) -> tuple[str, str | None]:
+    platform = account.platform
+    perm = MESSAGE_PERMISSION[platform]
+    raw = item.raw or {}
+    to = raw.get("recipient_id") or raw.get("them") or item.author_external_id
+    if not to:
+        raise PublishError("Couldn't tell who to answer. Open the conversation on the platform.")
+    async with net.client() as c:
+        r = await c.post(f"{GRAPH}/me/messages", params={"access_token": _token(account)}, json={
+            "recipient": {"id": to}, "messaging_type": "RESPONSE", "message": {"text": text}})
+        try:
+            err = (r.json() or {}).get("error") if r.content else None
+        except ValueError:
+            err = None
+        if isinstance(err, dict) and err.get("error_subcode") in WINDOW_SUBCODES:
+            raise PublishError("Meta only lets businesses answer within 24 hours of the person's last message. Answer "
+                               "on the platform instead, or wait for them to write again.")
+        d = check(r, "Answering the message", platform, perm)
+    return d.get("message_id"), item.url

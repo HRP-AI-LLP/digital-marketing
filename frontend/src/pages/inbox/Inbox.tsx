@@ -19,7 +19,7 @@ import {
   Avatar, KindChip, PlatformMark, SentimentChip, UrgentChip, ago, type InboxItem, type Person, type Status,
 } from "./shared";
 
-type Tab = "comments" | "mentions";
+type Tab = "comments" | "mentions" | "messages" | "activity";
 const PAGE = 50;
 
 function Row({ it, active, checked, onCheck, onOpen }: {
@@ -91,7 +91,7 @@ export default function Inbox() {
   const people = useQuery({ queryKey: ["inbox-assignees"], queryFn: () => api<Person[]>("/inbox/assignees"), staleTime: 300_000 });
 
   const qs = new URLSearchParams({ tab, limit: String(PAGE), offset: String(page * PAGE) });
-  for (const [k, v] of Object.entries(f)) if (v && !((k === "source" || k === "keyword") && tab === "comments")) qs.set(k, v);
+  for (const [k, v] of Object.entries(f)) if (v && !((k === "source" || k === "keyword") && tab !== "mentions")) qs.set(k, v);
   if (f.status === "drafts") { qs.delete("status"); qs.set("drafts", "true"); }
   const list = useQuery({
     queryKey: ["inbox-items", qs.toString()],
@@ -150,7 +150,7 @@ export default function Inbox() {
     return [...seen.entries()];
   }, [st, tab]);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => { setF({ ...f, [k]: e.target.value }); setPage(0); };
-  const filtered = Object.entries(f).some(([k, v]) => v && !((k === "source" || k === "keyword") && tab === "comments"));
+  const filtered = Object.entries(f).some(([k, v]) => v && !((k === "source" || k === "keyword") && tab !== "mentions"));
   const allChecked = items.length > 0 && items.every((i) => selected.includes(i.id));
 
   let empty: JSX.Element | null = null;
@@ -164,13 +164,20 @@ export default function Inbox() {
       empty = <EmptyState title="Tell us what to listen for"
         body="Add your brand and product names (for example HRP AI, hrpai, #hrpai) and we'll look for them on the web, in the news and on Bluesky, Mastodon and YouTube."
         action={can("inbox.manage") ? <Button onClick={() => setShowListening(true)}><SlidersHorizontal size={15} /> Add keywords</Button> : undefined} />;
+    else if (tab === "activity")
+      empty = <EmptyState title="No reactions or reshares yet"
+        body="Reactions to your LinkedIn company page posts, and reshares of them, show up here. There's nothing to answer: it shows who's engaging." />;
+    else if (tab === "messages")
+      empty = <EmptyState title="No direct messages yet"
+        body="Direct messages from Bluesky and Mastodon show up here, and from Facebook and Instagram once Meta approves messaging for your app (see Channels). LinkedIn doesn't let apps read messages."
+        action={<Button variant="secondary" onClick={() => setShowChannels(true)}>See channels</Button>} />;
     else empty = <EmptyState title={tab === "comments" ? "You're all caught up" : "No mentions yet"}
-      body={tab === "comments" ? "New comments on your posts from the last 30 days show up here. We check every 10 minutes." : "We check the web and social networks every hour or so. New mentions show up here."} />;
+      body={tab === "comments" ? "New comments on your posts from the last 30 days show up here. Press Refresh to check now." : "New mentions on the web and social networks show up here. Press Refresh to check now."} />;
   }
 
   return (
     <div>
-      <PageHeader title="Inbox" description="Comments, replies and mentions from your accounts and the web, in one place."
+      <PageHeader title="Inbox" description="Comments, replies, messages and mentions from your accounts and the web, in one place."
         action={
           <div className="flex flex-wrap gap-2">
             <Button variant="secondary" onClick={() => setShowChannels((v) => !v)} aria-expanded={showChannels}>
@@ -212,6 +219,8 @@ export default function Inbox() {
       <Tabs<Tab> value={tab} onChange={(t) => { setTab(t); setPage(0); setOpenId(null); }} items={[
         { id: "comments", label: "Comments and replies", count: summary.data?.comments },
         { id: "mentions", label: "Mentions", count: summary.data?.mentions },
+        { id: "messages", label: "Messages", count: summary.data?.messages },
+        { id: "activity", label: "Activity", count: summary.data?.activity },
       ]} />
 
       {tab === "mentions" && (

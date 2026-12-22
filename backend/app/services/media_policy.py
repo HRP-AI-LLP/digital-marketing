@@ -64,12 +64,21 @@ class Demo:
     username: str = ""
     secret: str = ""
     explore: bool = True  # after signing in, also capture the main pages linked from the app's menu
+    notes: str = ""  # My Products: what the product is, in the owner's words (guides the analysis)
+
+    def _secret(self) -> dict:
+        from app.core.crypto import decrypt_json
+
+        return decrypt_json(self.secret) if self.secret else {}
 
     @property
     def password(self) -> str:
-        from app.core.crypto import decrypt_json
+        return str(self._secret().get("password") or "")
 
-        return str(decrypt_json(self.secret).get("password") or "")
+    @property
+    def workspace(self) -> str:
+        """The organisation / workspace / company code some sign-in pages ask for (kept encrypted with the password)."""
+        return str(self._secret().get("workspace") or "")
 
     @property
     def has_login(self) -> bool:
@@ -78,7 +87,7 @@ class Demo:
     def public(self) -> dict:
         return {"product": self.product, "keywords": self.keywords, "urls": self.urls, "asset_ids": self.asset_ids,
                 "login_url": self.login_url, "username": self.username, "has_password": bool(self.secret),
-                "explore": self.explore}
+                "has_workspace": bool(self.secret and self.workspace), "explore": self.explore, "notes": self.notes}
 
     def matches(self, text: str) -> bool:
         words = [self.product, *self.keywords]
@@ -120,14 +129,16 @@ def from_settings(settings: dict | None) -> Policy:
                               urls=[str(u).strip()[:500] for u in d.get("urls") or [] if str(u).strip()][:6],
                               asset_ids=[str(a) for a in d.get("asset_ids") or []][:40],
                               login_url=str(d.get("login_url") or "")[:500], username=str(d.get("username") or "")[:200],
-                              secret=str(d.get("secret") or ""), explore=bool(d.get("explore", True))))
+                              secret=str(d.get("secret") or ""), explore=bool(d.get("explore", True)),
+                              notes=str(d.get("notes") or "")[:2000]))
     return Policy(people=people, news_share=share, demos=demos, sources=sources)
 
 
 def to_settings(p: Policy) -> dict:
     return {"people": p.people, "sources": p.sources, "news_share": p.news_share,
             "demos": [{"product": d.product, "keywords": d.keywords, "urls": d.urls, "asset_ids": d.asset_ids,
-                       "login_url": d.login_url, "username": d.username, "secret": d.secret, "explore": d.explore}
+                       "login_url": d.login_url, "username": d.username, "secret": d.secret, "explore": d.explore,
+                       "notes": d.notes}
                       for d in p.demos]}
 
 

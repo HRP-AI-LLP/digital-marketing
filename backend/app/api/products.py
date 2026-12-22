@@ -1,0 +1,265 @@
+"""My Products API (/products): your products, learned from their demos and marketed by the daily run.
+
+GET    /products                     products with their analysis, profile and post ideas; the share of posts
+PUT    /products/settings            {share}: per cent of planned posts about your products
+POST   /products                     add a product (the demo password and workspace code are stored encrypted)
+PUT    /products/{name}              change it (leave password / workspace empty to keep the saved ones)
+DELETE /products/{name}              remove it (its unused post ideas and its profile in company knowledge go too)
+POST   /products/{name}/analyse      sign in to the demo, read every screen, write the profile and post ideas
+POST   /products/{name}/ideas        more post ideas from the saved profile
+DELETE /products/ideas/{id}          drop one post idea
+
+The products are the same list as Brand → Visuals → Product demos (one place for a product's demo).
+Passwords and workspace codes are write-only: the API only ever says whether one is saved.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import delete, select
+
+from app.core.crypto import encrypt_json
+from app.core.deps import Context, require
+from app.models import BrandProfile, KnowledgeDocument, KnowledgeSource, Opportunity
+from app.services import audit, demos, media_policy, products
+from app.services import content as content_svc
+from app.services.jobs import enqueue
+
+router = APIRouter(prefix="/products", tags=["products"])
+
+MAX_PRODUCTS = 12
+URL_RX = re.compile(r"^https?://[^\s/]+\.[^\s]+")
+
+
+def _bad(msg: str, code: int = status.HTTP_400_BAD_REQUEST) -> HTTPException:
+    return HTTPException(code, msg)
+
+
+def _url(v: str) -> str:
+    v = (v or "").strip()
+    if v and not URL_RX.match(v):
+        raise ValueError(f"{v} isn't a full web address (start with https://).")
+    return v[:500]
+
+
+class ProductIn(BaseModel):
+    product: str = Field(min_length=1, max_length=80)
+    notes: str = Field("", max_length=2000)  # what it is, in your words (helps the analysis)
+    keywords: list[str] = Field(default_factory=list, max_length=12)
+    login_url: str | None = Field(None, max_length=500)  # the demo's sign-in page
+    username: str | None = Field(None, max_length=200)
+    password: str | None = Field(None, max_length=200)  # write-only; empty keeps the saved one
+    workspace: str | None = Field(None, max_length=200)  # organisation / workspace code; write-only
+    clear_workspace: bool = False
+    urls: list[str] = Field(default_factory=list, max_length=6)  # public pages (product page, pricing …)
+    explore: bool = True
+
+    @field_validator("login_url")
+    @classmethod
+    def _login(cls, v: str | None) -> str | None:
+        return _url(v or "") or None
+
+    @field_validator("urls")
+    @classmethod
+    def _urls(cls, v: list[str]) -> list[str]:
+        return [u for u in (_url(x) for x in v) if u]
+
+
+class SettingsIn(BaseModel):
+    share: int = Field(ge=0, le=100)
+
+
+async def _brand(ctx: Context) -> BrandProfile:
+    return await content_svc.get_brand(ctx.session, ctx.org_id)
+
+
+def _find(pol: media_policy.Policy, name: str) -> media_policy.Demo | None:
+    return next((d for d in pol.demos if products.key(d.product) == products.key(name)), None)
+
+
+def _save(b: BrandProfile, pol: media_policy.Policy) -> None:
+    b.settings = {**(b.settings or {}), "media": media_policy.to_settings(pol)}
+
+
+async def _profile(ctx: Context, name: str) -> dict | None:
+    from app.models import CompanyEntity
+
+    for e in (await ctx.session.scalars(select(CompanyEntity).where(CompanyEntity.type == "product"))).all():
+        if products.key(e.name) == products.key(name) and (e.data or {}).get("demo_profile"):
+            return e.data["demo_profile"]
+    return None
+
+
+async def _out(ctx: Context, b: BrandProfile, d: media_policy.Demo) -> dict:
+    st = products.settings_of(b)["state"].get(products.key(d.product)) or {}
+    ideas = await products.product_ideas(ctx.session, d.product)
+    items = await demos.assets(ctx.session, d)
+    return {
+        **d.public(),
+        "status": st.get("status") or "new", "error": st.get("error"), "analysed_at": st.get("analysed_at"),
+        "screens_read": st.get("screens") or 0, "pages": st.get("pages") or [],
+        "profile": await _profile(ctx, d.product),
+        "ideas": [{"id": str(o.id), "title": o.title, "angle": o.angle, "status": o.status,
+                   "module": (o.data or {}).get("module"), "format": (o.data or {}).get("format")}
+                  for o in sorted(ideas, key=lambda o: (o.status != "new", int((o.data or {}).get("idx") or 0)))
+                  if o.status != "dismissed"],
+        "screenshots": sum(1 for a in items if a.kind == "image"),
+        "recordings": sum(1 for a in items if a.kind == "video"),
+    }
+
+
+@router.get("")
+async def list_products(ctx: Context = Depends(require("content.view"))):
+    b = await _brand(ctx)
+    pol = media_policy.from_settings(b.settings)
+    out = {"share": products.settings_of(b)["share"], "products": [await _out(ctx, b, d) for d in pol.demos]}
+    await ctx.session.commit()
+    return out
+
+
+@router.put("/settings")
+async def put_settings(body: SettingsIn, ctx: Context = Depends(require("content.create"))):
+    b = await _brand(ctx)
+    st = dict((b.settings or {}).get("products") or {})
+    st["share"] = body.share
+    b.settings = {**(b.settings or {}), "products": st}
+    audit.record(ctx.session, action="products.settings", organization_id=ctx.org_id, actor=ctx.user, entity_type="brand",
+                 entity_id=b.id, summary=f"My Products: {body.share}% of posts about our products", ip=ctx.ip)
+    await ctx.session.commit()
+    return {"share": body.share}
+
+
+def _apply(body: ProductIn, prev: media_policy.Demo | None) -> media_policy.Demo:
+    """The product with its sign-in; the password and workspace code are encrypted together."""
+    login_url, username, secret = (body.login_url or ""), (body.username or "").strip(), ""
+    if login_url:
+        old = prev._secret() if prev is not None and prev.secret else {}
+        password = body.password or old.get("password") or ""
+        workspace = "" if body.clear_workspace else ((body.workspace or "").strip() or old.get("workspace") or "")
+        if not username or not password:
+            raise _bad(f"{body.product}: enter the demo account's username and password, or leave the sign-in page empty.")
+        secret = encrypt_json({"password": password, **({"workspace": workspace} if workspace else {})}) or ""
+    elif not body.urls:
+        raise _bad(f"{body.product}: add the demo's sign-in page (or at least one web page about it).")
+    return media_policy.Demo(
+        product=body.product.strip(), keywords=[k.strip()[:60] for k in body.keywords if k.strip()],
+        urls=body.urls, asset_ids=prev.asset_ids if prev else [], login_url=login_url, username=username, secret=secret,
+        explore=body.explore, notes=body.notes.strip())
+
+
+async def _queue_analysis(ctx: Context, name: str):
+    b = await _brand(ctx)
+    products.set_state(b, name, status="queued", error=None)
+    return await enqueue(ctx.session, "products.analyse", ctx.org_id, {"product": name},
+                         dedupe_key=f"product:{products.key(name)}", created_by=ctx.user.id)
+
+
+@router.post("", status_code=201)
+async def add_product(body: ProductIn, ctx: Context = Depends(require("content.create"))):
+    b = await _brand(ctx)
+    pol = media_policy.from_settings(b.settings)
+    if _find(pol, body.product):
+        raise _bad(f"{body.product} is already in My Products.", 409)
+    if len(pol.demos) >= MAX_PRODUCTS:
+        raise _bad(f"Up to {MAX_PRODUCTS} products.")
+    d = _apply(body, None)
+    pol.demos.append(d)
+    _save(b, pol)
+    audit.record(ctx.session, action="products.add", organization_id=ctx.org_id, actor=ctx.user, entity_type="brand",
+                 entity_id=b.id, summary=f"My Products: added {d.product}", ip=ctx.ip)
+    job = await _queue_analysis(ctx, d.product)
+    await ctx.session.commit()
+    return {**await _out(ctx, b, d), "job_id": job.id}
+
+
+@router.put("/{name}")
+async def update_product(name: str, body: ProductIn, ctx: Context = Depends(require("content.create"))):
+    b = await _brand(ctx)
+    pol = media_policy.from_settings(b.settings)
+    prev = _find(pol, name)
+    if prev is None:
+        raise _bad("Product not found.", 404)
+    other = _find(pol, body.product)
+    if other is not None and other is not prev:
+        raise _bad(f"{body.product} is already in My Products.", 409)
+    d = _apply(body, prev)
+    pol.demos[pol.demos.index(prev)] = d
+    if products.key(d.product) != products.key(prev.product):  # renamed: its ideas and state follow
+        for o in await products.product_ideas(ctx.session, prev.product):
+            o.data = {**(o.data or {}), "product": d.product}
+        st = dict((b.settings or {}).get("products") or {})
+        state = dict(st.get("state") or {})
+        if products.key(prev.product) in state:
+            state[products.key(d.product)] = state.pop(products.key(prev.product))
+        st["state"] = state
+        b.settings = {**(b.settings or {}), "products": st}
+    _save(b, pol)
+    audit.record(ctx.session, action="products.update", organization_id=ctx.org_id, actor=ctx.user, entity_type="brand",
+                 entity_id=b.id, summary=f"My Products: changed {d.product}", ip=ctx.ip)
+    changed = (prev.login_url, prev.username, prev.secret, prev.urls, prev.notes, prev.explore) != \
+              (d.login_url, d.username, d.secret, d.urls, d.notes, d.explore)
+    job = await _queue_analysis(ctx, d.product) if changed else None
+    await ctx.session.commit()
+    return {**await _out(ctx, b, d), "job_id": job.id if job else None}
+
+
+@router.delete("/{name}", status_code=204)
+async def delete_product(name: str, ctx: Context = Depends(require("content.create"))):
+    b = await _brand(ctx)
+    pol = media_policy.from_settings(b.settings)
+    d = _find(pol, name)
+    if d is None:
+        raise _bad("Product not found.", 404)
+    pol.demos.remove(d)
+    _save(b, pol)
+    for o in await products.product_ideas(ctx.session, d.product):
+        if o.status == "new":
+            await ctx.session.delete(o)
+    for s in (await ctx.session.scalars(select(KnowledgeSource).where(KnowledgeSource.kind == products.SOURCE))).all():
+        if products.key((s.meta or {}).get("product") or s.title) == products.key(d.product):
+            await ctx.session.execute(delete(KnowledgeDocument).where(KnowledgeDocument.source_id == s.id))
+            await ctx.session.delete(s)
+    st = dict((b.settings or {}).get("products") or {})
+    st["state"] = {k: v for k, v in (st.get("state") or {}).items() if k != products.key(d.product)}
+    b.settings = {**(b.settings or {}), "products": st}
+    audit.record(ctx.session, action="products.delete", organization_id=ctx.org_id, actor=ctx.user, entity_type="brand",
+                 entity_id=b.id, summary=f"My Products: removed {d.product}", ip=ctx.ip)
+    await ctx.session.commit()
+
+
+@router.post("/{name}/analyse", status_code=202)
+async def analyse(name: str, ctx: Context = Depends(require("content.create"))):
+    b = await _brand(ctx)
+    d = _find(media_policy.from_settings(b.settings), name)
+    if d is None:
+        raise _bad("Product not found.", 404)
+    job = await _queue_analysis(ctx, d.product)
+    await ctx.session.commit()
+    return {"job_id": job.id, "message": f"Analysing {d.product}: signing in and reading every screen takes a few minutes."}
+
+
+@router.post("/{name}/ideas", status_code=202)
+async def more_ideas(name: str, ctx: Context = Depends(require("content.create"))):
+    b = await _brand(ctx)
+    d = _find(media_policy.from_settings(b.settings), name)
+    if d is None:
+        raise _bad("Product not found.", 404)
+    if not await _profile(ctx, d.product):
+        raise _bad(f"Analyse {d.product} first.")
+    job = await enqueue(ctx.session, "products.ideas", ctx.org_id, {"product": d.product},
+                        dedupe_key=f"product-ideas:{products.key(d.product)}", created_by=ctx.user.id)
+    await ctx.session.commit()
+    return {"job_id": job.id, "message": f"Writing new post ideas for {d.product}…"}
+
+
+@router.delete("/ideas/{oid}", status_code=204)
+async def drop_idea(oid: uuid.UUID, ctx: Context = Depends(require("content.create"))):
+    o = await ctx.session.scalar(select(Opportunity).where(Opportunity.id == oid, Opportunity.source == products.SOURCE))
+    if o is None:
+        raise _bad("Idea not found.", 404)
+    o.status = "dismissed"
+    await ctx.session.commit()

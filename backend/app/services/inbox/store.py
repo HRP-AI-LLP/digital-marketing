@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Post, SocialAccount
 from app.models.inbox import InboxItem
-from app.services.inbox.base import Incoming, clip, normalize_url
+from app.services.inbox.base import ACTIVITY_KINDS, Incoming, clip, normalize_url
 
 UPDATABLE = ("text", "engagement", "author_avatar_url", "author_name", "url")
 
@@ -87,7 +87,7 @@ async def store(
             thread_key=it.thread_key or it.external_id, url=it.url, author_name=clip(it.author_name, 300),
             author_handle=clip(it.author_handle, 300), author_avatar_url=it.author_avatar_url, author_url=it.author_url,
             author_external_id=it.author_external_id, text=it.text, title=it.title, published_at=it.published_at,
-            language=(it.language or "")[:20] or None, is_own=it.is_own, status="read" if it.is_own else "new",
+            language=(it.language or "")[:20] or None, is_own=it.is_own, status="read" if it.is_own or it.kind in ACTIVITY_KINDS else "new",
             keyword=clip(it.keyword, 200), engagement=it.engagement, ai_suggestions=[], raw=it.raw or {},
         )
         session.add(row)

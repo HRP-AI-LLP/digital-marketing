@@ -143,3 +143,81 @@ async def search(account: SocialAccount, query: str, *, lang: str | None = None,
         d = ok_json(await c.get(bs._xrpc(bs._service(account), "app.bsky.feed.searchPosts"), params=params,
                                 headers=_auth(tokens["access_jwt"])), "Bluesky search")
     return d.get("posts", [])
+
+
+# ------------------------------------------------------------------ direct messages (chat.bsky.convo.*)
+# The chat service is reached through the account's PDS with this proxy header. The app password must have been
+# created with "Allow access to your direct messages", otherwise the PDS answers 401 "Bad token scope".
+CHAT_PROXY = {"atproto-proxy": "did:web:api.bsky.chat#bsky_chat"}
+MAX_CONVOS = 20
+
+
+def _chat_check(r: httpx.Response, what: str) -> dict:
+    from app.services.inbox.base import InboxPermissionError
+
+    if r.status_code in (401, 403):
+        try:
+            d = r.json()
+        except ValueError:
+            d = {}
+        msg = f"{d.get('error', '')} {d.get('message', '')}".lower()
+        if r.status_code == 403 or "scope" in msg or "authmissing" in msg or "not allowed" in msg:
+            raise InboxPermissionError("bluesky", "direct-message", what)
+    return ok_json(r, what)
+
+
+def message_id(convo: str, mid: str) -> str:
+    return f"bsky-msg:{convo}:{mid}"
+
+
+async def collect_messages(session, account: SocialAccount, ctx: CollectContext) -> list[Incoming]:
+    """Direct messages of the conversations that changed since the last check (newest 30 per conversation)."""
+    async with net.client() as c:
+        tokens = await bs._session(c, account)
+        svc, jwt = bs._service(account), tokens["access_jwt"]
+        did = tokens.get("did") or account.external_id
+        h = {**_auth(jwt), **CHAT_PROXY}
+        d = _chat_check(await c.get(bs._xrpc(svc, "chat.bsky.convo.listConvos"), params={"limit": MAX_CONVOS},
+                                    headers=h), "Bluesky messages")
+        revs: dict = dict(ctx.state.get("convo_revs") or {})
+        out: list[Incoming] = []
+        for cv in d.get("convos", []):
+            cid, rev = cv.get("id"), cv.get("rev")
+            if not cid or (rev and revs.get(cid) == rev):
+                continue
+            members = {m.get("did"): m for m in cv.get("members") or []}
+            md = _chat_check(await c.get(bs._xrpc(svc, "chat.bsky.convo.getMessages"),
+                                         params={"convoId": cid, "limit": 30}, headers=h), "Bluesky messages")
+            for m in md.get("messages", []):
+                if not m.get("id") or m.get("text") is None:
+                    continue  # deleted messages
+                sender = (m.get("sender") or {}).get("did")
+                who = members.get(sender) or {}
+                it = Incoming(
+                    external_id=message_id(cid, m["id"]), kind="message", text=m.get("text"),
+                    published_at=parse_time(m.get("sentAt")),
+                    author_name=who.get("displayName") or who.get("handle") or "Bluesky user",
+                    author_handle=who.get("handle"), author_avatar_url=who.get("avatar"), author_external_id=sender,
+                    author_url=f"https://bsky.app/profile/{who.get('handle') or sender}" if sender else None,
+                    url=f"https://bsky.app/messages/{cid}", thread_key=f"convo:{cid}", is_own=sender == did,
+                    raw={"convo_id": cid, "message_id": m["id"]},
+                )
+                if it.published_at and it.published_at < ctx.since:
+                    continue
+                out.append(it)
+            if rev:
+                revs[cid] = rev
+        ctx.state["convo_revs"] = dict(list(revs.items())[-200:])
+    return out
+
+
+async def reply_message(session, account: SocialAccount, item: InboxItem, text: str, state: dict) -> tuple[str, str | None]:
+    cid = (item.raw or {}).get("convo_id")
+    if not cid:
+        raise PublishError("This message has no conversation to answer in.")
+    async with net.client() as c:
+        tokens = await bs._session(c, account)
+        svc, jwt = bs._service(account), tokens["access_jwt"]
+        d = _chat_check(await c.post(bs._xrpc(svc, "chat.bsky.convo.sendMessage"), headers={**_auth(jwt), **CHAT_PROXY},
+                                     json={"convoId": cid, "message": {"text": text}}), "Answering on Bluesky")
+    return (message_id(cid, d["id"]) if d.get("id") else None), f"https://bsky.app/messages/{cid}"

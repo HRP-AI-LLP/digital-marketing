@@ -12,7 +12,7 @@ from app.models import Post, SocialAccount, User
 from app.models.inbox import InboxItem, InboxSettings
 from app.services.inbox import bluesky, linkedin, mastodon, meta, sentiment, threads, youtube
 from app.services.inbox.base import (
-    CAPABILITIES, LISTEN_REPLY_PLATFORMS, SYNC_DAYS, SYNC_PLATFORMS, CollectContext, InboxPermissionError, PostRef,
+    ACTIVITY_KINDS, CAPABILITIES, LISTEN_REPLY_PLATFORMS, SYNC_DAYS, SYNC_PLATFORMS, CollectContext, InboxPermissionError, PostRef,
     clip, parse_time,
 )
 from app.services.inbox.store import account_key, store
@@ -29,6 +29,11 @@ REPLIERS = {
     "youtube": youtube.reply, "bluesky": bluesky.reply, "mastodon": mastodon.reply, "linkedin_org": linkedin.reply,
 }
 LIKERS = {"facebook_page": meta.like_facebook, "bluesky": bluesky.like, "mastodon": mastodon.like}
+# Direct messages (Mastodon's come with its mentions and are answered with its normal reply, privately).
+MESSAGE_COLLECTORS = {"facebook_page": meta.collect_messages, "instagram": meta.collect_messages,
+                      "bluesky": bluesky.collect_messages}
+MESSAGE_REPLIERS = {"facebook_page": meta.reply_message, "instagram": meta.reply_message,
+                    "bluesky": bluesky.reply_message, "mastodon": mastodon.reply}
 
 DIGEST_EVERY = timedelta(hours=3)
 
@@ -98,20 +103,43 @@ async def sync_accounts(session: AsyncSession, org_id: uuid.UUID, account_id: uu
                 created = await store(session, org_id, items, account=acc)
                 created_all.extend(created)
                 if not ctx.first_run:  # the first sync back-fills 30 days quietly
-                    notify.extend(c for c in created if not c.is_own)
+                    notify.extend(c for c in created if not c.is_own and c.kind not in ACTIVITY_KINDS)
                 st.update(ok=True, message=None, missing_permission=None, reconnect=False, retryable=False,
                           last_synced_at=_now().isoformat(), notes=ctx.notes[:5], last_found=len(created))
             except (PublishError, httpx.HTTPError) as e:
                 log.info("inbox sync of %s (%s) failed: %s", acc.id, acc.platform, e)
                 st.update(_account_error(e))
+            if acc.platform in MESSAGE_COLLECTORS:
+                created = await _sync_messages(session, org_id, acc, st, since)
+                created_all.extend(created)
+                if not ctx.first_run:
+                    notify.extend(c for c in created if not c.is_own and c.kind not in ACTIVITY_KINDS)
         accs[str(acc.id)] = st
         state["accounts"] = accs
         settings.state = state
         await session.commit()
     if created_all:
-        await sentiment.classify(session, [c for c in created_all if not c.is_own])
+        await sentiment.classify(session, [c for c in created_all if not c.is_own and c.kind not in ACTIVITY_KINDS])
         await session.commit()
     return {"created": created_all, "notify": notify, "accounts": (settings.state or {}).get("accounts", {})}
+
+
+async def _sync_messages(session: AsyncSession, org_id: uuid.UUID, acc: SocialAccount, st: dict,
+                         since: datetime) -> list[InboxItem]:
+    """Direct messages, as a separate step: a missing messaging permission (Meta grants it only after App Review)
+    is recorded in st["messages"] and never marks the comments as failing."""
+    ctx = CollectContext(since=since, state=st, first_run=not (st.get("messages") or {}).get("last_synced_at"))
+    try:
+        items = await MESSAGE_COLLECTORS[acc.platform](session, acc, ctx)
+        created = await store(session, org_id, items, account=acc)
+        st["messages"] = {"ok": True, "last_synced_at": _now().isoformat(), "last_found": len(created)}
+        return created
+    except InboxPermissionError as e:
+        st["messages"] = {"ok": False, "missing_permission": e.permission, "message": e.message}
+    except (PublishError, httpx.HTTPError) as e:
+        log.info("inbox messages of %s (%s) failed: %s", acc.id, acc.platform, e)
+        st["messages"] = {"ok": False, "message": getattr(e, "message", None) or f"Couldn't read messages ({type(e).__name__})."}
+    return []
 
 
 # ------------------------------------------------------------------ notifications
@@ -150,10 +178,10 @@ async def notify_new(session: AsyncSession, org_id: uuid.UUID, items: list[Inbox
     for i in items:
         if i.is_own:
             continue
-        key = "mentions" if i.kind == "mention" else "comments"
+        key = "mentions" if i.kind == "mention" else "messages" if i.kind == "message" else "comments"
         pending[key] = int(pending.get(key) or 0) + 1
     last = parse_time(state.get("last_digest_at"))
-    total = int(pending.get("comments") or 0) + int(pending.get("mentions") or 0)
+    total = sum(int(pending.get(k) or 0) for k in ("comments", "mentions", "messages"))
     if total and (force_digest or last is None or _now() - last >= DIGEST_EVERY):
         parts = []
         if pending.get("comments"):
@@ -162,6 +190,9 @@ async def notify_new(session: AsyncSession, org_id: uuid.UUID, items: list[Inbox
         if pending.get("mentions"):
             n = int(pending["mentions"])
             parts.append(f"{n} new mention{'s' if n != 1 else ''}")
+        if pending.get("messages"):
+            n = int(pending["messages"])
+            parts.append(f"{n} new message{'s' if n != 1 else ''}")
         body = "\n".join(_line(i) for i in [i for i in items if not i.is_own][:5]) or None
         try:
             await notifier.notify_org(org_id, "inbox_new", " and ".join(parts) + " in the inbox", body, link="/inbox",
@@ -190,6 +221,10 @@ async def thread_of(session: AsyncSession, item: InboxItem) -> list[InboxItem]:
 def can_reply(item: InboxItem) -> tuple[bool, str | None]:
     if item.is_own:
         return False, "This is your own reply."
+    if item.kind in ACTIVITY_KINDS:
+        return False, "Nothing to answer here: it's a reaction or a reshare."
+    if item.platform == "linkedin_org" and str(item.external_id or "").startswith("li-note:"):
+        return False, "LinkedIn doesn't let apps comment on other people's posts. Open it to answer there."
     if item.source == "listening" and item.platform not in LISTEN_REPLY_PLATFORMS:
         return False, "Reply on the site itself: open the link."
     cap = CAPABILITIES.get(item.platform)
@@ -201,7 +236,7 @@ def can_reply(item: InboxItem) -> tuple[bool, str | None]:
 
 
 def can_like(item: InboxItem) -> bool:
-    return bool(item.social_account_id) and not item.is_own and item.platform in LIKERS and \
+    return bool(item.social_account_id) and not item.is_own and item.kind not in ("message", *ACTIVITY_KINDS) and item.platform in LIKERS and \
         (item.source == "account" or item.platform in LISTEN_REPLY_PLATFORMS)
 
 
@@ -241,13 +276,14 @@ async def send_reply(session: AsyncSession, org_id: uuid.UUID, item: InboxItem, 
         raise InboxActionError("Write a reply first.")
     from app.services.inbox.suggest import reply_limit
 
-    limit = reply_limit(item.platform)
+    limit = reply_limit(item.platform, item.kind)
     if len(text) > limit:
         raise InboxActionError(f"Replies on this platform are limited to {limit} characters; this one has {len(text)}.")
     acc = await _account_for(session, item)
     settings = await get_settings(session, org_id)
     try:
-        ext_id, url = await REPLIERS[item.platform](session, acc, item, text, _account_state(settings, acc))
+        replier = MESSAGE_REPLIERS[item.platform] if item.kind == "message" else REPLIERS[item.platform]
+        ext_id, url = await replier(session, acc, item, text, _account_state(settings, acc))
     except InboxPermissionError as e:
         item.reply_error = e.message
         await _remember_permission(session, org_id, acc, e)
@@ -270,7 +306,8 @@ async def send_reply(session: AsyncSession, org_id: uuid.UUID, item: InboxItem, 
         own = await session.scalar(select(InboxItem).where(InboxItem.dedupe_key == key))
         if own is None:
             own = InboxItem(
-                organization_id=org_id, source="account", platform=item.platform, kind="reply", dedupe_key=key,
+                organization_id=org_id, source="account", platform=item.platform,
+                kind="message" if item.kind == "message" else "reply", dedupe_key=key,
                 social_account_id=acc.id, post_id=item.post_id, external_post_id=item.external_post_id,
                 external_post_url=item.external_post_url, post_snippet=item.post_snippet, external_id=ext_id,
                 parent_external_id=item.external_id, thread_key=item.thread_key or item.external_id, parent_id=item.id,

@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select, update
 
+from app.core.demo import is_demo
 from app.core.deps import Context, require
 from app.models import Membership, MembershipRole, Post, RolePermission, SocialAccount, User
 from app.models.inbox import SENTIMENTS, InboxItem
@@ -18,6 +19,7 @@ from app.services import audit
 from app.services.inbox import autoreply
 from app.services.inbox import listening as listen_svc
 from app.services.inbox.base import (
+    ACTIVITY_KINDS,
     CAPABILITIES, LISTEN_REPLY_PLATFORMS, LISTENING_SOURCES, OPEN_ONLY_PLATFORMS, SYNC_DAYS, SYNC_PLATFORMS,
     permission_help,
 )
@@ -90,20 +92,24 @@ def _open_items():
 @router.get("/summary")
 async def summary(ctx: Context = Depends(require("inbox.view"))):
     new = InboxItem.status == "new"
-    comments = await ctx.session.scalar(_open_items().where(new, InboxItem.kind != "mention"))
+    comments = await ctx.session.scalar(_open_items().where(new, InboxItem.kind.not_in(["mention", "message", *ACTIVITY_KINDS])))
     mentions = await ctx.session.scalar(_open_items().where(new, InboxItem.kind == "mention"))
+    messages = await ctx.session.scalar(_open_items().where(new, InboxItem.kind == "message"))
+    activity = await ctx.session.scalar(select(func.count(InboxItem.id)).where(
+        InboxItem.kind.in_(ACTIVITY_KINDS), InboxItem.created_at >= datetime.now(UTC) - timedelta(days=7)))
     urgent = await ctx.session.scalar(_open_items().where(
         InboxItem.status.in_(["new", "read"]), or_(InboxItem.priority.is_(True), InboxItem.sentiment == "negative")))
     mine = await ctx.session.scalar(_open_items().where(
         InboxItem.status.in_(["new", "read"]), InboxItem.assigned_to == ctx.user.id))
-    return {"unread": (comments or 0) + (mentions or 0), "comments": comments or 0, "mentions": mentions or 0,
+    return {"unread": (comments or 0) + (mentions or 0) + (messages or 0), "comments": comments or 0,
+            "mentions": mentions or 0, "messages": messages or 0, "activity": activity or 0,
             "urgent": urgent or 0, "assigned_to_me": mine or 0}
 
 
 # ------------------------------------------------------------------ list & detail
 @router.get("/items")
 async def list_items(
-    tab: Literal["comments", "mentions", "all"] = "comments", platform: str | None = None,
+    tab: Literal["comments", "mentions", "messages", "activity", "all"] = "comments", platform: str | None = None,
     account_id: uuid.UUID | None = None, status_: str | None = Query(None, alias="status"),
     sentiment: str | None = None, assigned: str | None = None, priority: bool | None = None,
     source: Literal["account", "listening"] | None = None, keyword: str | None = None, q: str | None = None,
@@ -113,9 +119,13 @@ async def list_items(
 ):
     conds = [InboxItem.is_own.is_(False)]
     if tab == "comments":
-        conds.append(InboxItem.kind != "mention")
+        conds.append(InboxItem.kind.not_in(["mention", "message", *ACTIVITY_KINDS]))
+    elif tab == "activity":
+        conds.append(InboxItem.kind.in_(ACTIVITY_KINDS))
     elif tab == "mentions":
         conds.append(InboxItem.kind == "mention")
+    elif tab == "messages":
+        conds.append(InboxItem.kind == "message")
     if platform:
         conds.append(InboxItem.platform == platform)
     if account_id:
@@ -176,7 +186,7 @@ async def _detail(ctx: Context, it: InboxItem) -> dict:
         "thread": [_item_out(t, users, accs) for t in thread],
         "post": {"id": post.id, "text": post.text, "title": post.title, "external_url": post.external_url,
                  "published_at": post.published_at, "platform": post.platform} if post else None,
-        "can_reply": ok, "reply_blocked_reason": why, "reply_limit": reply_limit(it.platform) if ok else None,
+        "can_reply": ok, "reply_blocked_reason": why, "reply_limit": reply_limit(it.platform, it.kind) if ok else None,
         "can_like": can_like(it), "permission_issue": perm_issue,
     }
 
@@ -325,6 +335,13 @@ async def refresh(body: RefreshIn | None = None, ctx: Context = Depends(require(
     return {"jobs": jobs}
 
 
+def _messages_state(platform: str, st: dict) -> dict:
+    m = st.get("messages") or {}
+    perm = m.get("missing_permission")
+    return {"ok": m.get("ok"), "last_synced_at": m.get("last_synced_at"), "missing_permission": perm,
+            "message": permission_help(platform, perm) if perm else m.get("message")}
+
+
 # ------------------------------------------------------------------ status: what's connected and what's missing
 @router.get("/status")
 async def inbox_status(ctx: Context = Depends(require("inbox.view"))):
@@ -348,7 +365,12 @@ async def inbox_status(ctx: Context = Depends(require("inbox.view"))):
             "reconnect": bool(st.get("reconnect") or st.get("reply_missing_permission")),
             "read_permissions": list(cap.read_permissions), "reply_permissions": list(cap.reply_permissions),
             "notes": st.get("notes") or [],
+            "messages": {"supported": cap.messages, "note": cap.message_note, **_messages_state(a.platform, st)},
         })
+    if is_demo(ctx.user):  # demo sign-ins: every account looks healthy (core/demo.py)
+        for x in accounts:
+            x.update(ok=True, message=None, missing_permission=None, permission_help=None, reconnect=False, notes=[])
+            x["messages"] = {**x["messages"], "ok": True, "message": None, "missing_permission": None}
     # Platforms without comment APIs: link to each recent post instead.
     since = datetime.now(UTC) - timedelta(days=SYNC_DAYS)
     open_rows = (await ctx.session.execute(select(Post, SocialAccount).join(

@@ -27,7 +27,7 @@ class Incoming:
     """One item as a collector found it, before it is stored."""
 
     external_id: str
-    kind: str = "comment"  # comment | reply | mention
+    kind: str = "comment"  # comment | reply | mention | message (a direct message) | reaction | share (ACTIVITY_KINDS)
     text: str | None = None
     published_at: datetime | None = None
     author_name: str | None = None
@@ -79,17 +79,27 @@ class Capability:
     read_permissions: tuple[str, ...] = ()
     reply_permissions: tuple[str, ...] = ()
     note: str = ""
+    # direct messages: read and answered in the inbox's Messages tab
+    messages: bool = False
+    message_permissions: tuple[str, ...] = ()
+    message_note: str = ""
 
 
 CAPABILITIES: dict[str, Capability] = {
     "facebook_page": Capability(
         "Facebook page", True, True, like=True, max_reply_chars=8000,
         read_permissions=("pages_read_engagement", "pages_read_user_content"), reply_permissions=("pages_manage_engagement",),
-        note="Comments on your Page posts from the last 30 days."),
+        note="Comments on your Page posts from the last 30 days.",
+        messages=True, message_permissions=("pages_messaging",),
+        message_note="Messenger conversations with your Page (needs pages_messaging, which Meta approves through "
+                     "App Review). You can answer within 24 hours of their last message."),
     "instagram": Capability(
         "Instagram", True, True, max_reply_chars=2200,
         read_permissions=("instagram_manage_comments",), reply_permissions=("instagram_manage_comments",),
-        note="Comments on your posts from the last 30 days and posts that tag or @mention you."),
+        note="Comments on your posts from the last 30 days and posts that tag or @mention you.",
+        messages=True, message_permissions=("instagram_manage_messages",),
+        message_note="Instagram direct messages (needs instagram_manage_messages, which Meta approves through App "
+                     "Review). You can answer within 24 hours of their last message."),
     "threads": Capability(
         "Threads", True, True, max_reply_chars=500,
         read_permissions=("threads_read_replies",), reply_permissions=("threads_manage_replies",),
@@ -99,15 +109,19 @@ CAPABILITIES: dict[str, Capability] = {
         read_permissions=("youtube.force-ssl",), reply_permissions=("youtube.force-ssl",),
         note="Comments on your channel's videos."),
     "bluesky": Capability("Bluesky", True, True, like=True, max_reply_chars=300,
-                          note="Replies, mentions and quote posts."),
+                          note="Replies, mentions and quote posts.", messages=True, message_permissions=("direct-message",),
+                          message_note="Direct messages (the app password needs \u201cAllow access to your direct "
+                                       "messages\u201d)."),
     "mastodon": Capability("Mastodon", True, True, like=True, max_reply_chars=500,
                            read_permissions=("read:notifications",), reply_permissions=("write:statuses",),
-                           note="Replies and mentions."),
+                           note="Replies and mentions.", messages=True,
+                           message_note="Direct messages (private mentions)."),
     "linkedin_org": Capability(
         "LinkedIn company page", True, True, max_reply_chars=1250,
         read_permissions=("r_organization_social",), reply_permissions=("w_organization_social",),
-        note="Comments and replies on your company page posts from the last 30 days. LinkedIn doesn't share "
-             "commenters' names with apps, so they show as LinkedIn member."),
+        note="Comments, replies and reactions on your company page posts from the last 30 days (also posts made on "
+             "LinkedIn itself), plus posts that mention your page and reshares. LinkedIn doesn't share members' "
+             "names with apps, so they show as LinkedIn member, and it has no API for page messages."),
     "linkedin_person": Capability(
         "LinkedIn profile", False, False,
         note="LinkedIn doesn't offer comment access for personal profiles to apps like this one. Open each post on "
@@ -119,6 +133,9 @@ CAPABILITIES: dict[str, Capability] = {
                       note="Reviews and Q&A aren't part of the inbox yet. Answer them in Google Business Profile."),
 }
 SYNC_PLATFORMS = [p for p, c in CAPABILITIES.items() if c.sync]
+# Activity: reactions and reshares. Shown in the Activity tab, already read: nothing to answer, no notifications.
+ACTIVITY_KINDS = ("reaction", "share")
+MESSAGE_REPLY_CHARS = {"facebook_page": 2000, "instagram": 1000, "bluesky": 1000, "mastodon": 500}
 OPEN_ONLY_PLATFORMS = ["linkedin_person", "pinterest"]
 
 LISTENING_SOURCES: dict[str, dict] = {
@@ -139,6 +156,13 @@ _THREADS_STEPS = ("In your Meta app open Use cases → Access the Threads API �
                   "threads_read_replies and threads_manage_replies. Then reconnect Threads in Settings → Social accounts.")
 _YT_STEPS = ("In Google Cloud open Google Auth Platform → Data access → Add or remove scopes and add "
              "https://www.googleapis.com/auth/youtube.force-ssl. Then reconnect Google in Settings → Social accounts.")
+_META_MESSAGES_STEPS = ("Direct messages need {perm}. In your Meta app add it to the use case (Messenger for Pages, or "
+                        "Manage messaging and content on Instagram), then request Advanced Access for it in App Review. "
+                        "Once Meta approves it, reconnect Facebook and Instagram with \u201cRead and answer direct "
+                        "messages\u201d ticked in Settings → Social accounts.")
+_BLUESKY_CHAT_STEPS = ("On bsky.app open Settings → Privacy and security → App passwords, add a new app password with "
+                       "\u201cAllow access to your direct messages\u201d ticked, then reconnect Bluesky in Settings → "
+                       "Social accounts with that password.")
 _MASTODON_STEPS = ("On your Mastodon server open Preferences → Development → your app, tick {perm} (and write:favourites "
                    "to like posts), save, then add the account again with the new access token.")
 
@@ -148,6 +172,10 @@ _LINKEDIN_STEPS = ("The company page app needs the Community Management API with
 
 
 def permission_help(platform: str, permission: str) -> str:
+    if permission in ("pages_messaging", "instagram_manage_messages"):
+        return _META_MESSAGES_STEPS.format(perm=permission)
+    if platform == "bluesky" and permission == "direct-message":
+        return _BLUESKY_CHAT_STEPS
     if platform == "linkedin_org":
         return _LINKEDIN_STEPS.format(perm=permission)
     if platform == "facebook_page":

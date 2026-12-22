@@ -378,7 +378,7 @@ function BlueskyModal({ onClose }: { onClose: () => void }) {
       <form className="space-y-4" onSubmit={(e: FormEvent) => { e.preventDefault(); add.mutate(); }}>
         {add.error && <Alert>{(add.error as Error).message}</Alert>}
         <Field label="Handle"><Input required value={handle} onChange={(e) => setHandle(e.target.value)} placeholder="hrpai.bsky.social" /></Field>
-        <Field label="App password" hint="Create one in Bluesky under Settings → Privacy and security → App passwords. Don't use your main password.">
+        <Field label="App password" hint="Create one in Bluesky under Settings → Privacy and security → App passwords, with “Allow access to your direct messages” ticked so the Inbox can read and answer messages. Don't use your main password.">
           <Input required type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="xxxx-xxxx-xxxx-xxxx" />
         </Field>
         <Field label="Server (optional)" hint="Only if your account isn't hosted on bsky.social.">
@@ -684,6 +684,13 @@ function ConnectedCard({ c, connected, onAddAnother, onAdd, onReconnect }: {
         <button type="button" onClick={() => onAdd("enable_replies")}
           className="mt-3 self-start text-sm font-medium text-primary-700 hover:underline">
           Allow replying to comments from the Inbox
+        </button>
+      )}
+      {onAdd && c.options.some((o) => o.name === "enable_messages") && (
+        <button type="button" onClick={() => onAdd("enable_messages")}
+          className="mt-1 self-start text-sm font-medium text-primary-700 hover:underline"
+          title="Needs pages_messaging (and instagram_manage_messages) approved for your Meta app in App Review">
+          Allow reading and answering direct messages in the Inbox
         </button>
       )}
       {onAddAnother && (

@@ -24,7 +24,13 @@ SYSTEM = (
 )
 
 
-def reply_limit(platform: str) -> int:
+def reply_limit(platform: str, kind: str | None = None) -> int:
+    """Longest answer the platform takes: direct messages allow more than public replies."""
+    if kind == "message":
+        from app.services.inbox.base import MESSAGE_REPLY_CHARS
+
+        if platform in MESSAGE_REPLY_CHARS:
+            return MESSAGE_REPLY_CHARS[platform]
     cap = CAPABILITIES.get(platform)
     return LIMITS.get(platform) or (cap.max_reply_chars if cap else 1000)
 
@@ -59,7 +65,7 @@ async def suggest_replies(session: AsyncSession, item: InboxItem, thread: list[I
                           *, emoji: str | None = None, extra: str | None = None) -> list[str]:
     """emoji: "none" | "light" | "rich" overrides the brand's emoji policy; extra: more instructions (auto-replies)."""
     brand = await session.scalar(select(BrandProfile))
-    limit = reply_limit(item.platform)
+    limit = reply_limit(item.platform, item.kind)
     company = await _company(session)
     convo = [{"from": "us" if t.is_own else (t.author_name or "someone"), "text": (t.text or "")[:600]}
              for t in thread if t.id != item.id][-8:]

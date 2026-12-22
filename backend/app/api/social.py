@@ -170,7 +170,7 @@ async def platforms(ctx: Context = Depends(require("integration.view"))):
                         if c["id"] == "linkedin" else
                         [{"name": "include_instagram",
                           "label": "Include Instagram (needs the Instagram use case with Facebook Login on your Meta app)",
-                          "default": False}, REPLY_OPTION["meta"]]
+                          "default": False}, REPLY_OPTION["meta"], MESSAGES_OPTION]
                         if c["id"] == "meta" else [REPLY_OPTION[c["id"]]] if c["id"] in REPLY_OPTION else []),
         })
     return {
@@ -216,11 +216,17 @@ REPLY_OPTION = {
 }
 
 
+MESSAGES_OPTION = {"name": "enable_messages", "default": False,
+                   "label": "Read and answer direct messages in the Inbox (Meta must first approve pages_messaging, and "
+                            "instagram_manage_messages for Instagram, for your app in App Review)"}
+
+
 class ConnectIn(BaseModel):
     company_pages: bool = False
     include_profile: bool = True
     include_instagram: bool = False
     enable_replies: bool = False
+    enable_messages: bool = False
 
 
 @router.post("/connect/{provider}")
@@ -321,6 +327,7 @@ async def oauth_callback(provider: str, code: str | None = None, state: str | No
             await s.rollback()
             return _back(back_to, error=f"Couldn't reach {spec['label']} ({type(e).__name__}). Try again.")
         user = await s.get(User, st.user_id)
+        await _recheck_inbox(s, st.organization_id, accounts)
         visible = [a for a in accounts if a.platform not in HIDDEN_PLATFORMS]
         summary = s.info.pop("connect_summary", None)
         audit.record(s, action="social.connected", organization_id=st.organization_id, actor=user,
@@ -331,6 +338,19 @@ async def oauth_callback(provider: str, code: str | None = None, state: str | No
         await s.commit()
         warning = s.info.pop("connect_warning", None)
     return _back(back_to, connected=provider, count=str(len(visible)), warning=warning)
+
+
+async def _recheck_inbox(session, org_id, accounts: list[SocialAccount]) -> None:
+    """After a sign-in, check the inbox for those accounts straight away, so an old "needs permission" warning
+    clears (or a new problem shows) without waiting for the next daily run."""
+    from app.services.inbox.base import SYNC_PLATFORMS
+    from app.services.jobs import enqueue
+
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    for a in accounts:
+        if a.platform in SYNC_PLATFORMS:
+            await enqueue(session, "inbox.sync", org_id, {"account_id": str(a.id)},
+                          dedupe_key=f"inbox.sync:{a.id}:{stamp}", max_attempts=1, priority=7)
 
 
 # ------------------------------------------------------------------ non-OAuth accounts
@@ -383,6 +403,7 @@ async def add_bluesky(body: BlueskyIn, ctx: Context = Depends(require("integrati
     except httpx.HTTPError:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Couldn't reach the Bluesky server. Check the address and try again.")
     _audit(ctx, "social.connected", acc, f"Connected Bluesky {acc.handle}")
+    await _recheck_inbox(ctx.session, ctx.org_id, [acc])
     await ctx.session.commit()
     return _out(acc)
 
@@ -398,6 +419,7 @@ async def add_mastodon(body: MastodonIn, ctx: Context = Depends(require("integra
     except httpx.HTTPError:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Couldn't reach that Mastodon server. Check the address and try again.")
     _audit(ctx, "social.connected", acc, f"Connected Mastodon {acc.handle}")
+    await _recheck_inbox(ctx.session, ctx.org_id, [acc])
     await ctx.session.commit()
     return _out(acc)
 
@@ -543,27 +565,43 @@ class ReconnectIn(BaseModel):
     return_to: str | None = Field(None, max_length=200)  # where the sign-in comes back to (default: Social accounts)
 
 
+REPLY_GRANTS = {"pages_manage_engagement", "instagram_manage_comments", "threads_manage_replies", "youtube.force-ssl",
+                "https://www.googleapis.com/auth/youtube.force-ssl"}
+MESSAGE_GRANTS = {"pages_messaging", "instagram_manage_messages"}
+
+
 async def reconnect_options(ctx: Context, acc: SocialAccount) -> dict:
     """Sign-in options that keep what this connection already does: Instagram alongside the Facebook pages, LinkedIn
-    company pages, and the inbox reply permission when the account uses it (or the inbox says it's missing)."""
+    company pages, inbox replies and direct messages. Looks at every account behind the same sign-in (the Google
+    connection and its YouTube channel, a Facebook page and its Instagram account), so reconnecting one of them never
+    drops a permission another one uses."""
     from app.models import InboxItem
     from app.services.inbox.sync import get_settings as inbox_settings
 
     module = common.PLATFORM_MODULE.get(acc.platform)
     same = [p for p, m in common.PLATFORM_MODULE.items() if m == module]
-    others = (await ctx.session.scalars(select(SocialAccount.platform).where(
-        SocialAccount.platform.in_(same), SocialAccount.status != "removed"))).all()
-    have = set(others) | {acc.platform}
+    siblings = list((await ctx.session.scalars(select(SocialAccount).where(
+        SocialAccount.platform.in_(same), SocialAccount.status != "removed"))).all())
+    if acc not in siblings:
+        siblings.append(acc)
+    have = {a.platform for a in siblings}
     state = ((await inbox_settings(ctx.session, ctx.org_id)).state or {}).get("accounts") or {}
-    st = state.get(str(acc.id)) or {}
+    states = [state.get(str(a.id)) or {} for a in siblings]
+    granted: set[str] = set()
+    for a, st in zip(siblings, states):
+        granted |= set(st.get("granted") or [])
+        scope = common.account_tokens(a).get("scope")
+        granted |= set((scope if isinstance(scope, str) else " ".join(scope or [])).replace(",", " ").split())
     replied = await ctx.session.scalar(select(InboxItem.id).where(
-        InboxItem.social_account_id == acc.id, InboxItem.is_own.is_(True)).limit(1))
+        InboxItem.social_account_id.in_([a.id for a in siblings]), InboxItem.is_own.is_(True)).limit(1))
+    wants_replies = any(st.get("missing_permission") or st.get("reply_missing_permission") for st in states)
     # LinkedIn: a personal profile signs in again through the profile app with profile permissions, a company page
-    # through the company-pages app. (Using whether any company page exists sent a profile to the pages app, which
-    # asks only for page permissions and may not list this studio's redirect URL.)
+    # through the company-pages app.
     pages = acc.platform == "linkedin_org" or (acc.settings or {}).get("app_variant") == "pages"
     return {"include_instagram": "instagram" in have, "company_pages": pages, "include_profile": acc.platform != "linkedin_org",
-            "enable_replies": bool(replied or st.get("missing_permission") or st.get("reply_missing_permission"))}
+            "enable_replies": bool(replied or wants_replies or granted & REPLY_GRANTS),
+            # only when Meta already granted it: asking for an unapproved permission fails the whole sign-in
+            "enable_messages": bool(granted & MESSAGE_GRANTS)}
 
 
 @router.post("/accounts/{aid}/reconnect")

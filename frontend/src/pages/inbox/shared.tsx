@@ -8,7 +8,7 @@ export type AccountRef = {
 };
 export type Sentiment = "positive" | "neutral" | "negative" | "question";
 export type InboxItem = {
-  id: string; source: "account" | "listening"; platform: string; platform_label: string; kind: "comment" | "reply" | "mention";
+  id: string; source: "account" | "listening"; platform: string; platform_label: string; kind: "comment" | "reply" | "mention" | "message" | "reaction" | "share";
   account: AccountRef | null; post_id: string | null; external_post_url: string | null; post_snippet: string | null;
   external_id: string | null; parent_id: string | null; thread_key: string | null; url: string | null; author: Author;
   text: string | null; title: string | null; published_at: string | null; created_at: string; language: string | null;
@@ -29,6 +29,9 @@ export type AccountStatus = AccountRef & {
   sync: boolean; reply: boolean; like: boolean; note: string; last_synced_at: string | null; ok: boolean | null;
   message: string | null; missing_permission: string | null; permission_help: string | null; reconnect: boolean;
   read_permissions: string[]; reply_permissions: string[]; notes: string[];
+  /** Direct messages: supported on this platform, and whether reading them works (or the permission missing). */
+  messages?: { supported: boolean; note: string; ok: boolean | null; last_synced_at: string | null;
+    missing_permission: string | null; message: string | null };
 };
 export type SourceStatus = {
   id: string; label: string; enabled: boolean; available: boolean; needs: string | null; interval_minutes: number;

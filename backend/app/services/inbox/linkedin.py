@@ -1,13 +1,20 @@
-"""LinkedIn company page comments (Community Management API: r_organization_social to read,
-w_organization_social to reply as the page).
+"""LinkedIn company page activity (Community Management API: r_organization_social to read, w_organization_social
+to reply as the page).
 
-Collect: GET /rest/socialActions/{post urn}/comments for each of our recent page posts (and the replies under
-each comment). Reply: POST /rest/socialActions/{post urn}/comments with the page as actor and parentComment set.
-LinkedIn doesn't let apps look up commenters' names, so people show as "LinkedIn member" with a link to the post.
+Collect, for the page's recent posts (GET /rest/posts?q=author: also the ones posted on LinkedIn itself):
+- comments and the replies under them: GET /rest/socialActions/{post urn}/comments;
+- reactions: GET /rest/reactions/(entity:{post urn})?q=entity (kind "reaction", in the Activity tab);
+- mentions of the page and reshares: GET /rest/organizationalEntityNotifications (kinds "mention" and "share").
+Reply: POST /rest/socialActions/{comment urn}/comments with the page as actor and parentComment set.
+LinkedIn doesn't let apps look up members' names (only their URNs may be stored), so people show as "LinkedIn member"
+with a link to the post. Personal profiles can't be read at all (r_member_social is closed) and LinkedIn has no
+messaging API.
 """
 
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import httpx
@@ -19,13 +26,50 @@ from app.services.social import common, net
 from app.services.social import linkedin as li
 from app.services.social.common import account_tokens
 
+log = logging.getLogger("inbox.linkedin")
 MAX_POSTS = 20
+REACTIONS = {"LIKE": "👍 Like", "PRAISE": "👏 Celebrate", "EMPATHY": "❤️ Love", "INTEREST": "💡 Insightful",
+             "APPRECIATION": "🤝 Support", "ENTERTAINMENT": "😄 Funny", "MAYBE": "🤔 Curious"}
 
 
-def _check(r: httpx.Response, what: str, permission: str) -> dict:
+def granted(account: SocialAccount) -> list[str]:
+    scope = account_tokens(account).get("scope") or ""
+    return sorted(set((scope if isinstance(scope, str) else " ".join(scope)).replace(",", " ").split()))
+
+
+def _check(r: httpx.Response, what: str, permission: str, account: SocialAccount | None = None) -> dict:
     if r.status_code == 403:
-        raise InboxPermissionError("linkedin_org", permission, what)
+        got = granted(account) if account is not None else []
+        raise InboxPermissionError("linkedin_org", permission,
+                                   what + (f" (LinkedIn granted this app only: {', '.join(got)})" if got else ""))
     return common.ok_json(r, what)
+
+
+def _post_url(urn: str) -> str:
+    return f"https://www.linkedin.com/feed/update/{urn}/"
+
+
+def _who(actor: str, org_urn: str) -> str:
+    if actor == org_urn:
+        return "HRP AI"
+    return "A LinkedIn page" if actor.startswith("urn:li:organization") else "LinkedIn member"
+
+
+async def page_posts(c: httpx.AsyncClient, tok: str, org_urn: str, account: SocialAccount) -> dict[str, dict]:
+    """The page's recent posts, newest first: {urn: {"url", "text"}} (posted from here or on LinkedIn)."""
+    r = await c.get(f"{li.REST}/posts", params={"q": "author", "author": org_urn, "count": MAX_POSTS,
+                                                "sortBy": "LAST_MODIFIED"},
+                    headers={**li.headers(tok, False), "X-RestLi-Method": "FINDER"})
+    if r.status_code not in (401, 403) and r.status_code >= 400:  # not available: the app's own posts still work
+        log.info("linkedin page posts: %s %s", r.status_code, r.text[:200])
+        return {}
+    d = _check(r, "LinkedIn page posts", "r_organization_social", account)
+    out: dict[str, dict] = {}
+    for el in d.get("elements") or []:
+        urn = el.get("id")
+        if urn:
+            out[urn] = {"url": _post_url(urn), "text": (el.get("commentary") or "")[:500]}
+    return out
 
 
 def _tok(account: SocialAccount) -> str:
@@ -64,10 +108,14 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
     org_urn = li.author_urn(account)
     out: list[Incoming] = []
     async with net.client() as c:
-        for post_urn, ref in list(ctx.posts.items())[:MAX_POSTS]:
+        posts = {urn: {"url": ref.url or _post_url(urn), "text": None} for urn, ref in ctx.posts.items()}
+        for urn, p in (await page_posts(c, tok, org_urn, account)).items():
+            posts.setdefault(urn, p)
+        for post_urn, ref in list(posts.items())[:MAX_POSTS]:
+            ref = SimpleNamespace(url=ref["url"], text=ref["text"])
             d = _check(await c.get(f"{li.REST}/socialActions/{quote(post_urn, safe='')}/comments",
                                    params={"count": 50}, headers=li.headers(tok, False)),
-                       "LinkedIn comments", "r_organization_social")
+                       "LinkedIn comments", "r_organization_social", account)
             for el in d.get("elements") or []:
                 it = _to_incoming(el, post_urn=post_urn, post_url=ref.url, org_urn=org_urn, parent=None)
                 if it is None or (it.published_at and it.published_at < ctx.since):
@@ -76,12 +124,74 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
                 if int(((el.get("commentsSummary") or {}).get("aggregatedTotalComments")) or 0) > 0:
                     rd = _check(await c.get(f"{li.REST}/socialActions/{quote(it.external_id, safe='')}/comments",
                                             params={"count": 50}, headers=li.headers(tok, False)),
-                                "LinkedIn replies", "r_organization_social")
+                                "LinkedIn replies", "r_organization_social", account)
                     for rel in rd.get("elements") or []:
                         rit = _to_incoming(rel, post_urn=post_urn, post_url=ref.url, org_urn=org_urn,
                                            parent=it.external_id)
                         if rit is not None:
                             out.append(rit)
+            out.extend(await _reactions(c, tok, post_urn, ref, org_urn, ctx))
+        out.extend(await _page_activity(c, tok, org_urn, posts, ctx))
+    return out
+
+
+async def _reactions(c: httpx.AsyncClient, tok: str, post_urn: str, ref, org_urn: str, ctx: CollectContext) -> list[Incoming]:
+    """Who reacted to a page post (newest first). Reactions are activity, not things to answer."""
+    r = await c.get(f"{li.REST}/reactions/(entity:{quote(post_urn, safe='')})",
+                    params={"q": "entity", "sort": "(value:REVERSE_CHRONOLOGICAL)", "count": 50},
+                    headers=li.headers(tok, False))
+    if r.status_code in (403, 404):
+        if r.status_code == 403:
+            ctx.notes.append("LinkedIn didn't share reactions (the app needs r_organization_social).")
+        return []
+    out: list[Incoming] = []
+    for el in common.ok_json(r, "LinkedIn reactions").get("elements") or []:
+        rid = el.get("id")
+        created = el.get("created") or {}
+        actor = created.get("actor") or el.get("actor") or ""
+        if not rid or actor == org_urn:
+            continue
+        when = created.get("time")
+        it = Incoming(
+            external_id=rid, kind="reaction", text=REACTIONS.get(el.get("reactionType") or "", "Reacted"),
+            published_at=parse_time(when / 1000 if isinstance(when, (int, float)) else when),
+            author_name=_who(actor, org_urn), author_external_id=actor or None, url=ref.url,
+            thread_key=f"reactions:{post_urn}", external_post_id=post_urn, external_post_url=ref.url,
+            post_snippet=getattr(ref, "text", None), raw={"post_urn": post_urn, "reaction": el.get("reactionType")},
+        )
+        if it.published_at and it.published_at < ctx.since:
+            break  # newest first
+        out.append(it)
+    return out
+
+
+async def _page_activity(c: httpx.AsyncClient, tok: str, org_urn: str, posts: dict, ctx: CollectContext) -> list[Incoming]:
+    """Mentions of the page in other posts, and reshares of the page's posts (LinkedIn's page activity feed)."""
+    r = await c.get(f"{li.REST}/organizationalEntityNotifications",
+                    params={"q": "criteria", "actions": "List(SHARE_MENTION,SHARE)", "organizationalEntity": org_urn,
+                            "count": 50}, headers=li.headers(tok, False))
+    if r.status_code in (400, 403, 404):
+        if r.status_code == 403:
+            ctx.notes.append("LinkedIn didn't share page mentions and reshares (needs the Community Management API).")
+        return []
+    out: list[Incoming] = []
+    for el in common.ok_json(r, "LinkedIn page activity").get("elements") or []:
+        act, gen, src = el.get("action"), el.get("generatedActivity"), el.get("sourcePost")
+        when = el.get("lastModifiedAt")
+        if not gen or act not in ("SHARE_MENTION", "SHARE"):
+            continue
+        it = Incoming(
+            external_id=f"li-note:{el.get('notificationId') or gen}", kind="mention" if act == "SHARE_MENTION" else "share",
+            text="Mentioned your page in a post" if act == "SHARE_MENTION" else "Reshared your post",
+            published_at=parse_time(when / 1000 if isinstance(when, (int, float)) else when),
+            author_name="LinkedIn member", url=_post_url(gen), thread_key=f"li-note:{gen}",
+            external_post_id=src, external_post_url=(posts.get(src) or {}).get("url") if src else None,
+            post_snippet=(posts.get(src) or {}).get("text") if src else None,
+            raw={"action": act, "generated_activity": gen, "source_post": src},
+        )
+        if it.published_at and it.published_at < ctx.since:
+            continue
+        out.append(it)
     return out
 
 

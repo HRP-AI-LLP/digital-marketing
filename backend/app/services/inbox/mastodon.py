@@ -49,7 +49,10 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
         if it.published_at and it.published_at < ctx.since:
             continue
         parent = st.get("in_reply_to_id")
-        if parent:
+        if st.get("visibility") == "direct":  # a private mention: a direct message, answered privately
+            it.kind = "message"
+            it.thread_key = f"dm:{it.author_external_id or it.external_id}"
+        elif parent:
             parent = str(parent)
             if parent in ctx.posts:
                 it.kind, it.external_post_id = "comment", parent

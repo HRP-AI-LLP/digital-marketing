@@ -281,15 +281,16 @@ async def put_visuals(body: VisualsIn, ctx: Context = Depends(require("content.c
         login_url, username, secret = "", "", ""
         if not d.clear_login and d.login_url:
             login_url, username = d.login_url, (d.username or "").strip()
-            if d.password:
-                secret = encrypt_json({"password": d.password}) or ""
+            if d.password:  # a new password keeps the saved workspace code (My Products)
+                ws = prev.workspace if prev is not None and prev.secret else ""
+                secret = encrypt_json({"password": d.password, **({"workspace": ws} if ws else {})}) or ""
             elif prev is not None and prev.secret and prev.login_url:
                 secret = prev.secret  # keep the saved password
             if not username or not secret:
                 raise _bad(f"{d.product}: enter the demo account's username and password, or remove the sign-in page.")
         demos.append(media_policy.Demo(product=d.product.strip(), keywords=[k.strip() for k in d.keywords if k.strip()],
                                        urls=d.urls, asset_ids=d.asset_ids, login_url=login_url, username=username,
-                                       secret=secret, explore=d.explore))
+                                       secret=secret, explore=d.explore, notes=prev.notes if prev is not None else ""))
     pol = media_policy.Policy(people=people, sources=body.sources, news_share=body.news_share, demos=demos)
     b.settings = {**(b.settings or {}), "media": media_policy.to_settings(pol)}
     audit.record(ctx.session, action="brand.visuals", organization_id=ctx.org_id, actor=ctx.user, entity_type="brand",

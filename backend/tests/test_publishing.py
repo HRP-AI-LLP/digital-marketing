@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import get_settings
 from app.core.db import SessionLocal, platform_session, set_tenant
@@ -834,4 +834,47 @@ async def test_reconnect_keeps_what_the_connection_does(client, hrp):
         async with platform_session() as s:
             for a in (ig, fb, li, lp, bs, man):
                 (await s.get(SocialAccount, a.id)).status = "removed"
+            await s.commit()
+
+
+async def test_reconnect_keeps_inbox_permissions_of_the_whole_connection(client, hrp):
+    """Reconnecting the Google connection keeps YouTube comment access (youtube.force-ssl) when it was granted or the
+    YouTube channel needs it; Meta messaging is asked for only once Meta granted it."""
+    from app.services.inbox.sync import get_settings as inbox_settings
+
+    org = org_of(hrp)
+    tag = uuid.uuid4().hex[:8]
+    g = await make_account(org, "google", f"g-{tag}", tokens={"access_token": "t", "refresh_token": "r",
+                           "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl"})
+    yt = await make_account(org, "youtube", f"yt-{tag}", status="connected")
+    try:
+        r = await client.post(f"/social/accounts/{g.id}/reconnect", headers=auth(hrp))
+        assert r.status_code == 200, r.text
+        assert "youtube.force-ssl" in parse_qs(urlsplit(r.json()["authorize_url"]).query)["scope"][0]
+
+        fb = await make_account(org, "facebook_page", f"fb-{tag}", status="expired")
+        async with SessionLocal() as s:
+            set_tenant(s, org)
+            st = await inbox_settings(s, org)
+            accs = dict((st.state or {}).get("accounts") or {})
+            accs[str(fb.id)] = {"granted": ["pages_read_engagement", "pages_manage_engagement"]}
+            st.state = {**(st.state or {}), "accounts": accs}
+            await s.commit()
+        r = await client.post(f"/social/accounts/{fb.id}/reconnect", headers=auth(hrp))
+        scope = parse_qs(urlsplit(r.json()["authorize_url"]).query)["scope"][0]
+        assert "pages_manage_engagement" in scope and "pages_messaging" not in scope
+        async with SessionLocal() as s:
+            set_tenant(s, org)
+            st = await inbox_settings(s, org)
+            accs = dict(st.state["accounts"])
+            accs[str(fb.id)] = {"granted": ["pages_read_engagement", "pages_messaging"]}
+            st.state = {**st.state, "accounts": accs}
+            await s.commit()
+        r = await client.post(f"/social/accounts/{fb.id}/reconnect", headers=auth(hrp))
+        assert "pages_messaging" in parse_qs(urlsplit(r.json()["authorize_url"]).query)["scope"][0]
+    finally:
+        async with platform_session() as s:
+            for a in (g, yt):
+                (await s.get(SocialAccount, a.id)).status = "removed"
+            await s.execute(update(SocialAccount).where(SocialAccount.external_id == f"fb-{tag}").values(status="removed"))
             await s.commit()

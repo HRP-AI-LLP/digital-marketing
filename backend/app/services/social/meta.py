@@ -31,6 +31,9 @@ IG_SCOPES = ["instagram_basic", "instagram_content_publish", "instagram_manage_i
 # permission is requested that hasn't been added to the Meta app's use cases yet.
 REPLY_SCOPES = ["pages_manage_engagement"]
 IG_REPLY_SCOPES = ["instagram_manage_comments"]
+# Direct messages ("Read and answer direct messages"): Advanced Access through App Review first.
+MESSAGE_SCOPES = ["pages_messaging", "pages_manage_metadata"]
+IG_MESSAGE_SCOPES = ["instagram_manage_messages"]
 PAGE_FIELDS = "id,name,access_token,link,username,picture{url}"
 IG_FIELD = (",instagram_business_account{id,username,name,profile_picture_url}"
             ",connected_instagram_account{id,username}")
@@ -38,9 +41,10 @@ IG_FIELD = (",instagram_business_account{id,username,name,profile_picture_url}"
 
 def scopes(options: dict | None) -> list[str]:
     o = options or {}
-    out = SCOPES + (REPLY_SCOPES if o.get("enable_replies") else [])
+    out = SCOPES + (REPLY_SCOPES if o.get("enable_replies") else []) + (MESSAGE_SCOPES if o.get("enable_messages") else [])
     if o.get("include_instagram"):
-        out += IG_SCOPES + (IG_REPLY_SCOPES if o.get("enable_replies") else [])
+        out += IG_SCOPES + (IG_REPLY_SCOPES if o.get("enable_replies") else []) \
+            + (IG_MESSAGE_SCOPES if o.get("enable_messages") else [])
     return out
 
 # Graph error codes: https://developers.facebook.com/docs/graph-api/guides/error-handling

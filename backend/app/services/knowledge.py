@@ -33,7 +33,7 @@ log = logging.getLogger(__name__)
 
 CHUNK_SIZE = 900
 CHUNK_OVERLAP = 150
-GROUNDING_KINDS = ("website", "upload", "note")
+GROUNDING_KINDS = ("website", "upload", "note", "product")  # product: My Products profiles
 _ENGLISH = literal_column("'english'::regconfig")
 
 ENTITY_TYPES = ("product", "studio", "service", "use_case", "client", "industry", "case_study", "team")
@@ -348,8 +348,19 @@ async def company_context(session: AsyncSession, max_chars: int = 3500) -> str:
 
 # ------------------------------------------------------------------ opportunities
 async def next_opportunity(session: AsyncSession, pillar_id: uuid.UUID | None) -> Opportunity | None:
-    """Highest-scoring new idea for the pillar, else the best idea without a pillar. Marks it used."""
-    base = select(Opportunity).where(Opportunity.status == "new")
+    """Highest-scoring new idea for the pillar, else the best idea without a pillar. Marks it used.
+    About the My Products share of posts take a product idea instead (products.next_idea); product ideas are never
+    picked otherwise, so they keep to that share."""
+    from app.services import products
+
+    try:
+        opp = await products.next_idea(session)
+    except Exception:  # noqa: BLE001 - the planner still gets an ordinary topic
+        log.exception("product idea failed")
+        opp = None
+    if opp is not None:
+        return opp
+    base = select(Opportunity).where(Opportunity.status == "new", Opportunity.source != products.SOURCE)
     order = (Opportunity.score.desc(), Opportunity.created_at)
     opp = None
     if pillar_id is not None:

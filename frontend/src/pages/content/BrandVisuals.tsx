@@ -133,6 +133,8 @@ export default function BrandVisuals({ canEdit }: { canEdit: boolean }) {
               Posts about one of your products show it working: Shorts and Reels use a scroll-through recording and screenshots of
               its pages, and image posts show a screenshot in a laptop or phone frame. Add the public pages that show the product
               (product page, live demo). Your own screen recordings work too: upload them to the Media library.
+              {" "}To add a demo's workspace code and have the studio learn the whole product and market it, use{" "}
+              <Link className="underline" to="/products">My Products</Link> (the same list).
             </p>
           </div>
           {canEdit && <Button variant="secondary" onClick={() => setRows((r) => [...r, { product: "", keywords: "", urls: "", asset_ids: [], signin: false, login_url: "", username: "", password: "", explore: true }])}><Plus size={15} /> Add a product</Button>}

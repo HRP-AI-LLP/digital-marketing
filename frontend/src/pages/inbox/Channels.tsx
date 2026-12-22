@@ -41,6 +41,7 @@ export default function Channels({ status }: { status: Status }) {
                     <div className="text-xs text-muted">
                       {a.platform_label} · {a.last_synced_at ? `checked ${ago(a.last_synced_at)}` : "not checked yet"}
                       {a.like ? " · replies and likes" : " · replies"}
+                      {a.messages?.supported && a.messages.ok ? " · messages" : ""}
                     </div>
                     {a.missing_permission ? (
                       <div className="mt-1.5 rounded-md bg-amber-50 px-2.5 py-2 text-xs text-amber-900">
@@ -49,6 +50,12 @@ export default function Channels({ status }: { status: Status }) {
                     ) : a.ok === false && a.message ? (
                       <div className="mt-1.5 rounded-md bg-amber-50 px-2.5 py-2 text-xs text-amber-900">{a.message}</div>
                     ) : null}
+                    {a.messages?.supported && a.messages.ok === false && a.messages.message && (
+                      <details className="mt-1 text-xs text-muted">
+                        <summary className="cursor-pointer">Messages: not available yet</summary>
+                        <p className="mt-1">{a.messages.message}</p>
+                      </details>
+                    )}
                     {(a.reconnect || !!a.missing_permission) && can("integration.manage") && (
                       <div className="mt-1.5"><ReconnectButton accountId={a.id} name={a.name} returnTo="/inbox" compact /></div>
                     )}
@@ -70,7 +77,8 @@ export default function Channels({ status }: { status: Status }) {
         <section className="p-5">
           <h2 className="mb-1 flex items-center gap-2 font-semibold"><Link2Off size={16} className="text-muted" /> Answer on the platform</h2>
           <p className="mb-3 text-xs text-muted">
-            LinkedIn and Pinterest don't let apps like this read comments, so open your recent posts there to reply.
+            LinkedIn profiles and Pinterest don't let apps like this read comments (and LinkedIn has no messaging API), so
+            open your recent posts there to reply. Your LinkedIn company page is read in the inbox.
             {openOnly.length === 0 && " Connect LinkedIn or Pinterest to list your posts here."}
           </p>
           {status.open_posts.length === 0 ? (
