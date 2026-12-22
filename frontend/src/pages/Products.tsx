@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, DownloadCloud, KeyRound, Lightbulb, Pencil, Plus, RefreshCw, ScanSearch, Trash2, Wand2, X } from "lucide-react";
+import { Boxes, DownloadCloud, KeyRound, Lightbulb, Pencil, Play, Plus, RefreshCw, ScanSearch, Trash2, Wand2, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Spinner, Textarea, Toggle, formatDate } from "../components/ui";
@@ -21,14 +21,15 @@ type Idea = { id: string; title: string; angle: string | null; status: string; m
 type Product = {
   product: string; notes: string; keywords: string[]; urls: string[]; login_url: string; username: string;
   has_password: boolean; has_workspace: boolean; explore: boolean;
-  status: "new" | "queued" | "running" | "ready" | "error"; error: string | null; analysed_at: string | null;
+  status: "new" | "queued" | "running" | "waiting" | "ready" | "error"; error: string | null; analysed_at: string | null;
+  progress?: string | null; retry_at?: string | null;
   screens_read: number; pages: { url: string; title: string }[]; profile: Profile | null; ideas: Idea[];
   screenshots: number; recordings: number;
 };
 type List = { share: number; products: Product[] };
 
 const KEY = ["products"];
-const busy = (p: Product) => p.status === "queued" || p.status === "running";
+const busy = (p: Product) => p.status === "queued" || p.status === "running" || p.status === "waiting";
 
 // ------------------------------------------------------------------ add / edit
 function ProductForm({ initial, onClose }: { initial?: Product; onClose: () => void }) {
@@ -171,7 +172,8 @@ function ProductCard({ p, canEdit, onEdit }: { p: Product; canEdit: boolean; onE
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="text-lg font-semibold">{p.product}</h3>
-            {busy(p) ? <Badge tone="brand">Analysing…</Badge> : p.status === "ready" ? <Badge tone="accent">Analysed</Badge>
+            {p.status === "waiting" ? <Badge>Waiting to retry</Badge> : p.status === "queued" ? <Badge tone="brand">Starting…</Badge>
+              : busy(p) ? <Badge tone="brand">Analysing…</Badge> : p.status === "ready" ? <Badge tone="accent">Analysed</Badge>
               : p.status === "error" ? <Badge tone="danger">Couldn't analyse</Badge> : <Badge>Not analysed yet</Badge>}
           </div>
           {prof?.tagline && <p className="text-sm text-muted">{prof.tagline}</p>}
@@ -183,7 +185,7 @@ function ProductCard({ p, canEdit, onEdit }: { p: Product; canEdit: boolean; onE
         </div>
         {canEdit && (
           <div className="flex flex-wrap gap-2">
-            <Button variant="secondary" disabled={busy(p) || analyse.isPending} onClick={() => analyse.mutate()}><ScanSearch size={16} /> {p.analysed_at ? "Analyse again" : "Analyse"}</Button>
+            <Button variant="secondary" disabled={(busy(p) && p.status !== "waiting") || analyse.isPending} onClick={() => analyse.mutate()}><ScanSearch size={16} /> {p.status === "waiting" ? "Try now" : p.analysed_at ? "Analyse again" : "Analyse"}</Button>
             <Button variant="ghost" onClick={onEdit}><Pencil size={16} /> Edit</Button>
             <Button variant="ghost" onClick={() => { if (confirm(`Remove ${p.product}? Its planned post ideas and its profile go too; published posts stay.`)) remove.mutate(); }}><Trash2 size={16} /></Button>
           </div>
@@ -191,7 +193,14 @@ function ProductCard({ p, canEdit, onEdit }: { p: Product; canEdit: boolean; onE
       </div>
       {err && <div className="mt-3"><Alert>{(err as Error).message}</Alert></div>}
       {p.status === "error" && p.error && <div className="mt-3"><Alert>{p.error}</Alert></div>}
-      {busy(p) && <p className="mt-3 text-sm text-muted">Signing in to the demo and reading every screen. This takes a few minutes; you can leave this page.</p>}
+      {busy(p) && (
+        <p className="mt-3 text-sm text-muted">
+          {p.status === "waiting"
+            ? <>{p.progress || "The last try didn't finish."} {p.retry_at && <>It tries again at {new Date(p.retry_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}, or press Try now.</>}</>
+            : p.status === "queued" ? "Waiting for the background worker to start the analysis…"
+            : <>{p.progress || "Signing in to the demo and reading every screen."} This takes a few minutes; you can leave this page.</>}
+        </p>
+      )}
 
       {prof && (
         <div className="mt-4 space-y-3">
@@ -305,6 +314,13 @@ export default function Products() {
   });
   const [editing, setEditing] = useState<Product | "new" | null>(null);
   const [importing, setImporting] = useState(false);
+  const isAdmin = can("org.settings.manage");
+  const [runMsg, setRunMsg] = useState<string | null>(null);
+  const runNow = useMutation({
+    mutationFn: () => api<{ message: string }>("/jobs/run-now", { method: "POST" }),
+    onSuccess: (r) => { setRunMsg(r.message); setTimeout(() => qc.invalidateQueries({ queryKey: KEY }), 5000); },
+    onError: (e) => setRunMsg((e as Error).message),
+  });
   const [share, setShare] = useState(40);
   useEffect(() => { if (q.data) setShare(q.data.share); }, [q.data]);
   const saveShare = useMutation({
@@ -312,16 +328,23 @@ export default function Products() {
     onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
   });
   const list = q.data?.products ?? [];
+  const anyBusy = list.some(busy);
   return (
     <div className="space-y-6">
       <PageHeader title="My Products"
         description="Your products, learned from their demos. The studio signs in to each demo, reads every screen, and plans, writes and publishes posts and blogs about them at your daily time, with real screenshots, to bring in clients."
         action={canEdit && (
           <div className="flex flex-wrap gap-2">
+            {isAdmin && anyBusy && (
+              <Button variant="secondary" disabled={runNow.isPending} onClick={() => runNow.mutate()} title="Run queued background tasks now instead of waiting for the scheduled run">
+                <Play size={16} /> {runNow.isPending ? "Starting…" : "Run tasks now"}
+              </Button>
+            )}
             <Button variant="secondary" onClick={() => setImporting(true)}><DownloadCloud size={16} /> Import from SanchalanOS</Button>
             <Button onClick={() => setEditing("new")}><Plus size={16} /> Add a product</Button>
           </div>
         )} />
+      {runMsg && <Alert tone="info">{runMsg}</Alert>}
       {q.isLoading ? <Spinner /> : q.error ? <Alert>{(q.error as Error).message}</Alert> : (
         <>
           {list.length > 0 && (

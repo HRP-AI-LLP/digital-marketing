@@ -3,9 +3,10 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import status as http_status
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.core.deps import Context, get_context, require
+from app.core.config import get_settings
 
 # Permission needed to see or retry each family of background task.
 AREA_PERMS = {"post.": "content.view", "media.": "media.manage", "intel.": "intel.view", "seo.": "seo.view",
@@ -107,3 +108,43 @@ async def retry_job(job_id: uuid.UUID, ctx: Context = Depends(get_context)):
     j.status, j.run_after, j.attempts, j.error = "queued", datetime.now(UTC), 0, None
     await ctx.session.commit()
     return job_out(j)
+
+
+
+async def _fire_tick(s) -> bool:
+    """Kick the cloud job runner now: POST our own /internal/tick on a fresh instance with the cron secret we hold,
+    so queued work runs without waiting for the scheduled wake. We don't block on the crawl finishing."""
+    import httpx
+
+    url = f"{s.api_base_url}/api/v1/internal/tick"
+    headers = {"X-Cron-Secret": s.cron_secret, "X-Origin-Verify": s.origin_verify_secret, "X-Wake": "user"}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=90.0)) as c:
+            r = await c.post(url, headers=headers)
+            return r.status_code < 400
+    except httpx.ReadTimeout:
+        return True  # the runner is still working through the queue on the server; we don't wait for it to finish
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@router.post("/run-now")
+async def run_now(ctx: Context = Depends(require("org.settings.manage"))):
+    """Admin: run queued background tasks now, instead of waiting for the next scheduled run. On the laptop a worker
+    runs all the time, so there's nothing to do; in the cloud this fires the job runner straight away."""
+    s = get_settings()
+    queued = await ctx.session.scalar(
+        select(func.count()).select_from(Job).where(Job.organization_id == ctx.org_id, Job.status == "queued")
+    ) or 0
+    if not s.cloud:
+        return {"mode": "local", "queued": queued, "started": True,
+                "message": "A worker runs continuously here, so queued tasks are already being processed."}
+    if not s.cron_secret or s.cron_secret == "none":
+        raise HTTPException(http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "The job runner isn't configured on this server yet.")
+    if not s.automation_enabled:
+        raise HTTPException(http_status.HTTP_409_CONFLICT, "Automation is switched off on this server.")
+    started = await _fire_tick(s)
+    return {"mode": "cloud", "queued": queued, "started": started,
+            "message": (f"Started the job runner for {queued} queued task(s)." if started
+                        else "Couldn't reach the job runner; queued tasks will run at the next scheduled time.")}
