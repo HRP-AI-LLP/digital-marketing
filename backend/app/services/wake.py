@@ -214,7 +214,11 @@ async def after_user_tick(out: dict) -> datetime | None:
         return None
     at = await due_now(slack=USER_WAIT)  # due now, or after a short wait (an AI rate limit resetting)
     if at is None:
-        return None
+        # A job backed off a little further (e.g. an analysis that hit a snag and will retry): resume it within the
+        # next half hour rather than leaving it for the once-a-day run. Longer waits still fall to the daily run.
+        at = await due_now(slack=timedelta(minutes=30))
+        if at is None:
+            return None
     at = max(at, datetime.now(UTC))
     return at if await book(at, "user") else None
 

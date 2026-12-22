@@ -56,6 +56,7 @@ TIME_LIMITS = {
     "post.publish": 1800, "post.generate": 3600, "media.generate": 3600,
     "siteaudit.run": 3 * 3600, "intel.crawl": 3 * 3600, "intel.competitor_crawl": 3 * 3600, "intel.run_all": 3 * 3600,
     "aivis.run": 2 * 3600, "research.run": 2 * 3600, "keywords.rank_check": 2 * 3600,
+    "products.analyse": 12 * 60, "products.ideas": 10 * 60, "demos.capture": 20 * 60,
 }
 DEFAULT_TIME_LIMIT = 45 * 60
 
@@ -595,8 +596,37 @@ class Worker:
             t.cancel()
 
 
+async def _mark_product_analysis_failed(job: Job, err: str) -> None:
+    """A products.analyse job has failed for good (timed out or out of attempts). Flip the product's visible
+    state from queued/running/waiting to error, so the My Products card stops showing "Analysing…" and offers
+    a Retry. Only touches a product that is still mid-analysis — never one already ready."""
+    name = str((job.payload or {}).get("product") or "")
+    if not name or not job.organization_id:
+        return
+    from sqlalchemy import select
+
+    from app.models import BrandProfile
+    from app.services import products
+
+    async with SessionLocal() as s:
+        set_tenant(s, job.organization_id)
+        brand = await s.scalar(select(BrandProfile).limit(1))
+        if brand is None:
+            return
+        st = products.settings_of(brand)["state"].get(products.key(name)) or {}
+        if st.get("status") in {"queued", "running", "waiting", None}:
+            products.set_state(brand, name, status="error",
+                               error=(err[:600] or "The analysis didn't finish. Press Analyse to try again."))
+            await s.commit()
+
+
 async def _on_job_failed(job: Job, err: str) -> None:
     """Hook: notify admins about failed jobs that matter (publishing, generation)."""
+    if job.kind == "products.analyse":
+        try:
+            await _mark_product_analysis_failed(job, err)
+        except Exception:  # noqa: BLE001
+            log.exception("failed to reconcile product state after analysis failure")
     try:
         from app.services.notify import notify_org
 
