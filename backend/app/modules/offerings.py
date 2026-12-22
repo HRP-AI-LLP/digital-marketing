@@ -12,12 +12,12 @@ from app.services.jobs import JobContext, PermanentError, ai_wait, enqueue, hand
 log = logging.getLogger("offerings")
 
 
-async def queue_analysis(session, org_id, name: str, user_id=None):
+async def queue_analysis(session, org_id, name: str, user_id=None, priority: int = 5):
     brand = await offerings.brand_of(session, fresh=True)
     if brand is not None:
         offerings.set_state(brand, name, status="queued", error=None)
     return await enqueue(session, "offerings.analyse", org_id, {"offering": name},
-                         dedupe_key=f"offering:{offerings.key(name)}", created_by=user_id)
+                         dedupe_key=f"offering:{offerings.key(name)}", created_by=user_id, priority=priority)
 
 
 @handler("offerings.discover")
@@ -31,8 +31,8 @@ async def discover(ctx: JobContext) -> dict:
             offerings.save(brand, discovery={"at": datetime.now(UTC).isoformat(), "error": str(e)[:600]})
             await s.commit()
         raise PermanentError(str(e)) from None
-    for name in out["names"]:
-        await queue_analysis(s, ctx.org_id, name)
+    for name in out["names"]:  # many at once (a whole catalog): after everything you start yourself
+        await queue_analysis(s, ctx.org_id, name, priority=8 if len(out["names"]) > 10 else 5)
     await s.commit()
     return {k: v for k, v in out.items() if k != "names"}
 

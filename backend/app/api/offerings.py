@@ -44,6 +44,7 @@ class OfferingIn(BaseModel):
     keywords: list[str] = Field(default_factory=list, max_length=12)
     urls: list[str] = Field(default_factory=list, max_length=8)
     enabled: bool = True
+    group: str = Field("", max_length=80)
 
     @field_validator("category")
     @classmethod
@@ -153,7 +154,8 @@ async def discover(ctx: Context = Depends(require("content.create"))):
 def _from(body: OfferingIn, prev: offerings.Offering | None) -> offerings.Offering:
     return offerings.Offering(name=body.name.strip(), category=body.category, summary=body.summary.strip(),
                               notes=body.notes.strip(), keywords=[k.strip()[:60] for k in body.keywords if k.strip()],
-                              urls=body.urls, origin=prev.origin if prev else "manual", enabled=body.enabled)
+                              urls=body.urls, origin=prev.origin if prev else "manual", enabled=body.enabled,
+                              group=body.group.strip())
 
 
 @router.post("", status_code=201)

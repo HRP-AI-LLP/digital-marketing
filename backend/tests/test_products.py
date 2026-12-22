@@ -373,7 +373,7 @@ async def test_demo_link_and_clear_sign_in_errors(client, product_site, tmp_path
     assert site_dir is not None
     (site_dir / "go.html").write_text("<!doctype html><script>localStorage.setItem('ok','1');location.href='app.html'</script>")
     (site_dir / "bot.html").write_text(
-        "<!doctype html><form><input name=email type=text><input name=pw type=password><div class='cf-turnstile'></div>"
+        "<!doctype html><form><input name=email type=text><input name=pw type=password>"
         "<p role=alert>Please complete the verification</p></form>")
     (site_dir / "wrong.html").write_text(
         "<!doctype html><form onsubmit='event.preventDefault();document.getElementById(\"e\").textContent=\"Invalid email or password\"'>"

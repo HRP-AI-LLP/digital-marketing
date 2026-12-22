@@ -175,7 +175,7 @@ async def _page_says(page) -> str:
 
 async def _has_captcha(page) -> bool:
     return bool(await page.locator("iframe[src*='challenges.cloudflare.com'], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], "
-                                   ".cf-turnstile, .g-recaptcha, .h-captcha").count())
+                                   ".cf-turnstile, .g-recaptcha, .h-captcha, [data-sitekey], input[name=cf-turnstile-response]").count())
 
 
 async def _has_code_step(page) -> bool:
@@ -232,7 +232,7 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
         if await page.locator(PASSWORD_FIELD).count():
             said = await _page_says(page)
             raise DemoError(f"{demo.product}: the demo link didn't sign in (it may have expired or been revoked)"
-                            + (f". The page said: \u201c{said}\u201d" if said else "") + ".")
+                            + (f". The page said: \u201c{said.rstrip('.')}\u201d" if said else "") + ".")
         return page.url
     await goto(page, demo.login_url)
     await page.wait_for_timeout(800)
@@ -264,13 +264,13 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
     await page.wait_for_timeout(2000)
     if await page.locator(PASSWORD_FIELD).count():
         said = await _page_says(page)
-        if await _has_captcha(page):
+        if await _has_captcha(page) or re.search(r"verif|captcha|robot|human|turnstile", said, re.I):
             raise DemoError(f"{demo.product}: the sign-in page asks for a CAPTCHA (bot check), so the studio can't sign in "
-                            "by itself" + (f" (the page said: \u201c{said}\u201d)" if said else "") + ". Save a demo link "
+                            "by itself" + (f" (the page said: \u201c{said.rstrip('.')}\u201d)" if said else "") + ". Save a demo link "
                             "instead (a link that signs in when opened), or switch the CAPTCHA off for the demo.")
         hint = " and the workspace code" if workspace else ""
         raise DemoError(f"{demo.product}: couldn't sign in with the demo account"
-                        + (f". The sign-in page said: \u201c{said}\u201d" if said else
+                        + (f". The sign-in page said: \u201c{said.rstrip('.')}\u201d" if said else
                            f" (check the username, password{hint}; sign-ins that need a code sent to a phone or email "
                            "can't be automated)") + ". A demo link avoids the sign-in form altogether.")
     if await _has_code_step(page):

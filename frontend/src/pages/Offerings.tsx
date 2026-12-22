@@ -19,13 +19,13 @@ type Profile = {
 type Idea = { id: string; title: string; angle: string | null; status: string; format: string | null };
 type Offering = {
   name: string; category: string; category_label: string; summary: string; notes: string; keywords: string[];
-  urls: string[]; origin: "manual" | "website"; enabled: boolean;
+  urls: string[]; origin: "manual" | "website"; enabled: boolean; group: string;
   status: "new" | "queued" | "running" | "waiting" | "ready" | "error"; error: string | null; progress: string | null;
   retry_at: string | null; analysed_at: string | null; pages_read: number; profile: Profile | null; ideas: Idea[];
 };
 type List = {
   share: number; products_share: number; categories: { id: string; label: string }[];
-  discovery: { at?: string; found?: number; added?: number; pages?: number; error?: string | null; running?: boolean; progress?: string | null };
+  discovery: { at?: string; found?: number; added?: number; pages?: number; batches?: number; error?: string | null; running?: boolean; progress?: string | null };
   offerings: Offering[];
 };
 
@@ -39,14 +39,14 @@ function OfferingForm({ initial, categories, onClose }: { initial?: Offering; ca
   const [f, setF] = useState({
     name: initial?.name ?? "", category: initial?.category ?? "service", summary: initial?.summary ?? "",
     notes: initial?.notes ?? "", keywords: (initial?.keywords ?? []).join(", "), urls: (initial?.urls ?? []).join("\n"),
-    enabled: initial?.enabled ?? true,
+    enabled: initial?.enabled ?? true, group: initial?.group ?? "",
   });
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
   const save = useMutation({
     mutationFn: () => api(initial ? `/offerings/${enc(initial.name)}` : "/offerings", {
       method: initial ? "PUT" : "POST",
       json: {
-        name: f.name.trim(), category: f.category, summary: f.summary, notes: f.notes, enabled: f.enabled,
+        name: f.name.trim(), category: f.category, summary: f.summary, notes: f.notes, enabled: f.enabled, group: f.group.trim(),
         keywords: f.keywords.split(",").map((x) => x.trim()).filter(Boolean),
         urls: f.urls.split(/\s+/).map((x) => x.trim()).filter(Boolean),
       },
@@ -65,6 +65,9 @@ function OfferingForm({ initial, categories, onClose }: { initial?: Offering; ca
             </select>
           </Field>
         </div>
+        <Field label="Section or industry (optional)" hint="Groups offerings on this page, e.g. AI Studio · Banking.">
+          <Input maxLength={80} value={f.group} onChange={set("group")} />
+        </Field>
         <Field label="In one line (optional)"><Input maxLength={300} value={f.summary} onChange={set("summary")} placeholder="What the client gets" /></Field>
         <Field label="What it is, in your words (optional)" hint="Who it's for, how you work, what makes it different. Guides the analysis.">
           <Textarea rows={3} maxLength={2000} value={f.notes} onChange={set("notes")} />
@@ -147,6 +150,7 @@ function OfferingCard({ o, canEdit, onEdit }: { o: Offering; canEdit: boolean; o
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [writing, setWriting] = useState<Idea | null>(null);
+  const [showIdeas, setShowIdeas] = useState(false);
   const refresh = () => qc.invalidateQueries({ queryKey: KEY });
   const analyse = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}/analyse`, { method: "POST" }), onSuccess: refresh });
   const more = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}/ideas`, { method: "POST" }), onSuccess: () => setTimeout(refresh, 8000) });
@@ -167,6 +171,7 @@ function OfferingCard({ o, canEdit, onEdit }: { o: Offering; canEdit: boolean; o
               : busy(o) ? <Badge tone="brand">Analysing…</Badge> : o.status === "ready" ? <Badge tone="brand">Analysed</Badge>
               : o.status === "error" ? <Badge tone="danger">Couldn't analyse</Badge> : <Badge>Not analysed yet</Badge>}
             {!o.enabled && <Badge>Not marketed</Badge>}
+            {o.group && <Badge>{o.group}</Badge>}
             {o.origin === "website" && <span className="flex items-center gap-1 text-xs text-muted"><Globe size={12} /> from your website</span>}
           </div>
           {(p?.tagline || o.summary) && <p className="text-sm text-muted">{p?.tagline || o.summary}</p>}
@@ -220,11 +225,12 @@ function OfferingCard({ o, canEdit, onEdit }: { o: Offering; canEdit: boolean; o
       {o.ideas.length > 0 && (
         <div className="mt-4">
           <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-medium"><Lightbulb size={16} /> Post ideas
-              <span className="text-sm font-normal text-muted">{planned.length} waiting for the daily run · {used.length} used</span></div>
+            <button type="button" onClick={() => setShowIdeas(!showIdeas)} className="flex items-center gap-2 font-medium hover:text-brand">
+              <Lightbulb size={16} /> Post ideas
+              <span className="text-sm font-normal text-muted">{planned.length} waiting for the daily run · {used.length} used · {showIdeas ? "hide" : "show"}</span></button>
             {canEdit && <Button variant="ghost" disabled={more.isPending} onClick={() => more.mutate()}><RefreshCw size={16} /> More ideas</Button>}
           </div>
-          <ul className="divide-y divide-line">
+          {showIdeas && <ul className="divide-y divide-line">
             {[...planned, ...used].slice(0, 30).map((i) => (
               <li key={i.id} className="flex items-start justify-between gap-3 py-2 text-sm">
                 <div className={i.status === "used" ? "text-muted opacity-70" : ""}>
@@ -239,7 +245,7 @@ function OfferingCard({ o, canEdit, onEdit }: { o: Offering; canEdit: boolean; o
                 )}
               </li>
             ))}
-          </ul>
+          </ul>}
         </div>
       )}
       {writing && <WriteNow o={o} idea={writing} onClose={() => setWriting(null)} />}
@@ -262,6 +268,10 @@ export default function Offerings() {
   const [editing, setEditing] = useState<Offering | "new" | null>(null);
   const [share, setShare] = useState(30);
   const [filter, setFilter] = useState("all");
+  const [group, setGroup] = useState("");
+  const [search, setSearch] = useState("");
+  const [shown, setShown] = useState(25);
+  useEffect(() => setShown(25), [filter, group, search]);
   useEffect(() => { if (q.data) setShare(q.data.share); }, [q.data]);
   const room = 100 - (q.data?.products_share ?? 0);
   const saveShare = useMutation({
@@ -270,7 +280,10 @@ export default function Offerings() {
   });
   const discover = useMutation({ mutationFn: () => api("/offerings/discover", { method: "POST" }), onSuccess: () => qc.invalidateQueries({ queryKey: KEY }) });
   const d = q.data;
-  const list = (d?.offerings ?? []).filter((o) => filter === "all" || o.category === filter);
+  const groups = [...new Set((d?.offerings ?? []).map((o) => o.group).filter(Boolean))].sort();
+  const words = search.trim().toLowerCase();
+  const list = (d?.offerings ?? []).filter((o) => (filter === "all" || o.category === filter) && (!group || o.group === group)
+    && (!words || `${o.name} ${o.summary} ${o.group} ${o.keywords.join(" ")}`.toLowerCase().includes(words)));
   return (
     <div className="space-y-6">
       <PageHeader title="My Offerings"
@@ -288,7 +301,7 @@ export default function Offerings() {
           {d.discovery.running && <Alert tone="info">{d.discovery.progress || "Reading your website for offerings…"} New ones appear here and are analysed one by one.</Alert>}
           {!d.discovery.running && d.discovery.error && <Alert>{d.discovery.error}</Alert>}
           {!d.discovery.running && !d.discovery.error && d.discovery.at && (
-            <p className="text-xs text-muted">Last read your website {formatDate(d.discovery.at)}: {d.discovery.found ?? 0} offerings found, {d.discovery.added ?? 0} new.</p>
+            <p className="text-xs text-muted">Last read your website {formatDate(d.discovery.at)}: {d.discovery.pages ?? 0} pages, {d.discovery.found ?? 0} offerings found, {d.discovery.added ?? 0} new.</p>
           )}
           {d.offerings.length > 0 && (
             <Card>
@@ -315,11 +328,30 @@ export default function Offerings() {
               ))}
             </div>
           )}
+          {d.offerings.length > 8 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Input className="max-w-xs" placeholder="Search offerings" value={search} onChange={(e) => setSearch(e.target.value)} />
+              {groups.length > 0 && (
+                <select value={group} onChange={(e) => setGroup(e.target.value)} className="h-10 rounded-lg border border-line bg-surface px-2 text-sm">
+                  <option value="">Every section ({groups.length})</option>
+                  {groups.map((g) => <option key={g} value={g}>{g} · {d.offerings.filter((o) => o.group === g).length}</option>)}
+                </select>
+              )}
+              <span className="text-xs text-muted">{list.length} of {d.offerings.length} · {d.offerings.filter((o) => o.status === "ready").length} analysed</span>
+            </div>
+          )}
           {d.offerings.length === 0 ? (
             <EmptyState title="Find your offerings"
               body="Press Find on my website: the studio reads your website and lists your consultancy, services, custom solutions and AI solutions, then learns each one. Or add one by hand."
               action={canEdit && <Button onClick={() => discover.mutate()} disabled={discover.isPending}><Briefcase size={16} /> Find on my website</Button>} />
-          ) : list.map((o) => <OfferingCard key={o.name} o={o} canEdit={canEdit} onEdit={() => setEditing(o)} />)}
+          ) : (
+            <>
+              {list.slice(0, shown).map((o) => <OfferingCard key={o.name} o={o} canEdit={canEdit} onEdit={() => setEditing(o)} />)}
+              {list.length > shown && (
+                <div className="text-center"><Button variant="secondary" onClick={() => setShown(shown + 25)}>Show 25 more ({list.length - shown} left)</Button></div>
+              )}
+            </>
+          )}
         </>
       )}
       {editing && d && <OfferingForm initial={editing === "new" ? undefined : editing} categories={d.categories} onClose={() => setEditing(null)} />}

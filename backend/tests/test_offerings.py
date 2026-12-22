@@ -49,6 +49,10 @@ def ai(monkeypatch):
         return PROFILE
 
     monkeypatch.setattr(offerings.llm_router, "complete_json", fake)
+
+    async def no_sitemap(site):
+        return []
+    monkeypatch.setattr(offerings, "_sitemap_urls", no_sitemap)
     return calls
 
 
@@ -75,7 +79,7 @@ async def test_find_analyse_plan_and_reply(client, ai, monkeypatch):
     job = await run_job(r.json()["job_id"])
     assert job.status == "done", job.error
     found_prompt = ai[0]["prompt"]
-    assert found_prompt.index("services/ai-consulting") < found_prompt.index("blog/hello")  # offering pages first
+    assert "services/ai-consulting" in found_prompt and "blog/hello" not in found_prompt  # blog posts aren't offerings
     assert "leave them out: HRP HRMS" in found_prompt
     d = (await client.get("/offerings", headers=o["h"])).json()
     names = [x["name"] for x in d["offerings"]]
@@ -221,3 +225,61 @@ async def test_long_tasks_dont_undo_settings_written_meanwhile(client):
         b = await offerings.brand_of(s)
         assert [x.name for x in offerings.settings_of(b)["items"]] == ["AI Consulting"]
         assert products.settings_of(b)["state"]["hrp hrms"]["status"] == "ready"
+
+
+
+async def test_a_catalog_is_read_in_full(client, monkeypatch):
+    """Catalog pages that fill in inside the browser (same text at every ?domain= address) are read in a browser,
+    kept in company knowledge, and sent to the AI in batches; the results are merged."""
+    o = await new_org(client)
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        src = KnowledgeSource(organization_id=uuid.UUID(str(o["id"])), kind="website", title="Acme", url="https://acme.example/",
+                              status="ready")
+        s.add(src)
+        await s.flush()
+        same = "AI Studio. Pick an industry to see its demos. " * 10
+        for d in ("bfsi", "health"):
+            await knowledge.add_document(s, src, url=f"https://acme.example/ai-studio?domain={d}", title="AI Studio", text=same)
+        await knowledge.add_document(s, src, url="https://acme.example/services", title="Services", text="AI consulting. " * 40)
+        from app.services import content as svc
+        await svc.get_brand(s, o["id"])
+        await s.commit()
+
+    async def sitemap(site):
+        return ["https://acme.example/ai-studio?domain=bfsi", "https://acme.example/ai-studio?domain=health",
+                "https://acme.example/ai-studio?domain=retail"]
+
+    rendered = []
+
+    async def render(urls, progress=None):
+        rendered.extend(urls)
+        demos = {"bfsi": ["Fraud Detection", "Credit Scoring"], "health": ["Triage Assistant"], "retail": ["Shelf Vision"]}
+        return {u: {"url": u, "title": "AI Studio", "text": " ".join(f"{n}: demo for {u[-6:]}. " * 30 for n in demos[u.split("=")[1]])}
+                for u in urls}
+
+    calls = []
+
+    async def fake(session, task, prompt, **kw):
+        calls.append(prompt)
+        names = [n for n in ("Fraud Detection", "Credit Scoring", "Triage Assistant", "Shelf Vision", "AI consulting") if n in prompt]
+        return {"offerings": [{"name": n, "category": "ai_solution", "group": "AI Studio", "urls": [], "keywords": [n]} for n in names]}
+
+    monkeypatch.setattr(offerings, "_sitemap_urls", sitemap)
+    monkeypatch.setattr(offerings, "_render", render)
+    monkeypatch.setattr(offerings, "BATCH_CHARS", 3000)
+    monkeypatch.setattr(offerings.llm_router, "complete_json", fake)
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        out = await offerings.discover(s, uuid.UUID(str(o["id"])))
+        await s.commit()
+    assert sorted(rendered) == ["https://acme.example/ai-studio?domain=bfsi", "https://acme.example/ai-studio?domain=health",
+                                "https://acme.example/ai-studio?domain=retail"]
+    assert len(calls) > 1  # batches
+    assert sorted(out["names"]) == ["AI consulting", "Credit Scoring", "Fraud Detection", "Shelf Vision", "Triage Assistant"]
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        doc = await s.scalar(select(KnowledgeDocument).where(KnowledgeDocument.url == "https://acme.example/ai-studio?domain=bfsi"))
+        assert "Fraud Detection" in doc.text  # company knowledge now has what the page really shows
+        items = offerings.settings_of(await offerings.brand_of(s))["items"]
+        assert {x.group for x in items} == {"AI Studio"}

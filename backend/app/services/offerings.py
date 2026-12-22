@@ -40,12 +40,16 @@ log = logging.getLogger("offerings")
 
 SOURCE = "offering"  # Opportunity.source and KnowledgeSource.kind
 ENTITY_TYPE = "service"
-MAX_OFFERINGS = 30
+MAX_OFFERINGS = 400  # a catalog of AI demos can hold hundreds
 DEFAULT_SHARE = 30
 IDEAS = 12
 LOW_WATER = 3
 TOPUP_EVERY = timedelta(days=2)
-DISCOVER_PAGES = 40
+DISCOVER_PAGES = 150
+SITEMAP_PAGES = 600
+RENDER_PAGES = 200  # pages read in a real browser per "Find on my website"
+RENDER_BUDGET = timedelta(minutes=15)
+BATCH_CHARS = 10000  # per AI call: fits the free providers' per-minute token limits with the answer
 PAGE_CHARS = 2500
 PROMPT_CHARS = 12000  # fits the free providers' per-minute token limits with the answer
 FACTS_CHARS = 5000
@@ -70,6 +74,7 @@ class Offering:
     keywords: list[str] = field(default_factory=list)
     urls: list[str] = field(default_factory=list)  # its pages on your website
     origin: str = "manual"  # manual | website
+    group: str = ""  # the section, industry or catalog it is listed under (e.g. "AI Studio · Banking")
     enabled: bool = True  # off: kept, but no posts about it
 
     def matches(self, text: str) -> bool:
@@ -78,7 +83,8 @@ class Offering:
 
     def to_dict(self) -> dict:
         return {"name": self.name, "category": self.category, "summary": self.summary, "notes": self.notes,
-                "keywords": self.keywords, "urls": self.urls, "origin": self.origin, "enabled": self.enabled}
+                "keywords": self.keywords, "urls": self.urls, "origin": self.origin, "enabled": self.enabled,
+                "group": self.group}
 
     @classmethod
     def from_dict(cls, d: dict) -> Offering | None:
@@ -90,7 +96,8 @@ class Offering:
                    notes=str(d.get("notes") or "")[:2000],
                    keywords=[str(k).strip()[:60] for k in d.get("keywords") or [] if str(k).strip()][:12],
                    urls=[str(u).strip()[:500] for u in d.get("urls") or [] if str(u).strip().startswith(("http://", "https://"))][:8],
-                   origin="website" if d.get("origin") == "website" else "manual", enabled=bool(d.get("enabled", True)))
+                   origin="website" if d.get("origin") == "website" else "manual", enabled=bool(d.get("enabled", True)),
+                   group=str(d.get("group") or "").strip()[:80])
 
 
 # ----------------------------------------------------------------------------- settings
@@ -136,38 +143,142 @@ async def brand_of(session: AsyncSession, *, fresh: bool = False) -> BrandProfil
 
 
 # ----------------------------------------------------------------------------- reading the website
+async def _sitemap_urls(site: str) -> list[str]:
+    """Every page the website lists in its sitemap(s), same host."""
+    import httpx
+
+    from app.services import crawler
+
+    origin = "{0.scheme}://{0.netloc}".format(urlsplit(crawler.normalize_url(site) or site))
+    todo, seen, urls = [f"{origin}/sitemap.xml", f"{origin}/sitemap_index.xml"], set(), {}
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers={"User-Agent": "HRP-Studio/1.0"}) as c:
+        while todo and len(seen) < 15 and len(urls) < SITEMAP_PAGES:
+            sm = todo.pop(0)
+            if sm in seen:
+                continue
+            seen.add(sm)
+            try:
+                r = await c.get(sm)
+            except httpx.HTTPError:
+                continue
+            if r.status_code != 200:
+                continue
+            pages, children = crawler._parse_sitemap(r.content)
+            todo += [x for x in children[:50] if x not in seen]
+            for u in pages:
+                n = crawler.normalize_url(u)
+                if n and urlsplit(n).netloc == urlsplit(origin).netloc:
+                    urls.setdefault(n)
+    return list(urls)
+
+
+async def _render(urls: list[str], progress=None) -> dict[str, dict]:
+    """Pages read in a real browser (for content built in the page, like a catalog that changes with ?domain=…)."""
+    from app.services import demos
+    from app.services import media_render as render
+
+    out: dict[str, dict] = {}
+    if not urls:
+        return out
+    browser = await render.get_browser()
+    ctx = await browser.new_context(viewport={"width": 1366, "height": 900})
+    started = datetime.now(UTC)
+    try:
+        page = await ctx.new_page()
+        for i, u in enumerate(urls):
+            if datetime.now(UTC) - started > RENDER_BUDGET:
+                break
+            try:
+                await demos.goto(page, u)
+                await page.wait_for_timeout(700)
+                data = await page.evaluate("""() => ({ title: document.title || '',
+                  text: ((document.querySelector('main, [role=main]') || document.body).innerText || '').replace(/\\s+/g, ' ').trim() })""")
+            except Exception as e:  # noqa: BLE001 - one page failing doesn't stop the reading
+                log.info("render %s: %s", u, e)
+                continue
+            out[u] = {"url": u, "title": data.get("title") or "", "text": (data.get("text") or "")[:PAGE_CHARS * 4]}
+            if progress and i % 5 == 4:
+                await progress(f"Reading your website in a browser: {i + 1} of {len(urls)} pages…")
+    finally:
+        await ctx.close()
+    return out
+
+
 async def website_pages(session: AsyncSession, org_id, progress=None) -> list[dict]:
-    """The company website's pages: from company knowledge when crawled, else read now. [{url, title, text}]"""
+    """The whole company website: every page in its sitemap and in company knowledge (the Intelligence crawl).
+    Pages that only fill in inside the browser (no text, or the same text as another address, like a catalog that
+    changes with ?domain=…) are read in a real browser. [{url, title, text}]"""
+    import hashlib
+
+    from app.services import crawler
+
     rows = (await session.execute(
         select(KnowledgeDocument.url, KnowledgeDocument.title, KnowledgeDocument.text)
         .join(KnowledgeSource, KnowledgeSource.id == KnowledgeDocument.source_id)
-        .where(KnowledgeSource.kind == "website").limit(400))).all()
-    pages = [{"url": u, "title": t or "", "text": x or ""} for u, t, x in rows if u]
-    if pages:
-        return pages
+        .where(KnowledgeSource.kind == "website").limit(2000))).all()
+    known = {u: {"url": u, "title": t or "", "text": x or ""} for u, t, x in rows if u}
     org = await session.get(Organization, org_id)
-    if not org or not org.website:
+    if not known and (not org or not org.website):
         raise OfferingError("Add your company website in Settings → Organization first (or add offerings by hand).")
-    from app.services import crawler
-
+    site = (org.website if org and org.website else next(iter(known)))
     if progress:
-        await progress(f"Reading {org.website}…")
+        await progress(f"Reading the pages of {site}…")
     try:
-        result = await crawler.crawl(org.website, max_pages=DISCOVER_PAGES, render_js=False)
-    except Exception as e:  # noqa: BLE001
-        raise OfferingError(f"Couldn't read {org.website}: {e}") from None
-    pages = [{"url": p.url, "title": p.title or "", "text": " ".join([*(p.h1 or []), *(p.h2 or []), p.text or ""])}
-             for p in result.pages if p.text]
-    if not pages:
-        raise OfferingError(f"Couldn't read any page of {org.website}.")
-    return pages
+        listed = await _sitemap_urls(site)
+    except Exception:  # noqa: BLE001
+        listed = []
+    if not known and not listed:
+        try:
+            result = await crawler.crawl(site, max_pages=DISCOVER_PAGES, render_js=True)
+        except Exception as e:  # noqa: BLE001
+            raise OfferingError(f"Couldn't read {site}: {e}") from None
+        known = {p.url: {"url": p.url, "title": p.title or "", "text": " ".join([*(p.h1 or []), *(p.h2 or []), p.text or ""])}
+                 for p in result.pages if p.text}
+    # which pages need a browser: missing, nearly empty, or the same text as another address
+    by_hash: dict[str, list[str]] = {}
+    for u, p in known.items():
+        by_hash.setdefault(hashlib.sha1((p["text"] or "")[:4000].encode()).hexdigest(), []).append(u)
+    duplicated = {u for us in by_hash.values() if len(us) > 1 for u in us}
+    need = [u for u in listed if u not in known or u in duplicated or len(known[u]["text"]) < 300]
+    need += [u for u in known if u not in need and (u in duplicated or len(known[u]["text"]) < 300)]
+    pages = dict(known)
+    if need:
+        if progress:
+            await progress(f"Reading {len(need[:RENDER_PAGES])} pages in a browser…")
+        rendered = await _render(need[:RENDER_PAGES], progress)
+        pages.update(rendered)
+        await _keep_in_knowledge(session, org_id, list(rendered.values()))
+    out = [p for p in pages.values() if len(p["text"] or "") >= 80 and "/blog/" not in p["url"]]
+    if not out:
+        raise OfferingError(f"Couldn't read any page of {site}.")
+    return out
+
+
+async def _keep_in_knowledge(session: AsyncSession, org_id, pages: list[dict]) -> None:
+    """Pages read in the browser replace what the plain crawl had for them in company knowledge, so offering
+    profiles, posts and replies are grounded in what the page really shows."""
+    from app.modules.intelligence import ensure_website_source
+    from app.services import knowledge
+
+    try:
+        src = await ensure_website_source(session, org_id)
+        if src is None:
+            return
+        for p in pages:
+            if len(p["text"] or "") < 80:
+                continue
+            await knowledge.add_document(session, src, url=p["url"], title=p["title"], text=p["text"])
+        await session.commit()
+    except Exception:  # noqa: BLE001 - discovery goes on without it
+        await session.rollback()
+        log.info("keeping rendered pages in knowledge failed", exc_info=True)
 
 
 def _rank(pages: list[dict]) -> list[dict]:
     """Pages that look like offerings first (services, solutions, consulting …), then the rest; home page first."""
     def score(p):
         path = urlsplit(p["url"]).path
-        return (0 if path in ("", "/") else 1 if OFFER_WORDS.search(p["url"] + " " + p["title"]) else 2, len(path))
+        return (0 if path in ("", "/") else 1 if OFFER_WORDS.search(p["url"] + " " + p["title"]) else 2, p["url"])
     return sorted(pages, key=score)
 
 
@@ -175,64 +286,99 @@ DISCOVER_SYSTEM = ("You are a B2B marketing analyst. You read a company's websit
                    "Reply with JSON only.")
 
 
+def _batches(pages: list[dict]) -> list[list[str]]:
+    """The pages in prompt-sized batches (each page whole when it fits; long pages are split)."""
+    blocks: list[str] = []
+    for p in pages:
+        text = p["text"] or ""
+        for i in range(0, max(1, len(text)), BATCH_CHARS - 300):
+            part = text[i:i + BATCH_CHARS - 300]
+            if part.strip():
+                blocks.append(f"## {p['title']} ({p['url']})" + (" (continued)" if i else "") + f"\n{part}")
+    batches, cur, used = [], [], 0
+    for b in blocks:
+        if cur and used + len(b) > BATCH_CHARS:
+            batches.append(cur)
+            cur, used = [], 0
+        cur.append(b)
+        used += len(b)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+async def _extract(session: AsyncSession, parts: list[str], products: list[str]) -> list[dict]:
+    prompt = "\n\n".join(x for x in (
+        "Below are pages from our company website.",
+        "\n\n".join(parts),
+        f"Our software products are listed separately; leave them out: {', '.join(products)}." if products else "",
+        "List every offering these pages describe that a client can buy, try or engage us for: consultancy, services, "
+        "custom solutions, AI solutions and AI demos (each AI use case or demo in a catalog is its own offering), "
+        "training and similar. Don't split one offering into its features and don't list generic claims. Use only "
+        "what the pages say; skip pages that describe no offering.",
+        'Return JSON: {"offerings": [{"name": "as the website names it", "category": "consultancy | service | '
+        'custom_solution | ai_solution | training | other", "group": "the section, industry or catalog it is listed '
+        'under, e.g. AI Studio · Banking (empty if none)", "summary": "one sentence: what the client gets", '
+        '"urls": ["the page(s) about it, copied from the headings above"], "keywords": ["2-5 words that identify it"]}]}',
+    ) if x)
+    data = await llm_router.complete_json(session, "extract", prompt, system=DISCOVER_SYSTEM, temperature=0.2,
+                                          max_tokens=3000)
+    found = data.get("offerings") if isinstance(data, dict) else data
+    return [d for d in found or [] if isinstance(d, dict)]
+
+
 async def discover(session: AsyncSession, org_id, progress=None) -> dict:
-    """Find the offerings on the website and add the new ones. Returns {"found", "added", "names"}."""
+    """Find the offerings on the whole website and add the new ones. Returns {"found", "added", "names"}.
+    The pages go to the AI in batches (so a catalog of hundreds of demos is read in full), then the results are merged."""
     from app.services import media_policy
 
     pages = _rank(await website_pages(session, org_id, progress))
     brand = await brand_of(session)
     if brand is None:
         raise OfferingError("Set up the brand first.")
-    st = settings_of(brand)
     products = [d.product for d in media_policy.from_settings(brand.settings).demos]
-    parts, used = [], 0
-    for p in pages:
-        block = f"## {p['title']} ({p['url']})\n{(p['text'] or '')[:PAGE_CHARS]}"
-        if used + len(block) > PROMPT_CHARS:
-            block = block[: max(0, PROMPT_CHARS - used)]
-        if len(block) < 200:
-            break
-        parts.append(block)
-        used += len(block)
-    if progress:
-        await progress(f"Finding offerings in {len(parts)} pages…")
-    prompt = "\n\n".join(x for x in (
-        "Below are pages from our company website.",
-        "\n\n".join(parts),
-        f"Our software products are listed separately; leave them out: {', '.join(products)}." if products else "",
-        "List every offering the pages describe that a client can buy or engage us for: consultancy, services, custom "
-        "solutions, AI solutions, training and similar. One entry per distinct offering (don't split one offering into "
-        "its features, don't list generic claims). Use only what the pages say.",
-        'Return JSON: {"offerings": [{"name": "as the website names it", "category": "consultancy | service | '
-        'custom_solution | ai_solution | training | other", "summary": "one sentence: what the client gets", '
-        '"urls": ["the page(s) about it, copied from the list above"], "keywords": ["2-5 words that identify it"]}]}',
-    ) if x)
-    data = await llm_router.complete_json(session, "extract", prompt, system=DISCOVER_SYSTEM, temperature=0.2,
-                                          max_tokens=2500)
-    found = data.get("offerings") if isinstance(data, dict) else data
+    batches = _batches(pages)
+    merged: dict[str, dict] = {}
+    for i, parts in enumerate(batches, 1):
+        if progress:
+            await progress(f"Finding offerings: part {i} of {len(batches)} ({len(pages)} pages, {len(merged)} found so far)…")
+        for d in await _extract(session, parts, products):
+            k = key(str(d.get("name") or ""))
+            if not k:
+                continue
+            if k in merged:  # the same offering on several pages: keep every page and word
+                m = merged[k]
+                m["urls"] = list(dict.fromkeys([*(m.get("urls") or []), *(d.get("urls") or [])]))
+                m["keywords"] = list(dict.fromkeys([*(m.get("keywords") or []), *(d.get("keywords") or [])]))
+                m["summary"] = m.get("summary") or d.get("summary")
+                m["group"] = m.get("group") or d.get("group")
+            else:
+                merged[k] = dict(d)
+        await session.commit()  # keep the AI usage records as we go
     known_urls = {p["url"] for p in pages}
     brand = await brand_of(session, fresh=True)  # after the slow part: add to the list as it is now
     st = settings_of(brand)
     skip = {key(p) for p in products} | set(_raw(brand).get("ignored") or [])  # products, and offerings you removed
     items = list(st["items"])
     added: list[str] = []
-    for d in found or []:
-        if not isinstance(d, dict):
-            continue
+    for d in merged.values():
         o = Offering.from_dict({**d, "origin": "website",
                                 "urls": [u for u in d.get("urls") or [] if u in known_urls][:8]})
         if o is None or key(o.name) in skip:
             continue
-        if find(items, o.name) is not None:
+        prev = find(items, o.name)
+        if prev is not None:
+            if prev.origin == "website" and not prev.group and o.group:
+                prev.group = o.group  # found before: only fills what was missing
             continue  # yours (or found before): never overwritten
         if len(items) >= MAX_OFFERINGS:
             break
         items.append(o)
         added.append(o.name)
-    save(brand, items=items, discovery={"at": datetime.now(UTC).isoformat(), "found": len(found or []),
-                                         "added": len(added), "pages": len(parts)})
+    save(brand, items=items, discovery={"at": datetime.now(UTC).isoformat(), "found": len(merged),
+                                         "added": len(added), "pages": len(pages), "batches": len(batches)})
     await session.flush()
-    return {"found": len(found or []), "added": len(added), "names": added}
+    return {"found": len(merged), "added": len(added), "names": added}
 
 
 # ----------------------------------------------------------------------------- the profile
