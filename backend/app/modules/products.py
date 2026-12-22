@@ -19,7 +19,7 @@ log = logging.getLogger("products")
 async def analyse(ctx: JobContext) -> dict:
     s = ctx.session
     name = str((ctx.payload or {}).get("product") or "")
-    brand = await s.scalar(select(BrandProfile).limit(1))
+    brand = await products.fresh_brand(s)
     pol = media_policy.from_settings(brand.settings if brand else None)
     demo = next((d for d in pol.demos if products.key(d.product) == products.key(name)), None)
     if demo is None or brand is None:
@@ -31,23 +31,24 @@ async def analyse(ctx: JobContext) -> dict:
         out = await products.analyse(s, ctx.org_id, demo, progress=ctx.progress)
     except products.ProductError as e:
         await s.rollback()
-        brand = await s.scalar(select(BrandProfile).limit(1))
+        brand = await products.fresh_brand(s)
         products.set_state(brand, demo.product, status="error", error=str(e)[:600])
         await s.commit()
         raise PermanentError(str(e)) from None
     except Exception as e:
         await s.rollback()
         if ai_wait(e):  # rate limits only: the job runner tries again once a provider is free (screens are kept)
-            brand = await s.scalar(select(BrandProfile).limit(1))
+            brand = await products.fresh_brand(s)
             products.set_state(brand, demo.product, status="waiting",
                                error="Screens read; the free AI providers are busy, so the profile is written as soon "
                                      "as one is free.")
             await s.commit()
             raise
-        brand = await s.scalar(select(BrandProfile).limit(1))
+        brand = await products.fresh_brand(s)
         products.set_state(brand, demo.product, status="error", error=str(e)[:600])
         await s.commit()
         raise
+    brand = await products.fresh_brand(s)
     products.set_state(brand, demo.product, status="ready", error=None, analysed_at=datetime.now(UTC).isoformat(),
                        screens=out["screens"], pages=out["pages"][:40], topped_up_at=datetime.now(UTC).isoformat())
     # fresh screenshots and recordings for the posts about it

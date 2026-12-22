@@ -356,3 +356,43 @@ async def test_analysis_status_follows_the_task_and_a_retry_reuses_the_screens(c
         await products.analyse(s, uuid.UUID(str(o["id"])), d)
         await s.rollback()
     assert reads == ["Gamma"]
+
+
+async def test_demo_link_and_clear_sign_in_errors(client, product_site, tmp_path, ai, monkeypatch):
+    """A demo link signs in without the form; a CAPTCHA or the page's own error is named in the message."""
+    await need_chromium()
+    from app.services import demos
+
+    root = product_site
+    # the fixture serves tmp_path: add a demo link page and a sign-in page with a bot check
+    import pathlib
+    site_dir = None
+    for p in pathlib.Path(tmp_path).iterdir():
+        if p.name == "login.html":
+            site_dir = p.parent
+    assert site_dir is not None
+    (site_dir / "go.html").write_text("<!doctype html><script>localStorage.setItem('ok','1');location.href='app.html'</script>")
+    (site_dir / "bot.html").write_text(
+        "<!doctype html><form><input name=email type=text><input name=pw type=password><div class='cf-turnstile'></div>"
+        "<p role=alert>Please complete the verification</p></form>")
+    (site_dir / "wrong.html").write_text(
+        "<!doctype html><form onsubmit='event.preventDefault();document.getElementById(\"e\").textContent=\"Invalid email or password\"'>"
+        "<input name=email type=text><input name=pw type=password><button>Go</button><div id=e class=text-danger></div></form>")
+    o = await new_org(client)
+    r = await client.post("/products", headers=o["h"], json={"product": "Linked", "demo_link": f"{root}/go.html"})
+    assert r.status_code == 201, r.text
+    assert r.json()["has_demo_link"] and not r.json()["has_password"] and "go.html" not in r.text
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        d = (await media_policy.get(s)).demos[0]
+        assert d.has_login and d.demo_link.endswith("/go.html")
+        pages = await products.read_product(d)
+        assert {p["url"].rsplit("/", 1)[-1] for p in pages} >= {"app.html", "payroll.html"}
+
+        bot = media_policy.Demo(product="Bot", login_url=f"{root}/bot.html", username="a@b.c",
+                                secret=__import__("app.core.crypto", fromlist=["x"]).encrypt_json({"password": "x"}))
+        with pytest.raises(products.ProductError, match="CAPTCHA.*Please complete the verification"):
+            await products.read_product(bot)
+        wrong = media_policy.Demo(product="Wrong", login_url=f"{root}/wrong.html", username="a@b.c", secret=bot.secret)
+        with pytest.raises(products.ProductError, match="The sign-in page said: .Invalid email or password"):
+            await products.read_product(wrong)

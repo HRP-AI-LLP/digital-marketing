@@ -158,6 +158,32 @@ WORKSPACE_WORDS = ("workspace", "organisation", "organization", "org", "company"
 MARK = "data-dm-field"
 
 
+async def _page_says(page) -> str:
+    """The sign-in page's own message (an error box), when it shows one."""
+    try:
+        return str(await page.evaluate("""() => {
+          const sel = '[role=alert], [aria-live=assertive], [aria-live=polite], .error, .alert, [class*=error i], [class*=alert i], [class*=danger i]';
+          for (const el of document.querySelectorAll(sel)) {
+            const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (t && t.length < 300 && el.offsetParent !== null) return t;
+          }
+          return '';
+        }""") or "")[:240]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _has_captcha(page) -> bool:
+    return bool(await page.locator("iframe[src*='challenges.cloudflare.com'], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], "
+                                   ".cf-turnstile, .g-recaptcha, .h-captcha").count())
+
+
+async def _has_code_step(page) -> bool:
+    """A one-time-code box on screen after signing in (two-step sign-in)."""
+    return bool(await page.locator("input[autocomplete=one-time-code]:visible, input[name*=otp i]:visible, "
+                                   "input[name*=totp i]:visible, input[id*=otp i]:visible").count())
+
+
 async def goto(page, url: str) -> None:
     """Open a page and let it settle. Apps that keep a connection open (live updates, polling) never go fully quiet, so
     "networkidle" is only waited for a few seconds instead of up to 45 s per page."""
@@ -199,6 +225,15 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
     """Sign in with the demo account; returns the page the app lands on. One-page and step-by-step sign-ins work
     (workspace code, then username, then password, in any of those steps); codes sent by SMS/email and CAPTCHAs
     don't. A workspace / organisation code is typed into its own box when the product has one."""
+    if demo.demo_link:  # a pre-signed demo link: opening it signs in (no form, no CAPTCHA)
+        await goto(page, demo.demo_link)
+        await settle(page, 15_000)
+        await page.wait_for_timeout(2000)
+        if await page.locator(PASSWORD_FIELD).count():
+            said = await _page_says(page)
+            raise DemoError(f"{demo.product}: the demo link didn't sign in (it may have expired or been revoked)"
+                            + (f". The page said: \u201c{said}\u201d" if said else "") + ".")
+        return page.url
     await goto(page, demo.login_url)
     await page.wait_for_timeout(800)
     await _dismiss_banners(page)
@@ -228,9 +263,19 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
     await settle(page, 15_000)
     await page.wait_for_timeout(2000)
     if await page.locator(PASSWORD_FIELD).count():
+        said = await _page_says(page)
+        if await _has_captcha(page):
+            raise DemoError(f"{demo.product}: the sign-in page asks for a CAPTCHA (bot check), so the studio can't sign in "
+                            "by itself" + (f" (the page said: \u201c{said}\u201d)" if said else "") + ". Save a demo link "
+                            "instead (a link that signs in when opened), or switch the CAPTCHA off for the demo.")
         hint = " and the workspace code" if workspace else ""
-        raise DemoError(f"{demo.product}: couldn't sign in with the demo account (check the username, password{hint}; "
-                        "sign-ins that need a code sent to a phone or email, or a CAPTCHA, can't be automated).")
+        raise DemoError(f"{demo.product}: couldn't sign in with the demo account"
+                        + (f". The sign-in page said: \u201c{said}\u201d" if said else
+                           f" (check the username, password{hint}; sign-ins that need a code sent to a phone or email "
+                           "can't be automated)") + ". A demo link avoids the sign-in form altogether.")
+    if await _has_code_step(page):
+        raise DemoError(f"{demo.product}: after the password the demo asks for a one-time code (two-step sign-in), which "
+                        "the studio can't type. Switch two-step sign-in off for the demo account, or save a demo link.")
     return page.url
 
 

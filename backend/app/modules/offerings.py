@@ -13,7 +13,7 @@ log = logging.getLogger("offerings")
 
 
 async def queue_analysis(session, org_id, name: str, user_id=None):
-    brand = await offerings.brand_of(session)
+    brand = await offerings.brand_of(session, fresh=True)
     if brand is not None:
         offerings.set_state(brand, name, status="queued", error=None)
     return await enqueue(session, "offerings.analyse", org_id, {"offering": name},
@@ -26,7 +26,7 @@ async def discover(ctx: JobContext) -> dict:
     try:
         out = await offerings.discover(s, ctx.org_id, progress=ctx.progress)
     except offerings.OfferingError as e:
-        brand = await offerings.brand_of(s)
+        brand = await offerings.brand_of(s, fresh=True)
         if brand is not None:
             offerings.save(brand, discovery={"at": datetime.now(UTC).isoformat(), "error": str(e)[:600]})
             await s.commit()
@@ -41,7 +41,7 @@ async def discover(ctx: JobContext) -> dict:
 async def analyse(ctx: JobContext) -> dict:
     s = ctx.session
     name = str((ctx.payload or {}).get("offering") or "")
-    brand = await offerings.brand_of(s)
+    brand = await offerings.brand_of(s, fresh=True)
     o = offerings.find(offerings.settings_of(brand)["items"], name) if brand else None
     if o is None:
         raise PermanentError(f"{name or 'That offering'} isn't in My Offerings any more.")
@@ -51,16 +51,17 @@ async def analyse(ctx: JobContext) -> dict:
         out = await offerings.analyse(s, ctx.org_id, o, progress=ctx.progress)
     except offerings.OfferingError as e:
         await s.rollback()
-        offerings.set_state(await offerings.brand_of(s), o.name, status="error", error=str(e)[:600])
+        offerings.set_state(await offerings.brand_of(s, fresh=True), o.name, status="error", error=str(e)[:600])
         await s.commit()
         raise PermanentError(str(e)) from None
     except Exception as e:
         await s.rollback()
         msg = ("The free AI providers are busy: the profile is written as soon as one is free." if ai_wait(e)
                else str(e)[:600])
-        offerings.set_state(await offerings.brand_of(s), o.name, status="waiting" if ai_wait(e) else "error", error=msg)
+        offerings.set_state(await offerings.brand_of(s, fresh=True), o.name, status="waiting" if ai_wait(e) else "error", error=msg)
         await s.commit()
         raise
+    brand = await offerings.brand_of(s, fresh=True)
     offerings.set_state(brand, o.name, status="ready", error=None, analysed_at=datetime.now(UTC).isoformat(),
                         pages=out["pages"], topped_up_at=datetime.now(UTC).isoformat())
     await s.commit()

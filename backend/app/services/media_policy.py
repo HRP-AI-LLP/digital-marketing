@@ -82,12 +82,20 @@ class Demo:
 
     @property
     def has_login(self) -> bool:
-        return bool(self.login_url and self.username and self.secret)
+        return bool(self.secret and (self.demo_link or (self.login_url and self.username)))
+
+    @property
+    def demo_link(self) -> str:
+        """A pre-signed demo link (opening it signs in): used instead of the sign-in form when saved. Encrypted,
+        because anyone with it is signed in."""
+        return str(self._secret().get("link") or "")
 
     def public(self) -> dict:
         return {"product": self.product, "keywords": self.keywords, "urls": self.urls, "asset_ids": self.asset_ids,
-                "login_url": self.login_url, "username": self.username, "has_password": bool(self.secret),
-                "has_workspace": bool(self.secret and self.workspace), "explore": self.explore, "notes": self.notes}
+                "login_url": self.login_url, "username": self.username,
+                "has_password": bool(self.secret and self.password),
+                "has_workspace": bool(self.secret and self.workspace), "has_demo_link": bool(self.secret and self.demo_link),
+                "explore": self.explore, "notes": self.notes}
 
     def matches(self, text: str) -> bool:
         words = [self.product, *self.keywords]

@@ -197,3 +197,27 @@ async def test_discover_needs_a_website(client, ai):
     assert job.status == "failed"
     d = (await client.get("/offerings", headers=o["h"])).json()
     assert "company website" in d["discovery"]["error"]
+
+
+async def test_long_tasks_dont_undo_settings_written_meanwhile(client):
+    """A background task that loaded the brand earlier must not wipe offerings added while it ran."""
+    from app.services import products
+    o = await new_org(client)
+    async with SessionLocal() as s1:
+        set_tenant(s1, o["id"])
+        from app.services import content as svc
+        stale = await svc.get_brand(s1, o["id"])  # loaded at the start of a long task
+        await s1.commit()
+        async with SessionLocal() as s2:  # meanwhile: offerings found
+            set_tenant(s2, o["id"])
+            b2 = await offerings.brand_of(s2, fresh=True)
+            offerings.save(b2, items=[offerings.Offering(name="AI Consulting")])
+            await s2.commit()
+        assert "offerings" not in (stale.settings or {})  # the task's copy is out of date
+        products.set_state(await products.fresh_brand(s1), "HRP HRMS", status="ready")
+        await s1.commit()
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        b = await offerings.brand_of(s)
+        assert [x.name for x in offerings.settings_of(b)["items"]] == ["AI Consulting"]
+        assert products.settings_of(b)["state"]["hrp hrms"]["status"] == "ready"

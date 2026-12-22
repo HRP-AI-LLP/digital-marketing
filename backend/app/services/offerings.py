@@ -126,7 +126,12 @@ def find(items: list[Offering], name: str) -> Offering | None:
     return next((o for o in items if key(o.name) == key(name)), None)
 
 
-async def brand_of(session: AsyncSession) -> BrandProfile | None:
+async def brand_of(session: AsyncSession, *, fresh: bool = False) -> BrandProfile | None:
+    """fresh: re-read and lock the row before writing to it (see products.fresh_brand)."""
+    if fresh:
+        from app.services.products import fresh_brand
+
+        return await fresh_brand(session)
     return await session.scalar(select(BrandProfile).limit(1))
 
 
@@ -206,6 +211,8 @@ async def discover(session: AsyncSession, org_id, progress=None) -> dict:
                                           max_tokens=3000)
     found = data.get("offerings") if isinstance(data, dict) else data
     known_urls = {p["url"] for p in pages}
+    brand = await brand_of(session, fresh=True)  # after the slow part: add to the list as it is now
+    st = settings_of(brand)
     skip = {key(p) for p in products} | set(_raw(brand).get("ignored") or [])  # products, and offerings you removed
     items = list(st["items"])
     added: list[str] = []
@@ -484,7 +491,8 @@ async def top_up(session: AsyncSession, org_id) -> int:
             continue
         if sum(1 for x in await offering_ideas(session, o.name) if x.status == "new") >= LOW_WATER:
             continue
-        set_state(brand, o.name, topped_up_at=now.isoformat())
+        set_state(await brand_of(session, fresh=True), o.name, topped_up_at=now.isoformat())
+        await session.commit()
         try:
             added += await more_ideas(session, org_id, o.name)
         except (OfferingError, llm_router.NoProviderError, llm_router.AllProvidersFailed) as e:

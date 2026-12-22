@@ -69,6 +69,14 @@ def settings_of(brand: BrandProfile | None) -> dict:
     return {"share": share, "state": dict(st.get("state") or {})}
 
 
+async def fresh_brand(session: AsyncSession) -> BrandProfile | None:
+    """The brand row as it is in the database now, locked until commit. Background tasks run for minutes: writing
+    settings from the copy they loaded at the start would undo whatever changed meanwhile (new offerings, slider
+    changes, other products' status), so they re-read it right before each write."""
+    return await session.scalar(select(BrandProfile).limit(1).with_for_update()
+                                .execution_options(populate_existing=True))
+
+
 def set_state(brand: BrandProfile, name: str, **kw) -> None:
     st = dict((brand.settings or {}).get("products") or {})
     state = dict(st.get("state") or {})
@@ -465,7 +473,8 @@ async def top_up(session: AsyncSession, org_id) -> int:
         left = sum(1 for o in await product_ideas(session, d.product) if o.status == "new")
         if left >= LOW_WATER:
             continue
-        set_state(brand, d.product, topped_up_at=now.isoformat())
+        set_state(await fresh_brand(session), d.product, topped_up_at=now.isoformat())
+        await session.commit()  # before the (slow) AI call, so nothing written meanwhile is overwritten
         try:
             added += await more_ideas(session, org_id, d.product)
         except (ProductError, llm_router.NoProviderError, llm_router.AllProvidersFailed) as e:

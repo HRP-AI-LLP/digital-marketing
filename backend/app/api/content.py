@@ -282,8 +282,9 @@ async def put_visuals(body: VisualsIn, ctx: Context = Depends(require("content.c
         if not d.clear_login and d.login_url:
             login_url, username = d.login_url, (d.username or "").strip()
             if d.password:  # a new password keeps the saved workspace code (My Products)
-                ws = prev.workspace if prev is not None and prev.secret else ""
-                secret = encrypt_json({"password": d.password, **({"workspace": ws} if ws else {})}) or ""
+                keep = {k: v for k, v in (prev._secret() if prev is not None and prev.secret else {}).items()
+                        if k in ("workspace", "link") and v}  # the saved workspace code and demo link stay
+                secret = encrypt_json({"password": d.password, **keep}) or ""
             elif prev is not None and prev.secret and prev.login_url:
                 secret = prev.secret  # keep the saved password
             if not username or not secret:

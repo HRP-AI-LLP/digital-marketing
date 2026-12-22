@@ -158,6 +158,19 @@ async def page_error(page) -> str | None:
     return await page.evaluate("() => window.__glError || window.__runtimeError || null")
 
 
+async def _shot(page, **kw) -> bytes:
+    """page.screenshot, tried up to 3 times: Chromium sometimes answers "Unable to capture screenshot" when its
+    compositor is busy (heavy scenes, a loaded machine); a moment later the same capture works."""
+    for attempt in range(3):
+        try:
+            return await page.screenshot(**kw)
+        except Exception as e:  # noqa: BLE001
+            if "Unable to capture screenshot" not in str(e) or attempt == 2:
+                raise
+            await page.wait_for_timeout(600 * (attempt + 1))
+    raise RenderError("Couldn't capture the frame.")
+
+
 def _check_size(width: int, height: int) -> None:
     if not (16 <= width <= 4096 and 16 <= height <= 4096):
         raise RenderError("Size must be between 16 and 4096 pixels.")
@@ -178,7 +191,7 @@ async def render_png(html: str, width: int, height: int, *, transparent: bool = 
             await _seek_still(page)
         else:
             await page.evaluate("(t) => window.__seek && window.__seek(t)", at)
-        return await page.screenshot(type="png", omit_background=transparent,
+        return await _shot(page, type="png", omit_background=transparent,
                                      clip={"x": 0, "y": 0, "width": width, "height": height}, timeout=timeout_s * 1000)
 
 
@@ -199,7 +212,7 @@ async def flatten_background(html: str, width: int, height: int, *, timeout_s: f
         await _load(page, html.replace("</head>", hide + "</head>", 1), timeout_s)
         await page.evaluate("() => { document.querySelectorAll('.bgl [data-kb],.bgl [data-drift]').forEach(e => "
                             "{ e.removeAttribute('data-kb'); e.removeAttribute('data-drift'); e.style.transform='none'; }); }")
-        jpg = await page.screenshot(type="jpeg", quality=95, clip={"x": 0, "y": 0, "width": width, "height": height})
+        jpg = await _shot(page, type="jpeg", quality=95, clip={"x": 0, "y": 0, "width": width, "height": height})
     uri = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()
     kb = m.group(1) if m.group(1) in ("in", "out", "left", "right", "drift") else "drift"
     loop = "data-mode='loop'" in html  # GIF loops keep a still background: smaller files, seamless loop

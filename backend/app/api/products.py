@@ -58,6 +58,9 @@ class ProductIn(BaseModel):
     password: str | None = Field(None, max_length=200)  # write-only; empty keeps the saved one
     workspace: str | None = Field(None, max_length=200)  # organisation / workspace code; write-only
     clear_workspace: bool = False
+    # a pre-signed demo link (opening it signs in), instead of or as well as the sign-in form; write-only
+    demo_link: str | None = Field(None, max_length=1000)
+    clear_demo_link: bool = False
     urls: list[str] = Field(default_factory=list, max_length=6)  # public pages (product page, pricing …)
     explore: bool = True
 
@@ -174,15 +177,21 @@ async def put_settings(body: SettingsIn, ctx: Context = Depends(require("content
 def _apply(body: ProductIn, prev: media_policy.Demo | None) -> media_policy.Demo:
     """The product with its sign-in; the password and workspace code are encrypted together."""
     login_url, username, secret = (body.login_url or ""), (body.username or "").strip(), ""
+    old = prev._secret() if prev is not None and prev.secret else {}
+    link = "" if body.clear_demo_link else ((body.demo_link or "").strip() or old.get("link") or "")
+    if link and not URL_RX.match(link):
+        raise _bad(f"{body.product}: the demo link must be a full web address (https://…).")
+    password = workspace = ""
     if login_url:
-        old = prev._secret() if prev is not None and prev.secret else {}
         password = body.password or old.get("password") or ""
         workspace = "" if body.clear_workspace else ((body.workspace or "").strip() or old.get("workspace") or "")
-        if not username or not password:
-            raise _bad(f"{body.product}: enter the demo account's username and password, or leave the sign-in page empty.")
-        secret = encrypt_json({"password": password, **({"workspace": workspace} if workspace else {})}) or ""
-    elif not body.urls:
-        raise _bad(f"{body.product}: add the demo's sign-in page (or at least one web page about it).")
+        if not link and (not username or not password):
+            raise _bad(f"{body.product}: enter the demo account's username and password (or a demo link), or leave the "
+                       "sign-in page empty.")
+    elif not body.urls and not link:
+        raise _bad(f"{body.product}: add the demo's sign-in page, a demo link, or at least one web page about it.")
+    data = {k: v for k, v in (("password", password), ("workspace", workspace), ("link", link)) if v}
+    secret = (encrypt_json(data) or "") if data else ""
     return media_policy.Demo(
         product=body.product.strip(), keywords=[k.strip()[:60] for k in body.keywords if k.strip()],
         urls=body.urls, asset_ids=prev.asset_ids if prev else [], login_url=login_url, username=username, secret=secret,

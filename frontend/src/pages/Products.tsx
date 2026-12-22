@@ -20,7 +20,7 @@ type Profile = {
 type Idea = { id: string; title: string; angle: string | null; status: string; module: string | null; format: string | null };
 type Product = {
   product: string; notes: string; keywords: string[]; urls: string[]; login_url: string; username: string;
-  has_password: boolean; has_workspace: boolean; explore: boolean;
+  has_password: boolean; has_workspace: boolean; has_demo_link?: boolean; explore: boolean;
   status: "new" | "queued" | "running" | "waiting" | "ready" | "error"; error: string | null; analysed_at: string | null;
   progress?: string | null; retry_at?: string | null;
   screens_read: number; pages: { url: string; title: string }[]; profile: Profile | null; ideas: Idea[];
@@ -38,6 +38,7 @@ function ProductForm({ initial, onClose }: { initial?: Product; onClose: () => v
     product: initial?.product ?? "", notes: initial?.notes ?? "", keywords: (initial?.keywords ?? []).join(", "),
     login_url: initial?.login_url ?? "", username: initial?.username ?? "", password: "", workspace: "",
     clear_workspace: false, urls: (initial?.urls ?? []).join("\n"), explore: initial?.explore ?? true,
+    demo_link: "", clear_demo_link: false,
   });
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
   const save = useMutation({
@@ -49,6 +50,7 @@ function ProductForm({ initial, onClose }: { initial?: Product; onClose: () => v
         urls: f.urls.split(/\s+/).map((x) => x.trim()).filter(Boolean),
         login_url: f.login_url.trim() || null, username: f.username.trim() || null,
         password: f.password || null, workspace: f.workspace.trim() || null, clear_workspace: f.clear_workspace,
+        demo_link: f.demo_link.trim() || null, clear_demo_link: f.clear_demo_link,
       },
     }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: KEY }); onClose(); },
@@ -88,6 +90,19 @@ function ProductForm({ initial, onClose }: { initial?: Product; onClose: () => v
               Remove the saved workspace code
             </label>
           )}
+          <div className="mt-4 border-t border-line pt-3">
+            <Field label="Or a demo link (signs in when opened)"
+              hint={initial?.has_demo_link ? "Saved. Leave empty to keep it." : "Use this when the sign-in page has a CAPTCHA or two-step sign-in: a pre-signed link to the demo (e.g. from your demo-link tool). Kept encrypted and never put in posts."}>
+              <Input type="url" value={f.demo_link} onChange={(e) => setF({ ...f, demo_link: e.target.value })} autoComplete="off"
+                placeholder={initial?.has_demo_link ? "••••••" : "https://demo.yourproduct.com/c/…"} disabled={f.clear_demo_link} />
+            </Field>
+            {initial?.has_demo_link && (
+              <label className="mt-2 flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={f.clear_demo_link} onChange={(e) => setF({ ...f, clear_demo_link: e.target.checked })} />
+                Remove the saved demo link
+              </label>
+            )}
+          </div>
           <div className="mt-3"><Toggle checked={f.explore} onChange={(v) => setF({ ...f, explore: v })} label="Also capture the main menu pages as screenshots and recordings for posts" /></div>
         </div>
         <Field label="Public pages about it (optional)" hint="Product page, features, pricing: one per line. Posts may link to the first one.">
@@ -178,7 +193,7 @@ function ProductCard({ p, canEdit, onEdit }: { p: Product; canEdit: boolean; onE
           </div>
           {prof?.tagline && <p className="text-sm text-muted">{prof.tagline}</p>}
           <p className="mt-1 text-xs text-muted">
-            {p.login_url ? <>Demo: {p.login_url} · {p.username}{p.has_workspace ? " · workspace code saved" : ""}</> : p.urls[0]}
+            {p.login_url ? <>Demo: {p.login_url} · {p.username}{p.has_workspace ? " · workspace code saved" : ""}{p.has_demo_link ? " · demo link saved" : ""}</> : p.has_demo_link ? "Demo link saved" : p.urls[0]}
             {p.analysed_at && <> · analysed {formatDate(p.analysed_at)} · {p.screens_read} screens read</>}
             {(p.screenshots > 0 || p.recordings > 0) && <> · {p.screenshots} screenshots, {p.recordings} recordings</>}
           </p>
