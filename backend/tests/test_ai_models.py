@@ -278,6 +278,12 @@ async def test_discover_before_saving(client, a, monkeypatch):
     r = await client.post("/integrations/discover", headers=auth(a), json={"provider": "groq", "secrets": {"api_key": "k"}})
     assert r.status_code == 200 and "llama-3.1-8b-instant" in r.json()["models"]
 
+    async def refused(cfg):
+        raise RuntimeError("401: invalid x-api-key")
+    monkeypatch.setattr(discovery, "_anthropic", refused)
+    r = await client.post("/integrations/discover", headers=auth(a), json={"provider": "anthropic", "secrets": {"api_key": "bad"}})
+    assert r.status_code == 400 and "didn't accept this API key (401: invalid x-api-key)" in r.json()["detail"]
+
 
 async def test_suggested_lists_for_media_providers(client, a):
     r = await client.post("/integrations/providers", headers=auth(a), json={"provider": "stability", "secrets": {"api_key": "k"}})

@@ -40,6 +40,8 @@ from app.services.llm import router as llm_router
 log = logging.getLogger("products")
 
 MAX_PAGES = 24
+READ_BUDGET = timedelta(minutes=6)  # reading stops after this long with the screens read so far
+SCREENS_FRESH = timedelta(hours=24)  # a retry (e.g. after the AI was busy) reuses screens read this recently
 PAGE_TEXT = 3000  # characters kept per screen
 PROMPT_CHARS = 14000
 DEFAULT_SHARE = 40  # per cent of planned posts about your products
@@ -122,7 +124,8 @@ async def read_product(demo: media_policy.Demo, progress=None) -> list[dict]:
         queue += [u for u in demo.urls if u not in queue]
         origin = "{0.scheme}://{0.netloc}".format(urlsplit(queue[0]))
         seen: set[str] = set()
-        while queue and len(pages) < MAX_PAGES:
+        started = datetime.now(UTC)
+        while queue and len(pages) < MAX_PAGES and datetime.now(UTC) - started < READ_BUDGET:
             url = queue.pop(0)
             k = url if "#/" in url else url.split("#")[0]
             if k in seen:
@@ -130,8 +133,8 @@ async def read_product(demo: media_policy.Demo, progress=None) -> list[dict]:
             seen.add(k)
             try:
                 if page.url != url:
-                    await page.goto(url, wait_until="networkidle", timeout=45_000)
-                await page.wait_for_timeout(1000)
+                    await demos.goto(page, url)
+                await page.wait_for_timeout(800)
                 data = await page.evaluate(READ_JS)
             except Exception as e:  # noqa: BLE001 - one screen failing doesn't stop the reading
                 log.info("product page %s: %s", url, e)
@@ -292,11 +295,7 @@ async def save_profile(session: AsyncSession, org_id, demo: media_policy.Demo, p
     name = demo.product
     text = brief_text(name, prof, max_chars=8000)
     # company knowledge: one document per product (replaced on each analysis)
-    src = None
-    for s in (await session.scalars(select(KnowledgeSource).where(KnowledgeSource.kind == SOURCE))).all():
-        if key((s.meta or {}).get("product") or s.title) == key(name):
-            src = s
-            break
+    src = await _source(session, name)
     if src is None:
         src = KnowledgeSource(organization_id=org_id, kind=SOURCE, title=name[:300], meta={"product": name})
         session.add(src)
@@ -365,8 +364,50 @@ async def product_ideas(session: AsyncSession, name: str) -> list[Opportunity]:
     return [o for o in rows if key((o.data or {}).get("product") or "") == key(name)]
 
 
+def _signature(demo: media_policy.Demo) -> str:
+    import hashlib
+
+    return hashlib.sha256("|".join([demo.login_url, demo.username, demo.secret, *demo.urls]).encode()).hexdigest()[:16]
+
+
+async def _source(session: AsyncSession, name: str) -> KnowledgeSource | None:
+    for s in (await session.scalars(select(KnowledgeSource).where(KnowledgeSource.kind == SOURCE))).all():
+        if key((s.meta or {}).get("product") or s.title) == key(name):
+            return s
+    return None
+
+
+async def _cached_screens(session: AsyncSession, demo: media_policy.Demo) -> list[dict] | None:
+    src = await _source(session, demo.product)
+    c = ((src.meta or {}).get("screens_cache") if src else None) or {}
+    try:
+        fresh = datetime.now(UTC) - datetime.fromisoformat(c.get("read_at")) < SCREENS_FRESH
+    except (TypeError, ValueError):
+        return None
+    return c.get("pages") if fresh and c.get("sig") == _signature(demo) and c.get("pages") else None
+
+
+async def _cache_screens(session: AsyncSession, org_id, demo: media_policy.Demo, pages: list[dict]) -> None:
+    """Keep what was read, so a retry after the AI was busy doesn't sign in and read every screen again."""
+    src = await _source(session, demo.product)
+    if src is None:
+        src = KnowledgeSource(organization_id=org_id, kind=SOURCE, title=demo.product[:300], meta={"product": demo.product},
+                              status="pending")
+        session.add(src)
+    slim = [{k: (v[:1500] if k == "text" and isinstance(v, str) else v) for k, v in p.items()} for p in pages]
+    src.meta = {**(src.meta or {}), "screens_cache": {"sig": _signature(demo), "read_at": datetime.now(UTC).isoformat(),
+                                                       "pages": slim}}
+    await session.flush()
+
+
 async def analyse(session: AsyncSession, org_id, demo: media_policy.Demo, progress=None) -> dict:
-    pages = await read_product(demo, progress)
+    pages = await _cached_screens(session, demo)
+    if pages and progress:
+        await progress(f"Using the {len(pages)} screens read earlier…")
+    if not pages:
+        pages = await read_product(demo, progress)
+        await _cache_screens(session, org_id, demo, pages)
+        await session.commit()  # kept even if writing the profile has to wait for the AI
     if progress:
         await progress(f"Writing the {demo.product} profile from {len(pages)} screens…")
     prof = await write_profile(session, demo, pages)

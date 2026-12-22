@@ -16,6 +16,7 @@ Passwords and workspace codes are write-only: the API only ever says whether one
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime, timedelta
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -96,13 +97,48 @@ async def _profile(ctx: Context, name: str) -> dict | None:
     return None
 
 
+def _job_error(text: str | None) -> str | None:
+    if not text:
+        return None
+    t = text.split(": ", 1)[1] if text.split(": ", 1)[0].endswith(("Error", "Failed", "Timeout")) else text
+    return t[:600]
+
+
+async def _job_state(ctx: Context, name: str) -> dict | None:
+    """What the analysis is really doing: its latest background task (queued, running, waiting to retry, failed)."""
+    from app.models import Job
+
+    job = await ctx.session.scalar(select(Job).where(Job.kind == "products.analyse",
+                                                      Job.dedupe_key == f"product:{products.key(name)}")
+                                   .order_by(Job.created_at.desc()).limit(1))
+    if job is None:
+        return None
+    now = datetime.now(UTC)
+    out = {"id": str(job.id), "status": job.status, "progress": job.progress, "attempts": job.attempts,
+           "run_after": job.run_after.isoformat() if job.run_after else None, "error": _job_error(job.error)}
+    if job.status == "queued" and job.run_after and job.run_after > now + timedelta(seconds=30):
+        out["status"] = "waiting"  # retrying later (the AI was busy, or the last try failed)
+    return out
+
+
 async def _out(ctx: Context, b: BrandProfile, d: media_policy.Demo) -> dict:
-    st = products.settings_of(b)["state"].get(products.key(d.product)) or {}
+    st = dict(products.settings_of(b)["state"].get(products.key(d.product)) or {})
+    job = await _job_state(ctx, d.product)
+    if job is not None and st.get("status") in ("queued", "running", "waiting", None, "new"):
+        # the saved state only says an analysis was started: the task itself says how it is going
+        if job["status"] == "failed":
+            st.update(status="error", error=job["error"] or "The analysis stopped.")
+        elif job["status"] == "done":
+            st.setdefault("status", "ready")
+        elif job["status"] in ("queued", "running", "waiting"):
+            st["status"] = job["status"]
+            st["progress"] = job["progress"] or (job["error"] if job["status"] == "waiting" else None)
     ideas = await products.product_ideas(ctx.session, d.product)
     items = await demos.assets(ctx.session, d)
     return {
         **d.public(),
         "status": st.get("status") or "new", "error": st.get("error"), "analysed_at": st.get("analysed_at"),
+        "progress": st.get("progress"), "retry_at": job["run_after"] if job and job["status"] == "waiting" else None,
         "screens_read": st.get("screens") or 0, "pages": st.get("pages") or [],
         "profile": await _profile(ctx, d.product),
         "ideas": [{"id": str(o.id), "title": o.title, "angle": o.angle, "status": o.status,
@@ -156,8 +192,11 @@ def _apply(body: ProductIn, prev: media_policy.Demo | None) -> media_policy.Demo
 async def _queue_analysis(ctx: Context, name: str):
     b = await _brand(ctx)
     products.set_state(b, name, status="queued", error=None)
-    return await enqueue(ctx.session, "products.analyse", ctx.org_id, {"product": name},
-                         dedupe_key=f"product:{products.key(name)}", created_by=ctx.user.id)
+    job = await enqueue(ctx.session, "products.analyse", ctx.org_id, {"product": name},
+                        dedupe_key=f"product:{products.key(name)}", created_by=ctx.user.id)
+    if job.status == "queued" and job.run_after and job.run_after > datetime.now(UTC):
+        job.run_after = datetime.now(UTC)  # "Analyse" again: a task waiting to retry runs now
+    return job
 
 
 @router.post("", status_code=201)
@@ -205,10 +244,12 @@ async def import_from_sanchalan(body: ImportIn, ctx: Context = Depends(require("
         notes = str(it.get("summary") or it.get("tagline") or "")[:2000]
         kws = [str(k).strip()[:60] for k in (it.get("tech_stack") or []) if str(k).strip()][:12]
         existing = _find(pol, name)
-        demo = media_policy.Demo(
-            product=name, keywords=kws, urls=urls,
-            asset_ids=existing.asset_ids if existing else [],
-            login_url="", username="", secret="", explore=True, notes=notes)
+        demo = media_policy.Demo(  # an existing product keeps its demo sign-in, keywords and notes it already has
+            product=existing.product if existing else name, keywords=(existing.keywords if existing and existing.keywords else kws),
+            urls=urls, asset_ids=existing.asset_ids if existing else [],
+            login_url=existing.login_url if existing else "", username=existing.username if existing else "",
+            secret=existing.secret if existing else "", explore=existing.explore if existing else True,
+            notes=(existing.notes if existing and existing.notes else notes))
         if existing:
             pol.demos = [demo if products.key(d.product) == products.key(name) else d for d in pol.demos]
             updated += 1

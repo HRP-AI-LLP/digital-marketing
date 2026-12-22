@@ -37,8 +37,13 @@ async def analyse(ctx: JobContext) -> dict:
         raise PermanentError(str(e)) from None
     except Exception as e:
         await s.rollback()
-        if ai_wait(e):
-            raise  # rate limits only: the job runner tries again once a provider is free
+        if ai_wait(e):  # rate limits only: the job runner tries again once a provider is free (screens are kept)
+            brand = await s.scalar(select(BrandProfile).limit(1))
+            products.set_state(brand, demo.product, status="waiting",
+                               error="Screens read; the free AI providers are busy, so the profile is written as soon "
+                                     "as one is free.")
+            await s.commit()
+            raise
         brand = await s.scalar(select(BrandProfile).limit(1))
         products.set_state(brand, demo.product, status="error", error=str(e)[:600])
         await s.commit()

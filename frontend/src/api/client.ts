@@ -77,14 +77,20 @@ export class ApiError extends Error {
 async function parseError(res: Response): Promise<ApiError> {
   let msg = `Request failed (${res.status}).`;
   try {
-    const body = await res.json();
+    const body = await res.clone().json();
     if (typeof body.detail === "string") msg = body.detail;
     else if (Array.isArray(body.detail) && body.detail[0]?.msg) {
       const d = body.detail[0];
       const field = d.loc?.[d.loc.length - 1];
       msg = field ? `${String(field).replace(/_/g, " ")}: ${d.msg}` : d.msg;
     }
-  } catch { /* not JSON */ }
+  } catch {
+    // not JSON: a proxy's or gateway's own page. Show its words (tags stripped) so the reason isn't lost.
+    try {
+      const text = (await res.clone().text()).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+      if (text) msg = `Request failed (${res.status}): ${text.slice(0, 200)}`;
+    } catch { /* no body */ }
+  }
   return new ApiError(res.status, msg);
 }
 

@@ -311,3 +311,48 @@ async def test_replies_know_the_product_they_are_about(client, monkeypatch):
         await suggest.suggest_replies(s, it3, [], "Wishing everyone a great year.")
         assert "about our product" not in prompts[-1] and it3.raw["products"] == []
         await s.rollback()
+
+
+async def test_analysis_status_follows_the_task_and_a_retry_reuses_the_screens(client, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    o = await new_org(client)
+    r = await client.post("/products", headers=o["h"], json={"product": "Gamma", "urls": ["https://gamma.example/"]})
+    assert r.status_code == 201, r.text
+    job_id = r.json()["job_id"]
+    async with platform_session() as s:
+        job = await s.get(Job, uuid.UUID(str(job_id)))
+        job.run_after = datetime.now(UTC) + timedelta(minutes=20)
+        job.progress = "Waiting for the AI providers' rate limits (again at 12:40 UTC)"
+        await s.commit()
+    p = (await client.get("/products", headers=o["h"])).json()["products"][0]
+    assert p["status"] == "waiting" and "rate limits" in p["progress"] and p["retry_at"]
+    # Analyse again: the waiting task runs now (no second task)
+    r = await client.post("/products/Gamma/analyse", headers=o["h"])
+    assert r.json()["job_id"] == job_id
+    async with platform_session() as s:
+        assert (await s.get(Job, uuid.UUID(str(job_id)))).run_after <= datetime.now(UTC)
+        job = await s.get(Job, uuid.UUID(str(job_id)))
+        job.status, job.error = "failed", "ProductError: Couldn't open any screen of Gamma."
+        await s.commit()
+    p = (await client.get("/products", headers=o["h"])).json()["products"][0]
+    assert p["status"] == "error" and p["error"] == "Couldn't open any screen of Gamma."
+
+    # screens read once are reused by a retry within a day
+    reads = []
+
+    async def fake_read(demo, progress=None):
+        reads.append(demo.product)
+        return [{"url": "https://gamma.example/", "title": "Gamma", "headings": ["Plans"], "text": "Gamma plans"}]
+
+    async def fake_profile(session, demo, pages):
+        return products.normalize(PROFILE, demo.product)
+    monkeypatch.setattr(products, "read_product", fake_read)
+    monkeypatch.setattr(products, "write_profile", fake_profile)
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        d = (await media_policy.get(s)).demos[0]
+        await products.analyse(s, uuid.UUID(str(o["id"])), d)
+        await products.analyse(s, uuid.UUID(str(o["id"])), d)
+        await s.rollback()
+    assert reads == ["Gamma"]

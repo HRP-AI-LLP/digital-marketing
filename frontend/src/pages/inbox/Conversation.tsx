@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Archive, ArchiveRestore, ArrowLeft, ExternalLink, Flag, Heart, Mail, Send, Sparkles,
+  Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronRight, ExternalLink, Flag, Heart, Mail, Send, Sparkles,
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useAuth } from "../../auth/AuthContext";
@@ -84,9 +84,17 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
     onSuccess: (d) => { setText(""); setNotice("Reply sent."); refresh(d); },
     onError: () => qc.invalidateQueries({ queryKey: ["inbox-item", id] }),
   });
+  // Suggested replies can be folded away so the conversation has room; the choice is remembered in this browser.
+  const [showSuggestions, setShowSuggestions] = useState(() => {
+    try { return localStorage.getItem("inbox-suggestions") !== "hidden"; } catch { return true; }
+  });
+  const toggleSuggestions = (v: boolean) => {
+    setShowSuggestions(v);
+    try { localStorage.setItem("inbox-suggestions", v ? "shown" : "hidden"); } catch { /* private mode */ }
+  };
   const suggest = useMutation({
     mutationFn: () => api<{ suggestions: string[]; products: { product: string; why: string }[] }>(`/inbox/items/${id}/suggest`, { method: "POST" }),
-    onSuccess: (r) => qc.setQueryData<Detail>(["inbox-item", id], (d) => d && { ...d, item: { ...d.item, ai_suggestions: r.suggestions, products: r.products } }),
+    onSuccess: (r) => { setShowSuggestions(true); qc.setQueryData<Detail>(["inbox-item", id], (d) => d && { ...d, item: { ...d.item, ai_suggestions: r.suggestions, products: r.products } }); },
   });
   const insertSaved = (snippet: string, note: string | null) => {
     const el = document.getElementById("inbox-reply") as HTMLTextAreaElement | null;
@@ -236,19 +244,27 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
             )}
             {it.ai_suggestions.length > 0 && (
               <div className="mb-3">
-                <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted"><Sparkles size={13} className="text-secondary-600" /> Suggested replies — pick one to edit
+                <button type="button" onClick={() => toggleSuggestions(!showSuggestions)} aria-expanded={showSuggestions}
+                  className="mb-1.5 flex w-full items-center gap-1.5 text-left text-xs font-medium text-muted hover:text-ink">
+                  {showSuggestions ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <Sparkles size={13} className="text-secondary-600" />
+                  {showSuggestions ? "Suggested replies — pick one to edit" : `${it.ai_suggestions.length} suggested replies (show)`}
                   {(it.products ?? []).map((p) => (
                     <span key={p.product} title={`Written with everything known about ${p.product} (${p.why})`}
                       className="ml-1 rounded-full bg-primary-50 px-2 py-0.5 text-[11px] font-medium text-primary-800 ring-1 ring-primary-100">About {p.product}</span>
-                  ))}</div>
-                <div className="flex flex-col gap-1.5">
-                  {it.ai_suggestions.map((s, i) => (
-                    <button key={i} type="button" onClick={() => { setText(s); document.getElementById("inbox-reply")?.focus(); }}
-                      className="rounded-lg border border-secondary-200 bg-accent-tint/60 px-3 py-2 text-left text-sm text-slate-700 hover:border-secondary-400 hover:bg-accent-tint">
-                      {s}
-                    </button>
                   ))}
-                </div>
+                  <span className="ml-auto text-[11px] font-normal">{showSuggestions ? "Hide" : "Show"}</span>
+                </button>
+                {showSuggestions && (
+                  <div className="flex max-h-60 flex-col gap-1.5 overflow-y-auto pr-1">
+                    {it.ai_suggestions.map((s, i) => (
+                      <button key={i} type="button" onClick={() => { setText(s); document.getElementById("inbox-reply")?.focus({ preventScroll: true }); }}
+                        className="rounded-lg border border-secondary-200 bg-accent-tint/60 px-3 py-2 text-left text-sm text-slate-700 hover:border-secondary-400 hover:bg-accent-tint">
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             {reply.error && <div className="mb-2"><Alert>{(reply.error as Error).message}</Alert></div>}

@@ -356,6 +356,24 @@ async def sync_org(session: AsyncSession) -> int:
     return n
 
 
+def explain_list_error(e: BaseException) -> str:
+    """The provider's own reason, in words people can act on."""
+    msg = str(e) or type(e).__name__
+    code = msg.split(":", 1)[0].strip()
+    if code in ("401", "403"):
+        return (f"The provider didn't accept this API key ({msg}). Check that the whole key was pasted, that it "
+                "hasn't been revoked, and (for paid providers) that billing is set up.")
+    if code == "404":
+        return f"The address doesn't list models ({msg}). Check the Address (base URL)."
+    if code == "429":
+        return f"The provider is rate-limiting this key right now ({msg}). Try again in a minute."
+    if isinstance(e, httpx.TimeoutException):
+        return "The provider didn't answer in time. Try again, or check the Address (base URL)."
+    if isinstance(e, httpx.HTTPError):
+        return f"Couldn't reach the provider ({type(e).__name__}). Check the Address (base URL)."
+    return f"Couldn't list models: {msg}"
+
+
 async def discover_unsaved(provider: str, base_url: str | None, secrets: dict, settings: dict | None = None) -> Discovered:
     """For the Add form: list models before the integration is saved."""
     from app.core.crypto import encrypt_json

@@ -158,6 +158,20 @@ WORKSPACE_WORDS = ("workspace", "organisation", "organization", "org", "company"
 MARK = "data-dm-field"
 
 
+async def goto(page, url: str) -> None:
+    """Open a page and let it settle. Apps that keep a connection open (live updates, polling) never go fully quiet, so
+    "networkidle" is only waited for a few seconds instead of up to 45 s per page."""
+    await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+    await settle(page)
+
+
+async def settle(page, ms: int = 6000) -> None:
+    try:
+        await page.wait_for_load_state("networkidle", timeout=ms)
+    except Exception:  # noqa: BLE001, S110 - still busy: carry on with what's on screen
+        pass
+
+
 async def _mark_workspace_field(page) -> bool:
     """Find the workspace-code box (by its name, id, placeholder or label) and mark it, so the username box isn't it."""
     return bool(await page.evaluate("""([words, mark]) => {
@@ -185,7 +199,7 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
     """Sign in with the demo account; returns the page the app lands on. One-page and step-by-step sign-ins work
     (workspace code, then username, then password, in any of those steps); codes sent by SMS/email and CAPTCHAs
     don't. A workspace / organisation code is typed into its own box when the product has one."""
-    await page.goto(demo.login_url, wait_until="networkidle", timeout=45_000)
+    await goto(page, demo.login_url)
     await page.wait_for_timeout(800)
     await _dismiss_banners(page)
     workspace = demo.workspace
@@ -194,10 +208,7 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
         await ws.fill(workspace)
         if not await page.locator(PASSWORD_FIELD).count() and not await page.locator(_not_ws(USER_FIELD)).count():
             await ws.press("Enter")  # a workspace-first step (then the sign-in page of that workspace)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=20_000)
-            except Exception:  # noqa: BLE001, S110
-                pass
+            await settle(page, 10_000)
             await page.wait_for_timeout(1200)
             if workspace and await _mark_workspace_field(page):
                 await page.locator(f"[{MARK}=ws]").first.fill(workspace)
@@ -214,10 +225,7 @@ async def _sign_in(page, demo: media_policy.Demo) -> str:
             raise DemoError(f"{demo.product}: the sign-in page didn't ask for a password after the username.") from None
     await pw.fill(demo.password)
     await pw.press("Enter")
-    try:
-        await page.wait_for_load_state("networkidle", timeout=30_000)
-    except Exception:  # noqa: BLE001, S110 - some apps keep a connection open
-        pass
+    await settle(page, 15_000)
     await page.wait_for_timeout(2000)
     if await page.locator(PASSWORD_FIELD).count():
         hint = " and the workspace code" if workspace else ""
@@ -261,7 +269,7 @@ async def _capture_page(page, url: str, w: int, h: int, work: Path) -> tuple[lis
     frames = work / "frames"
     frames.mkdir(exist_ok=True)
     if page.url != url:
-        await page.goto(url, wait_until="networkidle", timeout=45_000)
+        await goto(page, url)
     await page.wait_for_timeout(1200)
     await _dismiss_banners(page)
     height = await page.evaluate("() => document.documentElement.scrollHeight")
