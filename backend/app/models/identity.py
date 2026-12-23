@@ -137,7 +137,7 @@ class RefreshToken(IdMixin, Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Carried over when the token is rotated, so a device's session shows when it first signed in.
     signed_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    ip_address: Mapped[str | None] = mapped_column(String(64))
+    ip_address: Mapped[str | None] = mapped_column(Text)  # encrypted (field_crypto)
     # "signed_out": ended on purpose (sign out other devices, password change); reusing it is not a theft signal.
     revoked_reason: Mapped[str | None] = mapped_column(String(20))
 
@@ -157,5 +157,5 @@ class AuditLog(IdMixin, Base):
     entity_id: Mapped[str | None] = mapped_column(String(80))
     summary: Mapped[str | None] = mapped_column(Text)
     details: Mapped[dict | None] = mapped_column(JSON)
-    ip_address: Mapped[str | None] = mapped_column(String(64))
+    ip_address: Mapped[str | None] = mapped_column(Text)  # encrypted (field_crypto)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

@@ -3,6 +3,7 @@
   python -m app.cli grants                  give the runtime role (dm_app) access to every table (after migrations)
   python -m app.cli app-role <password>     create or update the dm_app login role (first setup of a database)
   python -m app.cli ensure-app-role         same, with the user and password in DATABASE_URL (the deploy runs it)
+  python -m app.cli reencrypt               re-seal every encrypted value with the current key (AES-256-GCM); encrypts older private data
   python -m app.cli check                   print what the database holds (organizations, accounts, posts)
   python -m app.cli set-secret <name>       replace one Secret Manager value (hidden prompt), e.g. dm-uat-r2-secret-access-key
   python -m app.cli set-password <email>    new sign-in password for one user in a cloud database (hidden prompts)
@@ -118,6 +119,11 @@ def main(argv: list[str]) -> None:
         from app.services import scheduler
 
         print(f"{asyncio.run(scheduler.realign_to_daily())} posts moved to the daily run time")
+    elif cmd == "reencrypt":  # after a key change: every encrypted value with the current key (AES-256-GCM)
+        from app.core import rekey
+
+        for k, v in asyncio.run(rekey.run()).items():
+            print(f"{k}: {v}")
     elif cmd == "check":
         asyncio.run(check())
     elif cmd == "set-secret" and len(argv) == 2:

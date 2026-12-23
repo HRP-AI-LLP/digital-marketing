@@ -2,9 +2,9 @@
 // marketed by the daily run. "Find on my website" lists them from your site's pages (your own entries are never
 // overwritten); "Analyse" writes a profile (who it's for, problems, what's included, how it works, outcomes) and post
 // ideas; a share of the posts the daily run plans then takes an offering idea. "Write posts now" drafts straight away.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Briefcase, Globe, Lightbulb, Pencil, Plus, RefreshCw, ScanSearch, Trash2, Wand2, X } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
@@ -23,6 +23,13 @@ type Offering = {
   status: "new" | "queued" | "running" | "waiting" | "ready" | "error"; error: string | null; progress: string | null;
   retry_at: string | null; analysed_at: string | null; pages_read: number; profile: Profile | null; ideas: Idea[];
 };
+/** A card in the grid (GET /offerings?limit=…): the full profile and ideas come from GET /offerings/{name}. */
+type Lite = Omit<Offering, "profile" | "ideas"> & { tagline: string; has_profile: boolean; ideas_planned: number; ideas_used: number };
+type Page = {
+  share: number; products_share: number; categories: { id: string; label: string }[];
+  discovery: List["discovery"]; total: number; matched: number; analysed: number; busy: boolean;
+  counts: Record<string, number>; groups: { name: string; count: number }[]; items: Lite[]; next_offset: number | null;
+};
 type List = {
   share: number; products_share: number; categories: { id: string; label: string }[];
   discovery: { at?: string; found?: number; added?: number; pages?: number; batches?: number; skipped?: number; error?: string | null; running?: boolean; progress?: string | null };
@@ -30,11 +37,12 @@ type List = {
 };
 
 const KEY = ["offerings"];
-const busy = (o: Offering) => o.status === "queued" || o.status === "running" || o.status === "waiting";
+const PAGE = 24;
+const busy = (o: { status: string }) => o.status === "queued" || o.status === "running" || o.status === "waiting";
 const enc = (s: string) => encodeURIComponent(s);
 
 // ------------------------------------------------------------------ add / edit
-function OfferingForm({ initial, categories, onClose }: { initial?: Offering; categories: List["categories"]; onClose: () => void }) {
+function OfferingForm({ initial, categories, onClose }: { initial?: Lite | Offering; categories: List["categories"]; onClose: () => void }) {
   const qc = useQueryClient();
   const [f, setF] = useState({
     name: initial?.name ?? "", category: initial?.category ?? "service", summary: initial?.summary ?? "",
@@ -146,22 +154,22 @@ function ListBlock({ title, items }: { title: string; items: string[] }) {
   return <div><div className="font-medium">{title}</div><ul className="list-disc pl-5 text-muted">{items.map((x) => <li key={x}>{x}</li>)}</ul></div>;
 }
 
-function OfferingCard({ o, canEdit, onEdit }: { o: Offering; canEdit: boolean; onEdit: () => void }) {
+function OfferingCard({ o, canEdit, onEdit, onRemoved }: { o: Offering; canEdit: boolean; onEdit: () => void; onRemoved?: () => void }) {
   const qc = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const [writing, setWriting] = useState<Idea | null>(null);
-  const [showIdeas, setShowIdeas] = useState(false);
+  const [showIdeas, setShowIdeas] = useState(true);
   const refresh = () => qc.invalidateQueries({ queryKey: KEY });
   const analyse = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}/analyse`, { method: "POST" }), onSuccess: refresh });
   const more = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}/ideas`, { method: "POST" }), onSuccess: () => setTimeout(refresh, 8000) });
-  const remove = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}`, { method: "DELETE" }), onSuccess: refresh });
+  const remove = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}`, { method: "DELETE" }), onSuccess: () => { refresh(); onRemoved?.(); } });
   const drop = useMutation({ mutationFn: (id: string) => api(`/offerings/ideas/${id}`, { method: "DELETE" }), onSuccess: refresh });
   const p = o.profile;
   const planned = o.ideas.filter((i) => i.status === "new");
   const used = o.ideas.filter((i) => i.status === "used");
   const err = analyse.error || more.error || remove.error;
   return (
-    <Card>
+    <div>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -249,8 +257,84 @@ function OfferingCard({ o, canEdit, onEdit }: { o: Offering; canEdit: boolean; o
         </div>
       )}
       {writing && <WriteNow o={o} idea={writing} onClose={() => setWriting(null)} />}
-    </Card>
+    </div>
   );
+}
+
+// ------------------------------------------------------------------ the grid: compact cards, the detail pops out
+function StatusBadge({ o }: { o: { status: string } }) {
+  return o.status === "waiting" ? <Badge>Waiting to retry</Badge> : o.status === "queued" ? <Badge tone="brand">Starting…</Badge>
+    : busy(o) ? <Badge tone="brand">Analysing…</Badge> : o.status === "ready" ? <Badge tone="brand">Analysed</Badge>
+    : o.status === "error" ? <Badge tone="danger">Couldn't analyse</Badge> : <Badge>Not analysed yet</Badge>;
+}
+
+function OfferingTile({ o, canEdit, onOpen, onEdit }: { o: Lite; canEdit: boolean; onOpen: () => void; onEdit: () => void }) {
+  const qc = useQueryClient();
+  const refresh = () => qc.invalidateQueries({ queryKey: KEY });
+  const analyse = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}/analyse`, { method: "POST" }), onSuccess: refresh });
+  const remove = useMutation({ mutationFn: () => api(`/offerings/${enc(o.name)}`, { method: "DELETE" }), onSuccess: refresh });
+  const err = analyse.error || remove.error;
+  const stop = (fn: () => void) => (e: React.MouseEvent) => { e.stopPropagation(); fn(); };
+  return (
+    <div role="button" tabIndex={0} onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }}
+      className="flex h-full cursor-pointer flex-col rounded-xl border border-line bg-surface p-4 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-primary-300 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-primary-400">
+      <div className="mb-2 flex flex-wrap items-center gap-1.5">
+        <Badge tone="accent">{o.category_label}</Badge>
+        <StatusBadge o={o} />
+        {!o.enabled && <Badge>Not marketed</Badge>}
+      </div>
+      <h3 className="line-clamp-2 font-semibold leading-snug">{o.name}</h3>
+      {o.group && <p className="mt-0.5 truncate text-xs text-muted">{o.group}</p>}
+      <p className="mt-2 line-clamp-3 flex-1 text-sm text-muted">{o.tagline || o.summary || "No summary yet."}</p>
+      {o.status === "error" && o.error && <p className="mt-2 line-clamp-2 text-xs text-danger">{o.error}</p>}
+      {busy(o) && <p className="mt-2 line-clamp-2 text-xs text-muted">{o.progress || (o.status === "queued" ? "Waiting for the background worker…" : "Reading its pages…")}</p>}
+      {err && <p className="mt-2 text-xs text-danger">{(err as Error).message}</p>}
+      <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-3">
+        <span className="flex items-center gap-1 text-xs text-muted" title="Post ideas waiting for the daily run · used">
+          <Lightbulb size={13} /> {o.ideas_planned} · {o.ideas_used} used
+          {o.origin === "website" && <Globe size={12} className="ml-1" aria-label="From your website" />}
+        </span>
+        {canEdit && (
+          <div className="flex gap-0.5">
+            <Button variant="ghost" className="px-2" title={o.status === "waiting" ? "Try now" : o.analysed_at ? "Analyse again" : "Analyse"}
+              disabled={(busy(o) && o.status !== "waiting") || analyse.isPending} onClick={stop(() => analyse.mutate())}><ScanSearch size={16} /></Button>
+            <Button variant="ghost" className="px-2" title="Edit" onClick={stop(onEdit)}><Pencil size={16} /></Button>
+            <Button variant="ghost" className="px-2" title="Remove" onClick={stop(() => {
+              if (confirm(`Remove ${o.name}? Its planned post ideas and its profile go too; published posts stay. "Find on my website" won't add it back.`)) remove.mutate();
+            })}><Trash2 size={16} /></Button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function OfferingDetail({ name, canEdit, onClose, onEdit }: { name: string; canEdit: boolean; onClose: () => void; onEdit: (o: Offering) => void }) {
+  const q = useQuery({
+    queryKey: [...KEY, "one", name], queryFn: () => api<Offering>(`/offerings/${enc(name)}`),
+    refetchInterval: (query) => ((query.state.data as Offering | undefined) && busy(query.state.data as Offering) ? 5000 : false),
+  });
+  return (
+    <Modal title={name} onClose={onClose} wide>
+      {q.isLoading ? <Spinner /> : q.error ? <Alert>{(q.error as Error).message}</Alert>
+        : q.data && <OfferingCard o={q.data} canEdit={canEdit} onEdit={() => onEdit(q.data!)} onRemoved={onClose} />}
+    </Modal>
+  );
+}
+
+/** Calls onVisible when the element scrolls into view (loads the next page of cards). */
+function LoadMore({ onVisible, loading }: { onVisible: () => void; loading: boolean }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const cb = useRef(onVisible);
+  cb.current = onVisible;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) cb.current(); }, { rootMargin: "600px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return <div ref={ref} className="py-6 text-center text-sm text-muted">{loading ? "Loading more…" : ""}</div>;
 }
 
 // ------------------------------------------------------------------ page
@@ -258,32 +342,41 @@ export default function Offerings() {
   const { can } = useAuth();
   const canEdit = can("content.create");
   const qc = useQueryClient();
-  const q = useQuery({
-    queryKey: KEY, queryFn: () => api<List>("/offerings"),
-    refetchInterval: (query) => {
-      const d = query.state.data as List | undefined;
-      return d && (d.discovery.running || d.offerings.some(busy)) ? 5000 : false;
-    },
-  });
-  const [editing, setEditing] = useState<Offering | "new" | null>(null);
+  const [editing, setEditing] = useState<Lite | Offering | "new" | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
   const [share, setShare] = useState(30);
   const [filter, setFilter] = useState("all");
   const [group, setGroup] = useState("");
   const [search, setSearch] = useState("");
-  const [shown, setShown] = useState(25);
-  useEffect(() => setShown(25), [filter, group, search]);
-  useEffect(() => { if (q.data) setShare(q.data.share); }, [q.data]);
-  const room = 100 - (q.data?.products_share ?? 0);
+  const [words, setWords] = useState("");
+  useEffect(() => { const t = setTimeout(() => setWords(search.trim()), 300); return () => clearTimeout(t); }, [search]);
+  const q = useInfiniteQuery({
+    queryKey: [...KEY, "grid", filter, group, words],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => {
+      const p = new URLSearchParams({ limit: String(PAGE), offset: String(pageParam) });
+      if (filter !== "all") p.set("category", filter);
+      if (group) p.set("group", group);
+      if (words) p.set("q", words);
+      return api<Page>(`/offerings?${p}`);
+    },
+    getNextPageParam: (last) => last.next_offset ?? undefined,
+    refetchInterval: (query) => {
+      const pages = (query.state.data?.pages ?? []) as Page[];
+      return pages.some((pg) => pg.discovery.running || pg.busy) ? 5000 : false;
+    },
+  });
+  const first = q.data?.pages[0];
+  const cards = (q.data?.pages ?? []).flatMap((pg) => pg.items);
+  useEffect(() => { if (first) setShare(first.share); }, [first?.share]); // eslint-disable-line react-hooks/exhaustive-deps
+  const room = 100 - (first?.products_share ?? 0);
   const saveShare = useMutation({
     mutationFn: (v: number) => api("/offerings/settings", { method: "PUT", json: { share: v } }),
     onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
   });
   const discover = useMutation({ mutationFn: () => api("/offerings/discover", { method: "POST" }), onSuccess: () => qc.invalidateQueries({ queryKey: KEY }) });
-  const d = q.data;
-  const groups = [...new Set((d?.offerings ?? []).map((o) => o.group).filter(Boolean))].sort();
-  const words = search.trim().toLowerCase();
-  const list = (d?.offerings ?? []).filter((o) => (filter === "all" || o.category === filter) && (!group || o.group === group)
-    && (!words || `${o.name} ${o.summary} ${o.group} ${o.keywords.join(" ")}`.toLowerCase().includes(words)));
+  const d = first;
+  const filtered = filter !== "all" || !!group || !!words;
   return (
     <div className="space-y-6">
       <PageHeader title="My Offerings"
@@ -303,7 +396,7 @@ export default function Offerings() {
           {!d.discovery.running && !d.discovery.error && d.discovery.at && (
             <p className="text-xs text-muted">Last read your website {formatDate(d.discovery.at)}: {d.discovery.pages ?? 0} pages, {d.discovery.found ?? 0} offerings found, {d.discovery.added ?? 0} new.{d.discovery.skipped ? ` ${d.discovery.skipped} small part${d.discovery.skipped === 1 ? "" : "s"} of the site couldn't be read by the AI; press Find on my website again to retry ${d.discovery.skipped === 1 ? "it" : "them"}.` : ""}</p>
           )}
-          {d.offerings.length > 0 && (
+          {d.total > 0 && (
             <Card>
               <div className="flex flex-wrap items-center gap-4">
                 <div className="min-w-0 flex-1">
@@ -318,43 +411,47 @@ export default function Offerings() {
               </div>
             </Card>
           )}
-          {d.offerings.length > 1 && (
+          {d.total > 1 && (
             <div className="flex flex-wrap gap-1.5">
-              {[{ id: "all", label: "All" }, ...d.categories.filter((c) => d.offerings.some((o) => o.category === c.id))].map((c) => (
+              {[{ id: "all", label: "All" }, ...d.categories.filter((c) => d.counts[c.id])].map((c) => (
                 <button key={c.id} type="button" onClick={() => setFilter(c.id)}
                   className={`rounded-full border px-3 py-1 text-xs ${filter === c.id ? "border-primary-500 bg-primary-50 font-semibold text-primary-800" : "border-line text-muted hover:text-ink"}`}>
-                  {c.label}{c.id !== "all" && ` · ${d.offerings.filter((o) => o.category === c.id).length}`}
+                  {c.label}{c.id !== "all" && ` · ${d.counts[c.id]}`}
                 </button>
               ))}
             </div>
           )}
-          {d.offerings.length > 8 && (
+          {d.total > 8 && (
             <div className="flex flex-wrap items-center gap-2">
               <Input className="max-w-xs" placeholder="Search offerings" value={search} onChange={(e) => setSearch(e.target.value)} />
-              {groups.length > 0 && (
+              {d.groups.length > 0 && (
                 <select value={group} onChange={(e) => setGroup(e.target.value)} className="h-10 rounded-lg border border-line bg-surface px-2 text-sm">
-                  <option value="">Every section ({groups.length})</option>
-                  {groups.map((g) => <option key={g} value={g}>{g} · {d.offerings.filter((o) => o.group === g).length}</option>)}
+                  <option value="">Every section ({d.groups.length})</option>
+                  {d.groups.map((g) => <option key={g.name} value={g.name}>{g.name} · {g.count}</option>)}
                 </select>
               )}
-              <span className="text-xs text-muted">{list.length} of {d.offerings.length} · {d.offerings.filter((o) => o.status === "ready").length} analysed</span>
+              <span className="text-xs text-muted">{d.matched} of {d.total} · {d.analysed} analysed</span>
             </div>
           )}
-          {d.offerings.length === 0 ? (
+          {d.total === 0 ? (
             <EmptyState title="Find your offerings"
               body="Press Find on my website: the studio reads your website and lists your consultancy, services, custom solutions and AI solutions, then learns each one. Or add one by hand."
               action={canEdit && <Button onClick={() => discover.mutate()} disabled={discover.isPending}><Briefcase size={16} /> Find on my website</Button>} />
+          ) : cards.length === 0 && filtered ? (
+            <EmptyState title="No offerings match" body="Try another word, section or category." />
           ) : (
             <>
-              {list.slice(0, shown).map((o) => <OfferingCard key={o.name} o={o} canEdit={canEdit} onEdit={() => setEditing(o)} />)}
-              {list.length > shown && (
-                <div className="text-center"><Button variant="secondary" onClick={() => setShown(shown + 25)}>Show 25 more ({list.length - shown} left)</Button></div>
-              )}
+              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                {cards.map((o) => <OfferingTile key={o.name} o={o} canEdit={canEdit} onOpen={() => setOpened(o.name)} onEdit={() => setEditing(o)} />)}
+              </div>
+              {q.hasNextPage && <LoadMore loading={q.isFetchingNextPage} onVisible={() => { if (!q.isFetchingNextPage) q.fetchNextPage(); }} />}
             </>
           )}
         </>
       )}
-      {editing && d && <OfferingForm initial={editing === "new" ? undefined : editing} categories={d.categories} onClose={() => setEditing(null)} />}
+      {opened && <OfferingDetail name={opened} canEdit={canEdit} onClose={() => setOpened(null)} onEdit={(o) => setEditing(o)} />}
+      {editing && d && <OfferingForm initial={editing === "new" ? undefined : editing} categories={d.categories}
+        onClose={() => { if (editing !== "new" && opened === editing.name) setOpened(null); setEditing(null); }} />}
     </div>
   );
 }

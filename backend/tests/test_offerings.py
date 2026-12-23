@@ -344,3 +344,25 @@ async def test_a_broken_ai_answer_doesnt_lose_the_run(client, monkeypatch):
         st = offerings.settings_of(await offerings.brand_of(s))
         assert {x.name for x in st["items"]} >= {"Fraud Detection", "Credit Scoring", "Triage Assistant", "Shelf Vision"}
         assert st["discovery"]["added"] == 4 and "done" not in st["discovery"]
+
+
+async def test_grid_pages_and_detail(client, monkeypatch):
+    """The grid loads offerings a page at a time (filtered on the server); a card's detail comes on its own."""
+    o = await new_org(client)
+    for i in range(30):
+        r = await client.post("/offerings", headers=o["h"], json={
+            "name": f"Demo {i:02d}", "category": "ai_solution" if i % 2 else "service", "summary": "x", "group": "AI Studio · Banking" if i < 5 else ""})
+        assert r.status_code == 201, r.text
+    hh = o["h"]
+    p1 = (await client.get("/offerings?limit=24", headers=hh)).json()
+    assert len(p1["items"]) == 24 and p1["next_offset"] == 24 and p1["total"] == 30 and p1["counts"] == {"service": 15, "ai_solution": 15}
+    assert "ideas" not in p1["items"][0] and "ideas_planned" in p1["items"][0]
+    p2 = (await client.get("/offerings?limit=24&offset=24", headers=hh)).json()
+    assert len(p2["items"]) == 6 and p2["next_offset"] is None
+    f = (await client.get("/offerings?limit=24&category=ai_solution&group=AI Studio · Banking", headers=hh)).json()
+    assert f["matched"] == 2 and {x["name"] for x in f["items"]} == {"Demo 01", "Demo 03"}
+    s = (await client.get("/offerings?limit=24&q=demo 07", headers=hh)).json()
+    assert [x["name"] for x in s["items"]] == ["Demo 07"]
+    d = (await client.get("/offerings/Demo 07", headers=hh)).json()
+    assert d["name"] == "Demo 07" and "ideas" in d and "profile" in d
+    assert (await client.get("/offerings/Nope", headers=hh)).status_code == 404

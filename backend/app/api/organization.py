@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, or_, select
 
+from app.core import pii
 from app.core.deps import Context, require
 from app.models import AuditLog, Organization
 from app.schemas import AuditOut, OrganizationOut, OrganizationUpdate, Page
@@ -113,7 +114,8 @@ async def remove_logo(variant: Literal["main", "dark"] = "main", ctx: Context = 
 
 
 _AUDIT_SORT = {"created_at": AuditLog.created_at, "action": AuditLog.action, "actor_email": AuditLog.actor_email,
-               "entity_type": AuditLog.entity_type, "ip_address": AuditLog.ip_address, "summary": AuditLog.summary}
+               "entity_type": AuditLog.entity_type, "summary": AuditLog.summary,
+               "ip_address": AuditLog.created_at}  # IP addresses are stored encrypted: not sortable
 
 
 def _audit_filters(ctx: Context, *, action: str | None, q: str | None, actor: str | None, entity_type: str | None,
@@ -136,7 +138,7 @@ def _audit_filters(ctx: Context, *, action: str | None, q: str | None, actor: st
     if q and q.strip():
         like = f"%{q.strip().replace('%', r'\%').replace('_', r'\_')}%"
         conds.append(or_(AuditLog.summary.ilike(like), AuditLog.action.ilike(like), AuditLog.actor_email.ilike(like),
-                         AuditLog.entity_type.ilike(like), AuditLog.entity_id.ilike(like), AuditLog.ip_address.ilike(like)))
+                         AuditLog.entity_type.ilike(like), AuditLog.entity_id.ilike(like)))
     return conds
 
 
@@ -164,7 +166,9 @@ async def list_audit(
     if sort != "created_at":
         order.append(AuditLog.created_at.desc())
     rows = (await ctx.session.scalars(select(AuditLog).where(*conds).order_by(*order, AuditLog.id).limit(limit).offset(offset))).all()
-    return Page[AuditOut](items=[AuditOut.model_validate(r) for r in rows], total=total)
+    # IP addresses are kept encrypted and shown masked (network part only)
+    items = [AuditOut.model_validate(r).model_copy(update={"ip_address": pii.mask_ip(r.ip_address)}) for r in rows]
+    return Page[AuditOut](items=items, total=total)
 
 
 @router.get("/audit/facets")

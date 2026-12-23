@@ -47,6 +47,13 @@ async def store(
         key = account_key(account.id, it.external_id) if source == "account" and account else listening_key(p, it)
         batch.setdefault(key, it)
 
+    from app.services import privacy
+
+    erased = await privacy.erased_keys(session)
+    if erased:  # people whose data was erased on request (DPDP) aren't collected again
+        batch = {k: v for k, v in batch.items() if not privacy.person_keys(
+            v.platform, handle=v.author_handle, external_id=v.author_external_id, url=v.author_url,
+            name=v.author_name) & erased}
     if source == "listening":
         # Skip our own posts and anything already in the inbox through a connected account.
         batch = {k: v for k, v in batch.items() if not v.is_own}

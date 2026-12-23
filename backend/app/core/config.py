@@ -55,6 +55,7 @@ class Settings(BaseSettings):
 
     secret_key: str = "change-me"
     encryption_key: str = ""  # optional Fernet key; derived from SECRET_KEY when empty
+    encryption_keys_old: str = ""  # earlier ENCRYPTION_KEYs during a rotation (comma separated, read only)
     access_token_minutes: int = 30
     refresh_token_days: int = 30
 

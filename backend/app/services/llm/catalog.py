@@ -220,8 +220,19 @@ CATALOG: list[ProviderSpec] = [
     P("a1111", "image", "Stable Diffusion WebUI / Forge (local)", "a1111", "http://127.0.0.1:7860", key=False, local=True,
       free="Free, runs on this laptop (GPU)"),
     P("comfyui", "image", "ComfyUI (local)", "comfyui", "http://127.0.0.1:8188", key=False, local=True,
-      free="Free, runs on this laptop (GPU)",
-      fields=(("workflow_json", "Workflow (API format) with {{prompt}}, {{width}}, {{height}}, {{seed}} placeholders", False),)),
+      free="Free, runs on your computer's GPU. The cloud studio reaches it through a Cloudflare Tunnel (an https address)",
+      fields=(("workflow_json", "Workflow (API format) with {{prompt}}, {{width}}, {{height}}, {{seed}} placeholders", False),
+              ("access_client_id", "Cloudflare Access client ID (for a tunnel protected by Access)", False),
+              ("access_client_secret", "Cloudflare Access client secret", True)),
+      setup=("In the cloud, 127.0.0.1 is the cloud server itself, not your computer. Publish ComfyUI through a "
+             "Cloudflare Tunnel (Zero Trust → Networks → Tunnels → your tunnel → Public hostname, e.g. "
+             "comfy.hrpai.in → http://127.0.0.1:8188) and put that https address in Address.",
+             "ComfyUI has no sign-in of its own: protect the hostname with a Cloudflare Access application and a "
+             "service token (Access → Service auth), and paste the token's client ID and secret here.",
+             "In ComfyUI, open your workflow, use Workflow → Export (API) and paste the file's contents. Put "
+             "{{prompt}} in the positive prompt text (and {{seed}}, {{width}}, {{height}} if you like).",
+             "Your computer and ComfyUI must be on at the daily run time for images to be made there; otherwise the "
+             "next image provider is used.")),
 
     # ---------------------------------------------------------------- video generation (optional, paid)
     P("replicate_video", "video", "Replicate (video models)", "replicate", "https://api.replicate.com/v1", free="Paid",

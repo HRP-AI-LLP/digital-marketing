@@ -17,7 +17,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 
@@ -86,7 +86,7 @@ def _err(text: str | None) -> str | None:
     return (rest if rest and head.endswith(("Error", "Failed", "Timeout")) else text)[:600]
 
 
-async def _out(ctx: Context, b: BrandProfile, o: offerings.Offering) -> dict:
+async def _out(ctx: Context, b: BrandProfile, o: offerings.Offering, full: bool = True) -> dict:
     st = dict(offerings.settings_of(b)["state"].get(offerings.key(o.name)) or {})
     job = await _latest_job(ctx, "offerings.analyse", f"offering:{offerings.key(o.name)}")
     retry_at = None
@@ -101,11 +101,20 @@ async def _out(ctx: Context, b: BrandProfile, o: offerings.Offering) -> dict:
             st["progress"] = job.progress or (_err(job.error) if waiting else None)
             retry_at = job.run_after.isoformat() if waiting else None
     ideas = await offerings.offering_ideas(ctx.session, o.name)
+    profile = await offerings.profile_of(ctx.session, o.name)
+    if not full:  # a card in the grid: the detail comes from GET /offerings/{name}
+        return {
+            **o.to_dict(), "category_label": offerings.CATEGORIES.get(o.category, "Service"),
+            "status": st.get("status") or "new", "error": st.get("error"), "progress": st.get("progress"),
+            "retry_at": retry_at, "analysed_at": st.get("analysed_at"), "pages_read": st.get("pages") or 0,
+            "tagline": (profile or {}).get("tagline") or "", "has_profile": bool(profile),
+            "ideas_planned": sum(1 for x in ideas if x.status == "new"), "ideas_used": sum(1 for x in ideas if x.status == "used"),
+        }
     return {
         **o.to_dict(), "category_label": offerings.CATEGORIES.get(o.category, "Service"),
         "status": st.get("status") or "new", "error": st.get("error"), "progress": st.get("progress"),
         "retry_at": retry_at, "analysed_at": st.get("analysed_at"), "pages_read": st.get("pages") or 0,
-        "profile": await offerings.profile_of(ctx.session, o.name),
+        "profile": profile,
         "ideas": [{"id": str(x.id), "title": x.title, "angle": x.angle, "status": x.status, "format": (x.data or {}).get("format")}
                   for x in sorted(ideas, key=lambda x: (x.status != "new", int((x.data or {}).get("idx") or 0)))
                   if x.status != "dismissed"],
@@ -113,7 +122,13 @@ async def _out(ctx: Context, b: BrandProfile, o: offerings.Offering) -> dict:
 
 
 @router.get("")
-async def list_offerings(ctx: Context = Depends(require("content.view"))):
+async def list_offerings(
+    ctx: Context = Depends(require("content.view")),
+    limit: int | None = Query(None, ge=1, le=100), offset: int = Query(0, ge=0),
+    category: str = Query("", max_length=40), group: str = Query("", max_length=80), q: str = Query("", max_length=200),
+):
+    """Without `limit`: every offering in full. With it: one page of cards (filtered by category, section and words),
+    for a grid that loads more as you scroll."""
     b = await _brand(ctx)
     st = offerings.settings_of(b)
     disc = dict(st["discovery"])
@@ -123,8 +138,34 @@ async def list_offerings(ctx: Context = Depends(require("content.view"))):
     elif job is not None and job.status == "failed" and not disc.get("error"):
         disc["error"] = _err(job.error)
     out = {"share": st["share"], "products_share": products.settings_of(b)["share"],
-           "categories": [{"id": k, "label": v} for k, v in offerings.CATEGORIES.items()], "discovery": disc,
-           "offerings": [await _out(ctx, b, o) for o in st["items"]]}
+           "categories": [{"id": k, "label": v} for k, v in offerings.CATEGORIES.items()], "discovery": disc}
+    items = st["items"]
+    if limit is None:
+        out["offerings"] = [await _out(ctx, b, o) for o in items]
+    else:
+        words = q.strip().lower().split()
+
+        def hit(o: offerings.Offering) -> bool:
+            hay = f"{o.name} {o.summary} {o.group} {' '.join(o.keywords)}".lower()
+            return ((not category or o.category == category) and (not group or o.group == group)
+                    and all(w in hay for w in words))
+
+        matched = [o for o in items if hit(o)]
+        page = matched[offset:offset + limit]
+        counts: dict[str, int] = {}
+        groups: dict[str, int] = {}
+        for o in items:
+            counts[o.category] = counts.get(o.category, 0) + 1
+            if o.group:
+                groups[o.group] = groups.get(o.group, 0) + 1
+        out.update(
+            total=len(items), matched=len(matched), counts=counts,
+            groups=[{"name": g, "count": n} for g, n in sorted(groups.items())],
+            analysed=sum(1 for s in st["state"].values() if (s or {}).get("status") == "ready"),
+            busy=any((st["state"].get(offerings.key(o.name)) or {}).get("status") in ("queued", "running", "waiting") for o in page),
+            items=[await _out(ctx, b, o, full=False) for o in page],
+            next_offset=offset + limit if offset + limit < len(matched) else None,
+        )
     await ctx.session.commit()
     return out
 
@@ -189,6 +230,18 @@ async def _rename(ctx: Context, b: BrandProfile, old: str, new: str) -> None:
     ent = await offerings._entity(ctx.session, old)
     if ent is not None and ent.source == "offering":
         ent.name = new[:300]
+
+
+@router.get("/{name}")
+async def get_offering(name: str, ctx: Context = Depends(require("content.view"))):
+    """One offering in full (profile and post ideas), for its card's detail view."""
+    b = await _brand(ctx)
+    o = offerings.find(offerings.settings_of(b)["items"], name)
+    if o is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{name} isn't in My Offerings.")
+    out = await _out(ctx, b, o)
+    await ctx.session.commit()
+    return out
 
 
 @router.put("/{name}")

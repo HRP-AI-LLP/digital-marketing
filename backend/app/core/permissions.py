@@ -13,6 +13,7 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("role.view", "Users & roles", "View roles and permissions"),
     ("role.manage", "Users & roles", "Create and edit roles"),
     ("audit.view", "Users & roles", "View the activity log"),
+    ("privacy.manage", "Users & roles", "Handle privacy (DPDP): settings, data requests, breach register"),
     ("intel.view", "Company intelligence", "View company profile, competitors and audits"),
     ("intel.manage", "Company intelligence", "Run crawls and confirm the company profile"),
     ("content.view", "Content", "View posts and the content calendar"),

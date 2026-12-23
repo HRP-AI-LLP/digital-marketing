@@ -237,9 +237,18 @@ async def test_move_helpers():
     with pytest.raises(SystemExit):
         libpq_url("postgresql://u:p@localhost:5432/db")
     # the key handed to the cloud decrypts what the laptop encrypted
-    from cryptography.fernet import Fernet
+    from app.core.config import get_settings
 
-    assert __import__("json").loads(Fernet(encryption_key().encode()).decrypt(crypto.encrypt_json({"a": 1}).encode())) == {"a": 1}
+    tok = crypto.encrypt_json({"a": 1})
+    st = get_settings()
+    key, before = encryption_key(), st.encryption_key
+    st.encryption_key = key
+    crypto.reset_keys()
+    try:
+        assert crypto.decrypt_json(tok) == {"a": 1}
+    finally:
+        st.encryption_key = before
+        crypto.reset_keys()
 
 
 async def test_cloud_watchdog_sees_no_downtime_between_ticks(cloud, monkeypatch):
@@ -475,3 +484,39 @@ async def test_daily_mode_puts_every_post_at_the_run_time(client, cloud):
         assert scheduler.daily_time() is None and scheduler.align_daily(at(9, 0), tz) == at(9, 0)
     finally:
         cloud.wake_mode, cloud.daily_run_time = old
+
+
+async def test_cloud_explains_a_laptop_address_and_sends_access_headers(cloud, monkeypatch):
+    """In the cloud, 127.0.0.1 is the cloud server: ComfyUI on the laptop needs a tunnel. A tunnel protected by
+    Cloudflare Access gets the service-token headers."""
+    import httpx
+
+    from app.core.crypto import encrypt_json
+    from app.models import ProviderConfig
+    from app.services import image_gen
+    from app.services.llm import discovery
+
+    msg = discovery.explain_list_error(httpx.ConnectError("refused"), "http://127.0.0.1:8188")
+    assert "cloud server itself" in msg and "Cloudflare Tunnel" in msg
+    assert discovery.cloud_cant_reach("https://comfy.hrpai.in") is None
+    cfg = ProviderConfig(kind="image", provider="comfyui", name="ComfyUI", base_url="http://127.0.0.1:8188",
+                         secrets_enc=encrypt_json({"workflow_json": '{"1": {"inputs": {"text": "{{prompt}}"}}}'}), settings={})
+    with pytest.raises(image_gen.ImageGenError, match="cloud server itself"):
+        await image_gen._comfyui(cfg, None, "a cat", "", 512, 512, 1)
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(dict(req.headers))
+        node = req.url.path.rsplit("/", 1)[-1]
+        field = "ckpt_name" if node == "CheckpointLoaderSimple" else "unet_name"
+        return httpx.Response(200, json={node: {"input": {"required": {field: [["z_image_turbo_bf16.safetensors"]]}}}})
+
+    real = httpx.AsyncClient
+
+    monkeypatch.setattr(discovery.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    cfg.base_url = "https://comfy.hrpai.in"
+    cfg.secrets_enc = encrypt_json({"access_client_id": "id.access", "access_client_secret": "s3cret"})
+    models = await discovery._comfyui(cfg)
+    assert models == [("z_image_turbo_bf16.safetensors", {"type": "image"})]
+    assert seen[0]["cf-access-client-id"] == "id.access" and seen[0]["cf-access-client-secret"] == "s3cret"

@@ -338,12 +338,22 @@ def comfy_workflow(raw: str, prompt: str, negative: str, width: int, height: int
     return wf
 
 
+def _comfy_reachable(base: str) -> None:
+    from app.services.llm.discovery import cloud_cant_reach
+
+    if why := cloud_cant_reach(base):
+        raise ImageGenError(why)
+
+
 async def _comfyui(cfg, model, prompt, negative, width, height, seed) -> bytes:
     raw = _secrets(cfg).get("workflow_json") or (cfg.settings or {}).get("workflow_json") or ""
     w, h = _gen_dims(width, height, int((cfg.settings or {}).get("max_side") or 1024), 8)
     wf = comfy_workflow(raw, prompt, negative, w, h, seed)
     base = _base(cfg)
-    async with LOCAL_GPU_LOCK, http_client(60) as http:
+    _comfy_reachable(base)
+    from app.services.llm.discovery import access_headers
+
+    async with LOCAL_GPU_LOCK, http_client(60, headers=access_headers(cfg)) as http:
         r = await http.post(f"{base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex})
         _raise_for(r, cfg.name)
         pid = r.json().get("prompt_id")
@@ -750,7 +760,10 @@ async def _test_comfyui(cfg: ProviderConfig) -> str:
     raw = _secrets(cfg).get("workflow_json") or (cfg.settings or {}).get("workflow_json") or ""
     wf = comfy_workflow(raw, "test", "test", 512, 512, 1)
     missing = [p for p in ("{{prompt}}",) if p not in raw]
-    async with http_client(15) as http:
+    _comfy_reachable(_base(cfg))
+    from app.services.llm.discovery import access_headers
+
+    async with http_client(15, headers=access_headers(cfg)) as http:
         r = await http.get(f"{_base(cfg)}/system_stats")
         _raise_for(r, cfg.name)
         dev = ((r.json().get("devices") or [{}])[0]).get("name", "unknown device")

@@ -22,7 +22,12 @@ _WEBHOOK = re.compile(r"(/api(?:/v\d+)?/webhooks/\d+/)[A-Za-z0-9_.-]+", re.I)
 
 def redact(text: str) -> str:
     text = _WEBHOOK.sub(r"\1[redacted]", _TG_BOT.sub(r"\1[redacted]", text))
-    return _BEARER.sub(r"\1[redacted]", _RX.sub(r"\1[redacted]", text))
+    text = _BEARER.sub(r"\1[redacted]", _RX.sub(r"\1[redacted]", text))
+    # personal data (DPDP): e-mail addresses and phone numbers are masked in every log line
+    from app.core import pii
+
+    text = pii.EMAIL.sub(lambda m: pii.mask_email(m.group(0)) or "", text)
+    return pii.PHONE.sub(lambda m: pii.mask_phone(m.group(0)) or "", text)
 
 
 class RedactFilter(logging.Filter):

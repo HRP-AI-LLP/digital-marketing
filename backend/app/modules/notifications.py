@@ -20,8 +20,10 @@ async def _act_in_org(org_id, chat_id: str, data: str) -> str | None:
     Returns None when this chat isn't linked there or the post isn't in this organization."""
     async with SessionLocal() as s:
         set_tenant(s, org_id)
-        pref = await s.scalar(select(NotificationPref).where(
-            NotificationPref.channel == "telegram", NotificationPref.target == chat_id, NotificationPref.verified.is_(True)))
+        # target is stored encrypted (field_crypto): match after it's decrypted
+        prefs = (await s.scalars(select(NotificationPref).where(
+            NotificationPref.channel == "telegram", NotificationPref.verified.is_(True)))).all()
+        pref = next((p for p in prefs if str(p.target or "") == str(chat_id)), None)
         if pref is None:
             return None
         user = await s.get(User, pref.user_id)

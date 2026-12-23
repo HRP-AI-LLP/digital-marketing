@@ -6,7 +6,7 @@ import { Network,
   CalendarDays, CheckCheck, ChevronsUpDown, FileText, Gauge, History, Image, KeyRound,
   LineChart, LogOut, Menu, Plug, Coins, Radar, Settings, ShieldCheck, Bell, Users as UsersIcon, X, Globe2, ListChecks, Cpu,
   Palette, Clock, Share2, FileDown, Inbox as InboxIcon, Lightbulb, Megaphone, Bot, Ear, ScanSearch, KeySquare, Link2, MousePointerClick, Webhook,
-  DatabaseBackup, Lock, UserPlus, GraduationCap, Boxes, Briefcase } from "lucide-react";
+  DatabaseBackup, Lock, UserPlus, GraduationCap, Boxes, Briefcase, ShieldHalf, FileLock2 } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import NotificationBell from "./NotificationBell";
 import InboxBadge from "./InboxBadge";
@@ -68,6 +68,7 @@ export const NAV: Group[] = [
       { to: "/settings/users", label: "Users", icon: UsersIcon, perm: "user.view" },
       { to: "/settings/roles", label: "Roles and access", icon: ShieldCheck, perm: "role.view" },
       { to: "/settings/activity", label: "Activity log", icon: History, perm: "audit.view" },
+      { to: "/settings/privacy", label: "Privacy (DPDP)", icon: ShieldHalf, perm: "privacy.manage" },
       { to: "/tasks", label: "Background tasks", icon: Cpu, perm: "content.view" },
     ],
   },
@@ -203,6 +204,9 @@ export default function Layout() {
           <NavLink to="/account/appearance" onClick={() => setMobileOpen(false)} title="Language"
             className="flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-white/10" translate="no">
             <Globe2 size={13} /> {langInfo(prefs.language ?? "en", prefs.language_name).native}
+          </NavLink>
+          <NavLink to="/account/privacy" onClick={() => setMobileOpen(false)} className="flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-white/10">
+            <FileLock2 size={13} /> Privacy
           </NavLink>
           <button onClick={logout} className="flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-white/10">
             <LogOut size={13} /> Sign out

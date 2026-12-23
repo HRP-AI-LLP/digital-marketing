@@ -248,7 +248,8 @@ async def discover_models(body: DiscoverIn, ctx: Context = Depends(require("inte
         d = await discovery.discover_unsaved(body.provider, body.base_url, secrets, settings)
     except Exception as e:  # noqa: BLE001
         # 400, not 502: a 502 can be swapped for a proxy's own error page on the way back, hiding the reason
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, discovery.explain_list_error(e))
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, discovery.explain_list_error(
+            e, body.base_url or (cfg.base_url if body.provider_id else None) or (BY_ID[body.provider].base_url if body.provider in BY_ID else None)))
     return {"models": d.models, "types": d.types, "source": d.source}
 
 

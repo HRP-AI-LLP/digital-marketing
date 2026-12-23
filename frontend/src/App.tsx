@@ -2,6 +2,8 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import { useAuth } from "./auth/AuthContext";
 import Layout from "./components/Layout";
 import Activity from "./pages/Activity";
+import Privacy from "./pages/Privacy";
+import PrivacyNotice from "./pages/PrivacyNotice";
 import Tasks from "./pages/Tasks";
 import ChangePassword from "./pages/ChangePassword";
 import ComingSoon from "./pages/ComingSoon";
@@ -67,6 +69,8 @@ export default function App() {
         <Route path="settings/users" element={<Guard perm="user.view"><Users /></Guard>} />
         <Route path="settings/roles" element={<Guard perm="role.view"><Roles /></Guard>} />
         <Route path="settings/activity" element={<Guard perm="audit.view"><Activity /></Guard>} />
+        <Route path="settings/privacy" element={<Guard perm="privacy.manage"><Privacy /></Guard>} />
+        <Route path="account/privacy" element={<PrivacyNotice />} />
         <Route path="tasks" element={<Guard perm="content.view"><Tasks /></Guard>} />
         <Route path="platform/organizations" element={<Guard platform><PlatformOrganizations /></Guard>} />
         <Route path="settings/integrations" element={<Guard perm="integration.view"><Integrations /></Guard>} />

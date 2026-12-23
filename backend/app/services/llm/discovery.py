@@ -207,13 +207,26 @@ async def _replicate_video(cfg: ProviderConfig) -> list[tuple[str, dict]]:
     return out
 
 
+def access_headers(cfg: ProviderConfig) -> dict:
+    """Cloudflare Access service-token headers for a self-hosted server published through a tunnel."""
+    from app.core.crypto import decrypt_json
+
+    sec = decrypt_json(cfg.secrets_enc) if cfg.secrets_enc else {}
+    cid, csec = (sec.get("access_client_id") or "").strip(), (sec.get("access_client_secret") or "").strip()
+    return {"CF-Access-Client-Id": cid, "CF-Access-Client-Secret": csec} if cid and csec else {}
+
+
 async def _comfyui(cfg: ProviderConfig) -> list[tuple[str, dict]]:
-    data = await _get_json(f"{_base(cfg)}/object_info/CheckpointLoaderSimple")
-    try:
-        names = data["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
-    except (KeyError, IndexError, TypeError):
-        names = []
-    return [(n, {"type": "image"}) for n in names if isinstance(n, str)]
+    """The models ComfyUI has: checkpoints and diffusion models (the workflow decides which one is used)."""
+    h = access_headers(cfg)
+    names: list[str] = []
+    for node, field in (("CheckpointLoaderSimple", "ckpt_name"), ("UNETLoader", "unet_name")):
+        data = await _get_json(f"{_base(cfg)}/object_info/{node}", headers=h)
+        try:
+            names += [n for n in data[node]["input"]["required"][field][0] if isinstance(n, str)]
+        except (KeyError, IndexError, TypeError):
+            pass
+    return [(n, {"type": "image"}) for n in dict.fromkeys(names)]
 
 
 async def _edge_all_voices(cfg: ProviderConfig) -> list[tuple[str, dict]]:
@@ -356,10 +369,42 @@ async def sync_org(session: AsyncSession) -> int:
     return n
 
 
-def explain_list_error(e: BaseException) -> str:
+def cloud_cant_reach(base_url: str | None) -> str | None:
+    """In the cloud, a localhost or private-network address points at the cloud server, never at your computer."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    from app.core.config import get_settings
+
+    if not get_settings().cloud or not base_url:
+        return None
+    try:
+        host = (urlsplit(base_url).hostname or "").lower()
+    except ValueError:
+        return None
+    private = host in ("localhost", "host.docker.internal") or host.endswith((".local", ".lan", ".internal"))
+    try:
+        ip = ipaddress.ip_address(host)
+        private = private or ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        pass
+    if not private:
+        return None
+    return (f"The studio runs in the cloud, so {host} there is the cloud server itself, not your computer: it can't "
+            "reach a server running on your laptop by that address. Publish it through a Cloudflare Tunnel (a public "
+            "hostname such as https://comfy.hrpai.in pointing to http://127.0.0.1:8188), protect it with Cloudflare "
+            "Access, and use that https address here.")
+
+
+def explain_list_error(e: BaseException, base_url: str | None = None) -> str:
     """The provider's own reason, in words people can act on."""
+    if isinstance(e, httpx.HTTPError) and (why := cloud_cant_reach(base_url)):
+        return why
     msg = str(e) or type(e).__name__
     code = msg.split(":", 1)[0].strip()
+    if code in ("401", "403") and "cloudflareaccess" in msg.lower():
+        return ("Cloudflare Access blocked the request: add the service token's client ID and secret, and allow that "
+                "token in the Access application's policy (Action: Service Auth).")
     if code in ("401", "403"):
         return (f"The provider didn't accept this API key ({msg}). Check that the whole key was pasted, that it "
                 "hasn't been revoked, and (for paid providers) that billing is set up.")

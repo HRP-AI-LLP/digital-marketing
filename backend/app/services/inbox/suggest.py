@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import BrandProfile
 from app.models.inbox import InboxItem
 from app.services.inbox.base import CAPABILITIES
+from app.core import pii
 from app.services.llm import router as llm_router
 
 LIMITS = {"bluesky": 300, "mastodon": 480, "threads": 500}
@@ -211,7 +212,8 @@ async def suggest_replies(session: AsyncSession, item: InboxItem, thread: list[I
         + (f"Company facts you may use:\n{company}\n\n" if company else "")
         + "".join(f"This conversation is about our {p.get('kind', 'product')} {p['product']} ({p['why']}). Everything we know about it "
                   f"(use these facts, and only these, for anything about the product):\n{p['facts']}\n\n" for p in about)
-        + f"Conversation (JSON):\n{json.dumps(payload, ensure_ascii=False)}\n\n"
+        # personal identifiers (e-mails, phone numbers, ID and account numbers) never go to the AI provider
+        + f"Conversation (JSON):\n{json.dumps(pii.redact_obj(payload), ensure_ascii=False)}\n\n"
         + style_text(style, limit) + "\n"
         + f"Write 3 different reply options, each under {limit} characters, in the comment's language: one that "
           "simply thanks or acknowledges, one that answers the point in a sentence, and one that politely offers to "

@@ -384,7 +384,7 @@ class NotificationPref(IdMixin, TenantMixin, TimestampMixin, Base):
     channel: Mapped[str] = mapped_column(String(20))  # inapp | email | telegram
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     events: Mapped[list] = mapped_column(JSON, default=list)
-    target: Mapped[str | None] = mapped_column(String(254))  # email address or telegram chat id
+    target: Mapped[str | None] = mapped_column(Text)  # encrypted (field_crypto): email address or telegram chat id
     verified: Mapped[bool] = mapped_column(Boolean, default=False)
     link_code: Mapped[str | None] = mapped_column(String(20))
     quiet_start: Mapped[str | None] = mapped_column(String(5))

@@ -82,3 +82,8 @@ from app.models.connections import TENANT_TABLES_CONNECTIONS, ApiToken, Webhook,
 from app.models.collab import TENANT_TABLES_COLLAB, PostComment, PostVersion, SavedReply  # noqa: E402,F401
 from app.models.experiments import TENANT_TABLES_EXPERIMENTS, Experiment, ExperimentPost  # noqa: E402,F401
 from app.models.academy import TENANT_TABLES_ACADEMY, Course  # noqa: E402,F401
+from app.models.privacy import TENANT_TABLES_PRIVACY, BreachIncident, PrivacyRequest, PrivacySettings  # noqa: E402,F401
+
+from app.core import field_crypto as _field_crypto  # noqa: E402
+
+_field_crypto.setup()  # private personal data is encrypted at rest (see core/field_crypto.py)

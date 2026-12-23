@@ -8,6 +8,7 @@ import re
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.inbox import SENTIMENTS, InboxItem
+from app.core import pii
 from app.services.llm import router as llm_router
 
 log = logging.getLogger("inbox")
@@ -72,7 +73,7 @@ SYSTEM = (
 
 
 def _prompt(batch: list[InboxItem]) -> str:
-    rows = [{"n": i, "text": (it.text or it.title or "")[:600]} for i, it in enumerate(batch)]
+    rows = [{"n": i, "text": pii.redact((it.text or it.title or "")[:600])} for i, it in enumerate(batch)]  # no identifiers to the AI
     return (
         "For each comment decide:\n"
         '- "sentiment": one of "positive", "neutral", "negative", "question" (use "question" when the person asks '

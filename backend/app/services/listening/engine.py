@@ -96,6 +96,9 @@ def _mention(org_id: uuid.UUID, q: ListeningQuery, f: src.Found, matched: list[s
 async def _store(session: AsyncSession, org_id: uuid.UUID, q: ListeningQuery, found: list[tuple[src.Found, list[str]]],
                  seen: dict[str, ListeningMention]) -> list[ListeningMention]:
     """Insert new mentions; for ones we already have, record that this query matched too."""
+    from app.services import privacy
+
+    erased = await privacy.erased_keys(session)
     rows = []
     for f, matched in found:
         chash = content_hash(f.title, f.text, f.publisher)
@@ -131,6 +134,8 @@ async def _store(session: AsyncSession, org_id: uuid.UUID, q: ListeningQuery, fo
             continue
         if len([c for c in created if c.source == f.source]) >= MAX_PER_SOURCE:
             continue
+        if erased and privacy.person_keys(f.source, handle=f.author_handle, url=f.author_url, name=f.author_name) & erased:
+            continue  # erased on request (DPDP): not collected again
         m = _mention(org_id, q, f, matched, key, chash)
         session.add(m)
         created.append(m)
