@@ -5,6 +5,7 @@ import random
 import uuid
 
 import pytest
+from app.services.llm import router as llm_router
 from sqlalchemy import select
 
 import app.modules.offerings  # noqa: F401 - registers the job handlers
@@ -283,3 +284,63 @@ async def test_a_catalog_is_read_in_full(client, monkeypatch):
         assert "Fraud Detection" in doc.text  # company knowledge now has what the page really shows
         items = offerings.settings_of(await offerings.brand_of(s))["items"]
         assert {x.group for x in items} == {"AI Studio"}
+
+
+async def test_a_broken_ai_answer_doesnt_lose_the_run(client, monkeypatch):
+    """A broken (cut-off) AI answer splits that part instead of failing the run; offerings found are kept as
+    they're found; a run that stops resumes without sending the parts it already read to the AI again."""
+    o = await new_org(client)
+    oid = uuid.UUID(str(o["id"]))
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        src = KnowledgeSource(organization_id=oid, kind="website", title="Acme", url="https://acme.example/", status="ready")
+        s.add(src)
+        await s.flush()
+        for n in ("Fraud Detection", "Credit Scoring", "Triage Assistant", "Shelf Vision"):
+            slug = n.lower().replace(" ", "-")
+            await knowledge.add_document(s, src, url=f"https://acme.example/{slug}", title=n, text=f"{n} demo. " * 60)
+        from app.services import content as svc
+        await svc.get_brand(s, o["id"])
+        await s.commit()
+
+    monkeypatch.setattr(offerings, "BATCH_CHARS", 2400)  # two pages per part
+    calls: list[str] = []
+    state = {"stop_at": None}
+
+    async def fake(session, task, prompt, **kw):
+        calls.append(prompt)
+        names = [n for n in ("Fraud Detection", "Credit Scoring", "Triage Assistant", "Shelf Vision") if f"## {n}" in prompt]
+        if len(names) > 1 and "Fraud Detection" in names:
+            raise ValueError("Model did not return valid JSON")  # too long: cut off
+        if state["stop_at"] and state["stop_at"] in names:
+            raise llm_router.NoProviderError("stopped")
+        return {"offerings": [{"name": n, "category": "ai_solution", "urls": [], "keywords": [n]} for n in names]}
+
+    monkeypatch.setattr(offerings.llm_router, "complete_json", fake)
+
+    async def run():
+        async with SessionLocal() as s:
+            set_tenant(s, o["id"])
+            out = await offerings.discover(s, oid)
+            await s.commit()
+            return out
+
+    state["stop_at"] = "Shelf Vision"
+    with pytest.raises(llm_router.NoProviderError):
+        await run()
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        names = {x.name for x in offerings.settings_of(await offerings.brand_of(s))["items"]}
+    assert {"Fraud Detection", "Credit Scoring"} <= names  # kept although the run stopped
+
+    state["stop_at"] = None
+    before = len(calls)
+    out = await run()
+    resumed = calls[before:]
+    assert not any("## Fraud Detection" in p for p in resumed)  # already read: not sent again
+    assert "Shelf Vision" in out["names"] and out["skipped"] == 0
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        st = offerings.settings_of(await offerings.brand_of(s))
+        assert {x.name for x in st["items"]} >= {"Fraud Detection", "Credit Scoring", "Triage Assistant", "Shelf Vision"}
+        assert st["discovery"]["added"] == 4 and "done" not in st["discovery"]

@@ -56,6 +56,7 @@ TIME_LIMITS = {
     "post.publish": 1800, "post.generate": 3600, "media.generate": 3600,
     "siteaudit.run": 3 * 3600, "intel.crawl": 3 * 3600, "intel.competitor_crawl": 3 * 3600, "intel.run_all": 3 * 3600,
     "aivis.run": 2 * 3600, "research.run": 2 * 3600, "keywords.rank_check": 2 * 3600,
+    "offerings.discover": 3 * 3600,  # renders up to 200 pages, then many AI calls; resumes if stopped
     "products.analyse": 12 * 60, "products.ideas": 10 * 60, "demos.capture": 20 * 60,
 }
 DEFAULT_TIME_LIMIT = 45 * 60

@@ -31,8 +31,14 @@ async def discover(ctx: JobContext) -> dict:
             offerings.save(brand, discovery={"at": datetime.now(UTC).isoformat(), "error": str(e)[:600]})
             await s.commit()
         raise PermanentError(str(e)) from None
-    for name in out["names"]:  # many at once (a whole catalog): after everything you start yourself
-        await queue_analysis(s, ctx.org_id, name, priority=8 if len(out["names"]) > 10 else 5)
+    brand = await offerings.brand_of(s, fresh=True)
+    st = offerings.settings_of(brand) if brand else {"items": [], "state": {}}
+    # This run's new ones, and any found by an earlier run that stopped before it could queue them.
+    todo = list(dict.fromkeys([*out["names"], *[o.name for o in st["items"] if o.origin == "website" and o.enabled
+                                                   and not (st["state"].get(offerings.key(o.name)) or {}).get("status")]]))
+    await s.commit()
+    for name in todo:  # many at once (a whole catalog): after everything you start yourself
+        await queue_analysis(s, ctx.org_id, name, priority=8 if len(todo) > 10 else 5)
     await s.commit()
     return {k: v for k, v in out.items() if k != "names"}
 

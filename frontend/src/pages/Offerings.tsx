@@ -25,7 +25,7 @@ type Offering = {
 };
 type List = {
   share: number; products_share: number; categories: { id: string; label: string }[];
-  discovery: { at?: string; found?: number; added?: number; pages?: number; batches?: number; error?: string | null; running?: boolean; progress?: string | null };
+  discovery: { at?: string; found?: number; added?: number; pages?: number; batches?: number; skipped?: number; error?: string | null; running?: boolean; progress?: string | null };
   offerings: Offering[];
 };
 
@@ -301,7 +301,7 @@ export default function Offerings() {
           {d.discovery.running && <Alert tone="info">{d.discovery.progress || "Reading your website for offerings…"} New ones appear here and are analysed one by one.</Alert>}
           {!d.discovery.running && d.discovery.error && <Alert>{d.discovery.error}</Alert>}
           {!d.discovery.running && !d.discovery.error && d.discovery.at && (
-            <p className="text-xs text-muted">Last read your website {formatDate(d.discovery.at)}: {d.discovery.pages ?? 0} pages, {d.discovery.found ?? 0} offerings found, {d.discovery.added ?? 0} new.</p>
+            <p className="text-xs text-muted">Last read your website {formatDate(d.discovery.at)}: {d.discovery.pages ?? 0} pages, {d.discovery.found ?? 0} offerings found, {d.discovery.added ?? 0} new.{d.discovery.skipped ? ` ${d.discovery.skipped} small part${d.discovery.skipped === 1 ? "" : "s"} of the site couldn't be read by the AI; press Find on my website again to retry ${d.discovery.skipped === 1 ? "it" : "them"}.` : ""}</p>
           )}
           {d.offerings.length > 0 && (
             <Card>

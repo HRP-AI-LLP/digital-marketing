@@ -307,6 +307,12 @@ def _batches(pages: list[dict]) -> list[list[str]]:
     return batches
 
 
+EXTRACT_TOKENS = 6000  # a catalog page can list dozens of demos: room for all of them in the answer
+MIN_SPLIT_CHARS = 1500  # a part that still fails below this is skipped
+RESUME_DAYS = 3  # parts read in a run that stopped are not read again for this long
+MAX_DONE = 1000
+
+
 async def _extract(session: AsyncSession, parts: list[str], products: list[str]) -> list[dict]:
     prompt = "\n\n".join(x for x in (
         "Below are pages from our company website.",
@@ -315,21 +321,112 @@ async def _extract(session: AsyncSession, parts: list[str], products: list[str])
         "List every offering these pages describe that a client can buy, try or engage us for: consultancy, services, "
         "custom solutions, AI solutions and AI demos (each AI use case or demo in a catalog is its own offering), "
         "training and similar. Don't split one offering into its features and don't list generic claims. Use only "
-        "what the pages say; skip pages that describe no offering.",
+        "what the pages say; skip pages that describe no offering. Keep each entry short.",
         'Return JSON: {"offerings": [{"name": "as the website names it", "category": "consultancy | service | '
         'custom_solution | ai_solution | training | other", "group": "the section, industry or catalog it is listed '
-        'under, e.g. AI Studio · Banking (empty if none)", "summary": "one sentence: what the client gets", '
-        '"urls": ["the page(s) about it, copied from the headings above"], "keywords": ["2-5 words that identify it"]}]}',
+        'under, e.g. AI Studio · Banking (empty if none)", "summary": "one sentence of at most 25 words: what the '
+        'client gets", "urls": ["the page(s) about it, copied from the headings above"], "keywords": ["2-4 words that '
+        'identify it"]}]}',
     ) if x)
     data = await llm_router.complete_json(session, "extract", prompt, system=DISCOVER_SYSTEM, temperature=0.2,
-                                          max_tokens=3000)
+                                          max_tokens=EXTRACT_TOKENS)
     found = data.get("offerings") if isinstance(data, dict) else data
     return [d for d in found or [] if isinstance(d, dict)]
 
 
+def _halves(parts: list[str]) -> list[list[str]] | None:
+    """The batch in two, for an answer that came back broken (usually cut off because it was too long)."""
+    if len(parts) > 1:
+        mid = len(parts) // 2
+        return [parts[:mid], parts[mid:]]
+    text = parts[0]
+    if len(text) < MIN_SPLIT_CHARS:
+        return None
+    head, _, _ = text.partition("\n")
+    body = text[len(head) + 1:] if head.startswith("## ") else text
+    cut = body.rfind("\n", 0, len(body) // 2 + 200)
+    cut = cut if cut > len(body) // 4 else len(body) // 2
+    first, second = body[:cut], body[cut:]
+    title = head if head.startswith("## ") else ""
+    return [[f"{title}\n{first}".strip()], [(f"{title} (continued)\n" if title else "") + second.strip()]]
+
+
+async def _extract_tolerant(session: AsyncSession, parts: list[str], products: list[str], depth: int = 0) -> tuple[list[dict], int]:
+    """Like _extract, but a broken answer splits the batch and tries the halves. Returns (offerings, parts skipped).
+    "No AI provider" and rate-limit errors still go up (the run waits and resumes)."""
+    try:
+        return await _extract(session, parts, products), 0
+    except ValueError as e:  # the model's answer wasn't valid JSON
+        halves = _halves(parts) if depth < 4 else None
+        if not halves:
+            log.warning("Skipped part of the website after a broken AI answer: %s", e)
+            return [], 1
+    out, skipped = [], 0
+    for h in halves:
+        got, sk = await _extract_tolerant(session, h, products, depth + 1)
+        out += got
+        skipped += sk
+    return out, skipped
+
+
+def _fingerprint(parts: list[str]) -> str:
+    import hashlib
+
+    return hashlib.sha1("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _merge(merged: dict[str, dict], found: list[dict]) -> list[str]:
+    """Add found offerings to merged (by name). Returns the keys that are new or changed."""
+    touched = []
+    for d in found:
+        k = key(str(d.get("name") or ""))
+        if not k:
+            continue
+        if k in merged:  # the same offering on several pages: keep every page and word
+            m = merged[k]
+            m["urls"] = list(dict.fromkeys([*(m.get("urls") or []), *(d.get("urls") or [])]))
+            m["keywords"] = list(dict.fromkeys([*(m.get("keywords") or []), *(d.get("keywords") or [])]))
+            m["summary"] = m.get("summary") or d.get("summary")
+            m["group"] = m.get("group") or d.get("group")
+        else:
+            merged[k] = dict(d)
+        touched.append(k)
+    return touched
+
+
+async def _add_found(session: AsyncSession, found: list[dict], known_urls: set[str], products: list[str],
+                     added: list[str], discovery: dict) -> None:
+    """Put newly found offerings on the list right away (a long run that stops later keeps them)."""
+    brand = await brand_of(session, fresh=True)
+    st = settings_of(brand)
+    skip = {key(p) for p in products} | set(_raw(brand).get("ignored") or [])  # products, and offerings you removed
+    items = list(st["items"])
+    for d in found:
+        o = Offering.from_dict({**d, "origin": "website",
+                                "urls": [u for u in d.get("urls") or [] if u in known_urls][:8]})
+        if o is None or key(o.name) in skip:
+            continue
+        prev = find(items, o.name)
+        if prev is not None:
+            if prev.origin == "website":  # found before: only fills what was missing
+                prev.group = prev.group or o.group
+                prev.urls = list(dict.fromkeys([*prev.urls, *o.urls]))[:8]
+            continue  # yours: never overwritten
+        if len(items) >= MAX_OFFERINGS:
+            break
+        items.append(o)
+        added.append(o.name)
+    discovery = {**discovery, "run_added": int(discovery.get("run_added") or 0) + len(added)}  # counted after this batch
+    save(brand, items=items, discovery={**_raw(brand).get("discovery", {}), **discovery})
+    await session.commit()
+
+
 async def discover(session: AsyncSession, org_id, progress=None) -> dict:
-    """Find the offerings on the whole website and add the new ones. Returns {"found", "added", "names"}.
-    The pages go to the AI in batches (so a catalog of hundreds of demos is read in full), then the results are merged."""
+    """Find the offerings on the whole website and add the new ones. Returns {"found", "added", "names", "skipped"}.
+
+    The pages go to the AI in batches (so a catalog of hundreds of demos is read in full). Each batch's offerings
+    are added as soon as it's read, a broken AI answer splits that batch instead of failing the run, and a run that
+    stops (time limit, AI limits) resumes where it was: parts already read are not sent to the AI again."""
     from app.services import media_policy
 
     pages = _rank(await website_pages(session, org_id, progress))
@@ -338,47 +435,43 @@ async def discover(session: AsyncSession, org_id, progress=None) -> dict:
         raise OfferingError("Set up the brand first.")
     products = [d.product for d in media_policy.from_settings(brand.settings).demos]
     batches = _batches(pages)
-    merged: dict[str, dict] = {}
-    for i, parts in enumerate(batches, 1):
-        if progress:
-            await progress(f"Finding offerings: part {i} of {len(batches)} ({len(pages)} pages, {len(merged)} found so far)…")
-        for d in await _extract(session, parts, products):
-            k = key(str(d.get("name") or ""))
-            if not k:
-                continue
-            if k in merged:  # the same offering on several pages: keep every page and word
-                m = merged[k]
-                m["urls"] = list(dict.fromkeys([*(m.get("urls") or []), *(d.get("urls") or [])]))
-                m["keywords"] = list(dict.fromkeys([*(m.get("keywords") or []), *(d.get("keywords") or [])]))
-                m["summary"] = m.get("summary") or d.get("summary")
-                m["group"] = m.get("group") or d.get("group")
-            else:
-                merged[k] = dict(d)
-        await session.commit()  # keep the AI usage records as we go
     known_urls = {p["url"] for p in pages}
-    brand = await brand_of(session, fresh=True)  # after the slow part: add to the list as it is now
-    st = settings_of(brand)
-    skip = {key(p) for p in products} | set(_raw(brand).get("ignored") or [])  # products, and offerings you removed
-    items = list(st["items"])
+    prev = dict(_raw(brand).get("discovery") or {})
+    done: dict[str, str] = {}
+    try:
+        if prev.get("resume_until") and datetime.fromisoformat(prev["resume_until"]) > datetime.now(UTC):
+            done = dict(prev.get("done") or {})
+    except (TypeError, ValueError):
+        done = {}
+    base_found, base_added = (int(prev.get("run_found") or 0), int(prev.get("run_added") or 0)) if done else (0, 0)
+    resume_until = (datetime.now(UTC) + timedelta(days=RESUME_DAYS)).isoformat()
+    merged: dict[str, dict] = {}
     added: list[str] = []
-    for d in merged.values():
-        o = Offering.from_dict({**d, "origin": "website",
-                                "urls": [u for u in d.get("urls") or [] if u in known_urls][:8]})
-        if o is None or key(o.name) in skip:
+    skipped = 0
+    for i, parts in enumerate(batches, 1):
+        fp = _fingerprint(parts)
+        if fp in done:
             continue
-        prev = find(items, o.name)
-        if prev is not None:
-            if prev.origin == "website" and not prev.group and o.group:
-                prev.group = o.group  # found before: only fills what was missing
-            continue  # yours (or found before): never overwritten
-        if len(items) >= MAX_OFFERINGS:
-            break
-        items.append(o)
-        added.append(o.name)
-    save(brand, items=items, discovery={"at": datetime.now(UTC).isoformat(), "found": len(merged),
-                                         "added": len(added), "pages": len(pages), "batches": len(batches)})
+        if progress:
+            await progress(f"Finding offerings: part {i} of {len(batches)} ({len(pages)} pages, "
+                           f"{base_found + len(merged)} found, {base_added + len(added)} new so far)…")
+        found, sk = await _extract_tolerant(session, parts, products)
+        skipped += sk
+        touched = _merge(merged, found)
+        done[fp] = datetime.now(UTC).isoformat()
+        if len(done) > MAX_DONE:
+            done = dict(sorted(done.items(), key=lambda kv: kv[1])[-MAX_DONE:])
+        await _add_found(session, [merged[k] for k in dict.fromkeys(touched)], known_urls, products, added,
+                         {"done": done, "resume_until": resume_until, "pages": len(pages), "batches": len(batches),
+                          "run_found": base_found + len(merged), "run_added": base_added})
+    brand = await brand_of(session, fresh=True)
+    disc = {k: v for k, v in (_raw(brand).get("discovery") or {}).items()
+            if k not in ("done", "resume_until", "run_found", "run_added")}
+    save(brand, discovery={**disc, "at": datetime.now(UTC).isoformat(), "found": base_found + len(merged),
+                           "added": base_added + len(added),
+                           "pages": len(pages), "batches": len(batches), "skipped": skipped, "error": None})
     await session.flush()
-    return {"found": len(merged), "added": len(added), "names": added}
+    return {"found": len(merged), "added": len(added), "names": added, "skipped": skipped}
 
 
 # ----------------------------------------------------------------------------- the profile
