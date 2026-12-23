@@ -372,3 +372,28 @@ async def test_pinterest_gets_the_page_itself_not_a_short_link(client, org, mock
         set_tenant(s, oid)
         p = await s.get(Post, post.id)
         assert any("posted without a link" in w for w in p.meta.get("warnings", []))
+
+
+async def test_pinterest_blocking_the_site_hands_the_pin_over(client, org, mock):
+    """Refused with the link and again without it: the pin is handed to a person with a clear reason."""
+    import httpx
+
+    from app.services.social.common import PublishError
+    from tests.test_publishing import make_media
+
+    oid = org["id"]
+    acc = await make_account(oid, "pinterest", f"pin:{uuid.uuid4().hex[:6]}", {"access_token": "pin-tok"}, {"board_id": "b1"})
+    img = await make_media(oid)
+    post = await make_post(oid, acc, "image", [img], text="Backup rosters", link_url="https://www.hrpai.in/hrms")
+    calls = []
+
+    def pins(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(400, json={"code": 1, "message": "Sorry! This site doesn't allow you to save Pins."})
+
+    mock.on("POST", r"api\.pinterest\.com/v5/pins$", pins)
+    with pytest.raises(PublishError) as e:
+        await do_publish(oid, post, acc)
+    assert len(calls) == 2 and "link" in calls[0] and "link" not in calls[1]
+    assert getattr(e.value, "hand_over", False)
+    assert "hrpai.in" in str(e.value) and "by hand" in str(e.value)

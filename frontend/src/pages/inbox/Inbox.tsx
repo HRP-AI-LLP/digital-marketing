@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive, AtSign, ChevronDown, CornerDownRight, Inbox as InboxIcon, MailOpen, MessagesSquare, RefreshCw, Search,
-  SlidersHorizontal, Mail, MessageSquareText, Sparkles,
+  SlidersHorizontal, Mail, MessageSquareText, Sparkles, Plus,
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useJob } from "../../api/hooks";
@@ -12,6 +12,7 @@ import { Alert, Button, EmptyState, Input, PageHeader, Select, Spinner, Tabs } f
 import { useInboxSummary } from "../../components/InboxBadge";
 import Channels from "./Channels";
 import Conversation from "./Conversation";
+import AddMessage from "./AddMessage";
 import { ManageSavedReplies } from "./SavedReplies";
 import ListeningSettings from "./ListeningSettings";
 import AutoReplySettings, { useAutoReply } from "./AutoReply";
@@ -82,6 +83,8 @@ export default function Inbox() {
   const [showListening, setShowListening] = useState(false);
   const [showSaved, setShowSaved] = useState(false);
   const [showAuto, setShowAuto] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [addNote, setAddNote] = useState<string | null>(null);
   const auto = useAutoReply();
   const [jobs, setJobs] = useState<{ comments?: string; mentions?: string }>({});
   const canAct = can("inbox.reply");
@@ -169,8 +172,11 @@ export default function Inbox() {
         body="Reactions to your LinkedIn company page posts, reshares of them, and how many comments and reactions your LinkedIn profile's posts get show up here. There's nothing to answer: it shows who's engaging." />;
     else if (tab === "messages")
       empty = <EmptyState title="No direct messages yet"
-        body="Direct messages from Bluesky and Mastodon show up here, and from Facebook and Instagram once Meta approves messaging for your app (see Channels). LinkedIn doesn't let apps read messages."
-        action={<Button variant="secondary" onClick={() => setShowChannels(true)}>See channels</Button>} />;
+        body="Direct messages from Bluesky and Mastodon show up here, and from Facebook and Instagram once Meta approves messaging for your app (see Channels). LinkedIn doesn't let apps read messages: add one with Add a message, or connect the mailbox your LinkedIn message emails go to (Integrations → Email inbox)."
+        action={<div className="flex flex-wrap justify-center gap-2">
+          {canAct && <Button onClick={() => setShowAdd(true)}><Plus size={15} /> Add a message</Button>}
+          <Button variant="secondary" onClick={() => setShowChannels(true)}>See channels</Button>
+        </div>} />;
     else empty = <EmptyState title={tab === "comments" ? "You're all caught up" : "No mentions yet"}
       body={tab === "comments" ? "New comments on your posts from the last 30 days show up here. Press Refresh to check now." : "New mentions on the web and social networks show up here. Press Refresh to check now."} />;
   }
@@ -197,6 +203,11 @@ export default function Inbox() {
               <Button variant="secondary" onClick={() => setShowSaved(true)}><MessageSquareText size={15} /> Saved replies</Button>
             )}
             {canAct && (
+              <Button variant="secondary" onClick={() => setShowAdd(true)} title="Paste a LinkedIn message: LinkedIn doesn't let apps read them">
+                <Plus size={15} /> Add a message
+              </Button>
+            )}
+            {canAct && (
               <Button onClick={() => refresh.mutate()} disabled={refresh.isPending || running}>
                 <RefreshCw size={15} className={running ? "animate-spin" : ""} /> {running ? "Checking…" : "Refresh"}
               </Button>
@@ -205,6 +216,11 @@ export default function Inbox() {
         } />
 
       {refresh.error && <div className="mb-4"><Alert>{(refresh.error as Error).message}</Alert></div>}
+      {addNote && (
+        <div className="mb-4"><Alert tone="info">
+          {addNote} <button className="ml-1 font-medium underline" onClick={() => setAddNote(null)}>Dismiss</button>
+        </Alert></div>
+      )}
       {problems.length > 0 && !showChannels && (
         <div className="mb-4">
           <Alert tone="warn">
@@ -337,6 +353,8 @@ export default function Inbox() {
 
       {showSaved && <ManageSavedReplies onClose={() => setShowSaved(false)} />}
       {showAuto && <AutoReplySettings onClose={() => setShowAuto(false)} />}
+      {showAdd && <AddMessage accounts={st?.accounts ?? []} onClose={() => setShowAdd(false)}
+        onAdded={(id, warning) => { setShowAdd(false); setAddNote(warning); setTab("messages"); setPage(0); setOpenId(id); }} />}
       {showListening && <ListeningSettings onClose={() => setShowListening(false)} sources={st?.sources ?? []} />}
     </div>
   );

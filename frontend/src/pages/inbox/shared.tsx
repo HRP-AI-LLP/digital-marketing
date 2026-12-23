@@ -19,12 +19,15 @@ export type InboxItem = {
   reply_error: string | null; liked_at: string | null; can_reply: boolean; can_like: boolean;
   auto_reply?: { state: "drafted" | "sent" | "skipped" | "failed" | "approved"; text?: string; reason?: string; at?: string } | null;
   auto_sent?: boolean;
+  /** LinkedIn messages: pasted or from LinkedIn's email alerts; answered on LinkedIn and marked as sent here. */
+  by_hand?: boolean; via?: "paste" | "email" | "sent_by_hand" | null; headline?: string | null;
 };
 export type Detail = {
   item: InboxItem; thread: InboxItem[];
   post: { id: string; text: string | null; title: string | null; external_url: string | null; published_at: string | null; platform: string } | null;
   can_reply: boolean; reply_blocked_reason: string | null; reply_limit: number | null; can_like: boolean;
   permission_issue: { permission: string; message: string | null } | null;
+  by_hand?: boolean;
 };
 export type AccountStatus = AccountRef & {
   sync: boolean; reply: boolean; like: boolean; note: string; last_synced_at: string | null; ok: boolean | null;
@@ -40,7 +43,14 @@ export type SourceStatus = {
   can_reply: boolean; last_run_at: string | null; ok: boolean | null; message: string | null; found: number | null;
 };
 export type OpenPost = { post_id: string; platform: string; platform_label: string; account: string; text: string; url: string; published_at: string | null };
-export type Status = { accounts: AccountStatus[]; open_posts: OpenPost[]; sources: SourceStatus[]; keywords: string[]; sync_platforms: string[] };
+export type MailAlertStatus = {
+  id: string; name: string; address: string | null; folder: string; last_run_at: string | null; ok: boolean | null;
+  message: string | null; found: number | null; added: number | null;
+};
+export type Status = {
+  accounts: AccountStatus[]; open_posts: OpenPost[]; sources: SourceStatus[]; keywords: string[]; sync_platforms: string[];
+  mail_alerts?: MailAlertStatus[];
+};
 export type Listening = {
   keywords: string[]; excluded: string[]; languages: string[]; sources: Record<string, boolean>; listening_enabled: boolean;
   max_keywords: number; source_info: Record<string, { label: string; interval_minutes: number; needs: string | null }>;
@@ -100,6 +110,14 @@ export function UrgentChip() {
 }
 
 export function KindChip({ item }: { item: InboxItem }) {
+  if (item.by_hand && !item.is_own && (item.via === "email" || item.via === "paste")) {
+    return (
+      <span title={item.via === "email" ? "From LinkedIn's email alert" : "Added by hand"}
+        className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+        {item.via === "email" ? "Email alert" : "Added"}
+      </span>
+    );
+  }
   if (item.kind !== "mention") return null;
   return (
     <span className="inline-flex items-center gap-0.5 rounded-full bg-primary-50 px-2 py-0.5 text-[11px] font-medium text-primary-800 ring-1 ring-inset ring-primary-600/10">

@@ -201,7 +201,8 @@ async def suggest_replies(session: AsyncSession, item: InboxItem, thread: list[I
         lines.append(f"The owner's instructions for replies: {style['instructions']}")
     payload = {
         "platform": item.platform, "kind": item.kind,
-        "comment": {"author": item.author_name or item.author_handle, "text": (item.text or item.title or "")[:1500]},
+        "comment": {"author": item.author_name or item.author_handle, "text": (item.text or item.title or "")[:1500],
+                    **({"author_headline": (item.raw or {})["headline"]} if (item.raw or {}).get("headline") else {})},
         "earlier_in_thread": convo,
         "our_post": (post_text or item.post_snippet or "")[:1500] or None,
     }

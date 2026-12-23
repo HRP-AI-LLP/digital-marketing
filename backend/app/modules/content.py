@@ -229,6 +229,10 @@ async def publish(ctx: JobContext) -> dict | None:
             account.settings = {**(account.settings or {}), "manual_fallback": True}
             post.meta = {**{k: v for k, v in (post.meta or {}).items() if k != "publish_job"}, "manual_reason": "platform_limit"}
             return await _to_manual(ctx, post, account, msg)
+        if getattr(e, "hand_over", False) and account is not None:
+            # The platform refused this one post (e.g. Pinterest flagged the linked site): a person posts it.
+            post.meta = {**{k: v for k, v in (post.meta or {}).items() if k != "publish_job"}, "manual_reason": "platform_refused"}
+            return await _to_manual(ctx, post, account, msg)
         if reconnect:
             if account is not None:
                 account.status, account.status_message = "expired", msg[:500]

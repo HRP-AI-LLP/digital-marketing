@@ -16,7 +16,7 @@ from app.core.deps import Context, require
 from app.models import Membership, MembershipRole, Post, RolePermission, SocialAccount, User
 from app.models.inbox import SENTIMENTS, InboxItem
 from app.services import audit
-from app.services.inbox import autoreply
+from app.services.inbox import autoreply, by_hand, mail_alerts
 from app.services.inbox import listening as listen_svc
 from app.services.inbox import linkedin as li_inbox
 from app.services.inbox.base import (
@@ -67,6 +67,9 @@ def _item_out(i: InboxItem, users: dict[uuid.UUID, User], accounts: dict[uuid.UU
         "can_reply": ok, "can_like": can_like(i), "auto_reply": autoreply.state_of(i),
         "auto_sent": bool((i.raw or {}).get("auto_reply")) and i.is_own,
         "products": (i.raw or {}).get("products") or [],  # My Products the AI found this is about
+        # LinkedIn messages: pasted or from LinkedIn's email alerts, answered on LinkedIn and marked as sent here
+        "by_hand": bool((i.raw or {}).get("by_hand")), "via": (i.raw or {}).get("via"),
+        "headline": (i.raw or {}).get("headline"),
     }
 
 
@@ -176,6 +179,7 @@ async def _detail(ctx: Context, it: InboxItem) -> dict:
     users, accs = await _lookups(ctx, [*thread, it])
     post = await ctx.session.get(Post, it.post_id) if it.post_id else None
     ok, why = can_reply(it)
+    hand = by_hand.is_by_hand(it) and not it.is_own
     settings = await get_settings(ctx.session, ctx.org_id)
     st = ((settings.state or {}).get("accounts") or {}).get(str(it.social_account_id)) or {}
     perm_issue = None
@@ -188,7 +192,8 @@ async def _detail(ctx: Context, it: InboxItem) -> dict:
         "thread": [_item_out(t, users, accs) for t in thread],
         "post": {"id": post.id, "text": post.text, "title": post.title, "external_url": post.external_url,
                  "published_at": post.published_at, "platform": post.platform} if post else None,
-        "can_reply": ok, "reply_blocked_reason": why, "reply_limit": reply_limit(it.platform, it.kind) if ok else None,
+        "can_reply": ok, "reply_blocked_reason": why,
+        "reply_limit": reply_limit(it.platform, it.kind) if ok or hand else None, "by_hand": hand,
         "can_like": can_like(it), "permission_issue": perm_issue,
     }
 
@@ -302,6 +307,77 @@ async def suggest(item_id: uuid.UUID, ctx: Context = Depends(require("inbox.repl
     return {"suggestions": options, "products": (it.raw or {}).get("products") or []}
 
 
+class MessageIn(BaseModel):
+    platform: Literal["linkedin_person", "linkedin_org"] = "linkedin_person"
+    author_name: str = Field(..., min_length=1, max_length=200)
+    headline: str | None = Field(None, max_length=300)
+    author_url: str | None = Field(None, max_length=1000)
+    text: str = Field(..., min_length=1, max_length=by_hand.MAX_TEXT)
+    sent_at: datetime | None = None
+    conversation_url: str | None = Field(None, max_length=2000)
+    account_id: uuid.UUID | None = None
+    suggest: bool = True
+
+
+@router.post("/messages", status_code=201)
+async def add_message(body: MessageIn, ctx: Context = Depends(require("inbox.reply"))):
+    """Add a message a platform doesn't let apps read (LinkedIn): pasted by a person, answered on LinkedIn."""
+    sent = body.sent_at
+    if sent and sent.tzinfo is None:
+        sent = sent.replace(tzinfo=UTC)
+    if sent and sent > datetime.now(UTC) + timedelta(minutes=5):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The time it was sent can't be in the future.")
+    try:
+        it, created = await by_hand.add(
+            ctx.session, ctx.org_id, platform=body.platform, author_name=body.author_name, text=body.text,
+            headline=body.headline, author_url=body.author_url, sent_at=sent, url=body.conversation_url,
+            account_id=body.account_id, via="paste", extra={"added_by": str(ctx.user.id)})
+    except by_hand.ByHandError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    await ctx.session.commit()
+    from app.services.inbox import sentiment
+
+    if created:
+        try:
+            await sentiment.classify(ctx.session, [it])
+            await ctx.session.commit()
+        except Exception:  # noqa: BLE001 - the keyword fallback runs inside; never lose the message over it
+            await ctx.session.rollback()
+        audit.record(ctx.session, action="inbox.message_added", organization_id=ctx.org_id, actor=ctx.user,
+                     entity_type="inbox_item", entity_id=it.id, summary=f"Added a {_label(it.platform)} message from {it.author_name}",
+                     details={"platform": it.platform})
+        await ctx.session.commit()
+    warning = None
+    if body.suggest and not it.ai_suggestions:
+        try:
+            thread = await thread_of(ctx.session, it)
+            it.ai_suggestions = await suggest_replies(ctx.session, it, thread, None) or []
+            await ctx.session.commit()
+        except (NoProviderError, AllProvidersFailed, ValueError) as e:
+            await ctx.session.commit()
+            warning = f"Added. Suggested replies couldn't be written now ({str(e)[:200]}); press Suggest replies to try again."
+    return {**await _detail(ctx, it), "created": created, "warning": warning}
+
+
+class SentIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=by_hand.MAX_TEXT)
+
+
+@router.post("/items/{item_id}/sent-by-hand")
+async def sent_by_hand(item_id: uuid.UUID, body: SentIn, ctx: Context = Depends(require("inbox.reply"))):
+    """Record a reply the person sent on LinkedIn themselves."""
+    it = await _get(ctx, item_id)
+    try:
+        await by_hand.mark_sent(ctx.session, it, body.text, ctx.user)
+    except by_hand.ByHandError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    audit.record(ctx.session, action="inbox.reply", organization_id=ctx.org_id, actor=ctx.user, entity_type="inbox_item",
+                 entity_id=it.id, summary=f"Answered {it.author_name or 'a message'} on {_label(it.platform)} (sent by hand)",
+                 details={"platform": it.platform, "by_hand": True})
+    await ctx.session.commit()
+    return await _detail(ctx, it)
+
+
 @router.post("/items/{item_id}/like")
 async def like(item_id: uuid.UUID, ctx: Context = Depends(require("inbox.reply"))):
     it = await _get(ctx, item_id)
@@ -324,7 +400,7 @@ async def refresh(body: RefreshIn | None = None, ctx: Context = Depends(require(
     what = (body or RefreshIn()).what
     jobs = {}
     if what in ("comments", "all"):
-        j = await enqueue(ctx.session, "inbox.sync", ctx.org_id, {}, dedupe_key=f"inbox.sync:{ctx.org_id}",
+        j = await enqueue(ctx.session, "inbox.sync", ctx.org_id, {"force": True}, dedupe_key=f"inbox.sync:{ctx.org_id}",
                           max_attempts=1, priority=3, created_by=ctx.user.id)
         jobs["comments"] = j.id
     if what in ("mentions", "all"):
@@ -395,7 +471,9 @@ async def inbox_status(ctx: Context = Depends(require("inbox.view"))):
                         "needs": spec["needs"], "interval_minutes": spec["interval_minutes"],
                         "can_reply": sid in LISTEN_REPLY_PLATFORMS, "last_run_at": s.get("last_run_at"),
                         "ok": s.get("ok"), "message": s.get("message"), "found": s.get("found")})
+    boxes = await mail_alerts.mailboxes(ctx.session)
     return {"accounts": accounts, "open_posts": open_posts, "sources": sources, "sync_platforms": SYNC_PLATFORMS,
+            "mail_alerts": mail_alerts.status(settings, boxes),
             "keywords": settings.keywords or [], "last_digest_at": state.get("last_digest_at")}
 
 

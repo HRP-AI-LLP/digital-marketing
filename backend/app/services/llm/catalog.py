@@ -328,6 +328,20 @@ CATALOG: list[ProviderSpec] = [
               ("security", "Security (ssl, starttls or none)", False), ("username", "Username (usually the full email address)", False),
               ("password", "Password / app password", True), ("from_email", "Send from (email address)", False),
               ("from_name", "Sender name (e.g. HRP AI LLP)", False), ("reply_to", "Replies go to (optional)", False))),
+    P("imap", "imap", "Email inbox (IMAP): LinkedIn message alerts", "imap", key=False,
+      free="Free: the mailbox your LinkedIn account sends notifications to (Gmail, GoDaddy, Zoho, Outlook…)",
+      docs="https://www.linkedin.com/mypreferences/d/categories/notifications",
+      fields=(("host", "IMAP server", False), ("port", "Port", False),
+              ("security", "Security (ssl, starttls or none)", False), ("username", "Username (usually the full email address)", False),
+              ("password", "Password / app password", True), ("folder", "Folder (optional, default INBOX)", False)),
+      setup=("LinkedIn has no API for reading messages, but it emails you each new message. The Inbox reads those "
+             "alerts from this mailbox at every sync and adds them as LinkedIn messages (read-only: nothing is "
+             "marked read, moved or deleted).",
+             "Use the address your LinkedIn account sends notifications to, and keep Messages emails on in LinkedIn → "
+             "Settings → Notifications → Messages.",
+             "Gmail: turn on 2-step verification and create an app password (Google account → Security → App "
+             "passwords). Zoho: an app-specific password. GoDaddy Professional Email: the mailbox password.",
+             "Long messages may be cut short in LinkedIn's emails; open the conversation on LinkedIn to read it in full.")),
     P("telegram", "telegram", "Telegram bot", "telegram", key=True, free="Free", docs="https://t.me/BotFather",
       fields=(("bot_username", "Bot username (without @)", False),)),
 ]

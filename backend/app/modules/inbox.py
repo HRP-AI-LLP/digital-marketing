@@ -6,9 +6,9 @@ import uuid
 from sqlalchemy import select
 
 from app.core.db import platform_session
-from app.models import SocialAccount
+from app.models import ProviderConfig, SocialAccount
 from app.models.inbox import InboxSettings
-from app.services.inbox import autoreply, listening, sentiment
+from app.services.inbox import autoreply, listening, mail_alerts, sentiment
 from app.services.inbox.base import SYNC_PLATFORMS
 from app.services.inbox.sync import get_settings, notify_new, sync_accounts
 from app.services.jobs import JobContext, enqueue_now, handler, org_ids_active, periodic
@@ -24,14 +24,26 @@ async def inbox_sync(ctx: JobContext) -> dict:
     """payload: {"account_id": "..."} to sync one account only."""
     aid = ctx.payload.get("account_id")
     r = await sync_accounts(ctx.session, ctx.org_id, uuid.UUID(str(aid)) if aid else None)
-    sent = await notify_new(ctx.session, ctx.org_id, r["notify"])
+    mailed: list = []
+    if not aid:  # LinkedIn messages from LinkedIn's email alerts (Email inbox integrations)
+        try:
+            settings = await get_settings(ctx.session, ctx.org_id)
+            mailed = await mail_alerts.collect(ctx.session, ctx.org_id, settings, force=bool(ctx.payload.get("force")))
+            await ctx.session.commit()
+            if mailed:
+                await sentiment.classify(ctx.session, mailed)
+                await ctx.session.commit()
+        except Exception:  # noqa: BLE001 - never fail the sync over the mailbox
+            log.exception("LinkedIn email alerts failed for org %s", ctx.org_id)
+            await ctx.session.rollback()
+    sent = await notify_new(ctx.session, ctx.org_id, [*r["notify"], *mailed])
     accounts = r["accounts"]
     try:
         auto = await autoreply.process(ctx.session, ctx.org_id)
     except Exception:  # noqa: BLE001 - replies are extra; never fail the sync over them
         log.exception("auto-replies failed for org %s", ctx.org_id)
         auto = {"error": True}
-    return {"new": len([c for c in r["created"] if not c.is_own]), "notified": sent, "auto_replies": auto,
+    return {"new": len([c for c in r["created"] if not c.is_own]), "linkedin_emails": len(mailed), "notified": sent, "auto_replies": auto,
             "problems": [v.get("message") for v in accounts.values() if not v.get("ok", True) and v.get("message")][:5]}
 
 
@@ -53,8 +65,11 @@ async def inbox_listen(ctx: JobContext) -> dict:
 
 async def _orgs_with_accounts() -> set[uuid.UUID]:
     async with platform_session() as s:
-        return set((await s.scalars(select(SocialAccount.organization_id).where(
+        orgs = set((await s.scalars(select(SocialAccount.organization_id).where(
             SocialAccount.platform.in_(SYNC_PLATFORMS), SocialAccount.status == "connected").distinct())).all())
+        orgs |= set((await s.scalars(select(ProviderConfig.organization_id).where(
+            ProviderConfig.kind == mail_alerts.KIND, ProviderConfig.enabled.is_(True)).distinct())).all())
+        return orgs
 
 
 async def _orgs_listening() -> set[uuid.UUID]:
@@ -78,3 +93,13 @@ async def schedule_inbox_listen() -> None:
     for org_id in await org_ids_active():
         if org_id in wanted:
             await enqueue_now("inbox.listen", org_id, {}, dedupe_key=f"inbox.listen:{org_id}", max_attempts=1, priority=8)
+
+
+from app.api.integrations import tester  # noqa: E402
+
+
+@tester("imap")
+async def _test_imap(cfg: ProviderConfig) -> str:
+    import asyncio
+
+    return await asyncio.wait_for(asyncio.to_thread(mail_alerts.check, mail_alerts._sec(cfg)), timeout=120)

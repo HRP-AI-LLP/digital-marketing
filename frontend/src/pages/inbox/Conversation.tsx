@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronRight, ExternalLink, Flag, Heart, Mail, Send, Sparkles,
+  Archive, ArchiveRestore, ArrowLeft, CheckCheck, ChevronDown, ChevronRight, Copy, ExternalLink, Flag, Heart, Mail, Send, Sparkles,
 } from "lucide-react";
 import { api } from "../../api/client";
 import { useAuth } from "../../auth/AuthContext";
@@ -110,6 +110,16 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
       el?.setSelectionRange(pos, pos);
     });
   };
+  // LinkedIn messages: the reply is sent on LinkedIn by the person, then recorded here.
+  const markSent = useMutation({
+    mutationFn: () => api<Detail>(`/inbox/items/${id}/sent-by-hand`, { method: "POST", json: { text } }),
+    onSuccess: (d) => { setText(""); setNotice("Marked as sent."); refresh(d); },
+  });
+  const [copied, setCopied] = useState(false);
+  const copyAndOpen = async (url: string | null) => {
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 4000); } catch { /* clipboard blocked: the text is still in the box */ }
+    if (url) window.open(url, "_blank", "noopener,noreferrer");
+  };
   const like = useMutation({
     mutationFn: () => api<{ liked_at: string }>(`/inbox/items/${id}/like`, { method: "POST" }),
     onSuccess: (r) => qc.setQueryData<Detail>(["inbox-item", id], (d) => d && { ...d, item: { ...d.item, liked_at: r.liked_at } }),
@@ -134,6 +144,7 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="truncate font-semibold">{it.author.name || it.author.handle || "Someone"}</span>
+            {it.headline && <span className="truncate text-xs text-muted">{it.headline}</span>}
             {it.priority && <UrgentChip />}
             <SentimentChip s={it.sentiment} />
             <KindChip item={it} />
@@ -220,7 +231,7 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
 
       {/* composer */}
       <div className="border-t border-line bg-surface px-5 py-4">
-        {!d.can_reply ? (
+        {!d.can_reply && !(d.by_hand && canAct) ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-canvas px-3.5 py-3 text-sm text-muted">
             <span>{d.reply_blocked_reason}</span>
             {it.url && <a href={it.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 font-medium text-primary-700 hover:underline">{openLabel(it.platform, it.platform_label)} <ExternalLink size={13} /></a>}
@@ -228,7 +239,14 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
         ) : !canAct ? (
           <p className="text-sm text-muted">You can read the inbox. Ask an administrator for the inbox reply permission to answer.</p>
         ) : (
-          <form onSubmit={(e) => { e.preventDefault(); if (text.trim() && !over) reply.mutate(); }}>
+          <form onSubmit={(e) => { e.preventDefault(); if (text.trim() && !over) (d.by_hand ? markSent : reply).mutate(); }}>
+            {d.by_hand && (
+              <div className="mb-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                LinkedIn doesn't let apps send messages. Pick or write a reply, press <b>Copy and open LinkedIn</b>, paste
+                it into the conversation there and send it, then press <b>Mark as sent</b>.
+                {it.via === "email" && " This came from LinkedIn's email alert: long messages may be cut short, so check the whole message on LinkedIn."}
+              </div>
+            )}
             {it.auto_reply?.state === "drafted" && (
               <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-secondary-200 bg-accent-tint/60 px-3 py-2 text-xs text-slate-700">
                 <Sparkles size={14} className="text-secondary-600" />
@@ -268,13 +286,14 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
               </div>
             )}
             {reply.error && <div className="mb-2"><Alert>{(reply.error as Error).message}</Alert></div>}
+            {markSent.error && <div className="mb-2"><Alert>{(markSent.error as Error).message}</Alert></div>}
             {suggest.error && <div className="mb-2"><Alert tone="warn">{(suggest.error as Error).message}</Alert></div>}
-            {notice && !reply.error && <div className="mb-2"><Alert tone="info">{notice}</Alert></div>}
+            {notice && !reply.error && !markSent.error && <div className="mb-2"><Alert tone="info">{notice}</Alert></div>}
             <label htmlFor="inbox-reply" className="sr-only">Your reply</label>
-            <Textarea id="inbox-reply" rows={3} value={text} placeholder={`Reply to ${it.author.name || "them"} on ${it.platform_label}…`}
+            <Textarea id="inbox-reply" rows={3} value={text} placeholder={d.by_hand ? `Your reply to ${it.author.name || "them"} (you send it on LinkedIn)…` : `Reply to ${it.author.name || "them"} on ${it.platform_label}…`}
               onChange={(e) => { setText(e.target.value); setNotice(null); }}
               onSelect={(e) => { caret.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd]; }}
-              onKeyDown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() && !over) reply.mutate(); }} />
+              onKeyDown={(e) => { if (!d.by_hand && (e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() && !over) reply.mutate(); }} />
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <SavedRepliesPicker itemId={it.id} platform={it.platform} onInsert={insertSaved} />
               <span className="flex items-center gap-0.5" aria-label="Add an emoji">
@@ -288,9 +307,20 @@ export default function Conversation({ id, onBack, people }: { id: string; onBac
                 {suggest.isPending ? "Writing suggestions…" : it.ai_suggestions.length ? "New suggestions" : "Suggest replies"}
               </Button>
               <span className={`ml-auto text-xs tabular-nums ${over ? "font-semibold text-danger" : "text-muted"}`}>{text.length} / {limit}</span>
-              <Button type="submit" disabled={!text.trim() || over || reply.isPending}>
-                <Send size={15} /> {reply.isPending ? "Sending…" : "Send reply"}
-              </Button>
+              {d.by_hand ? (
+                <>
+                  <Button type="button" variant="secondary" disabled={!text.trim() || over} onClick={() => copyAndOpen(it.url)}>
+                    <Copy size={15} /> {copied ? "Copied: paste it on LinkedIn" : "Copy and open LinkedIn"}
+                  </Button>
+                  <Button type="submit" disabled={!text.trim() || over || markSent.isPending} title="Record the reply you sent on LinkedIn">
+                    <CheckCheck size={15} /> {markSent.isPending ? "Saving…" : "Mark as sent"}
+                  </Button>
+                </>
+              ) : (
+                <Button type="submit" disabled={!text.trim() || over || reply.isPending}>
+                  <Send size={15} /> {reply.isPending ? "Sending…" : "Send reply"}
+                </Button>
+              )}
             </div>
           </form>
         )}

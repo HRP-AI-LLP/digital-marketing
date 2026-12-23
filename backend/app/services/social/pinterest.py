@@ -18,6 +18,25 @@ SCOPES = ["boards:read", "boards:write", "pins:read", "pins:write", "user_accoun
 TRIAL_BLOCKED = ("Pinterest only lets apps with Trial access create test pins, not real ones. Until Pinterest "
                  "approves Standard access for your app, Pinterest posts are handed to you to pin by hand (download the "
                  "image and copy the text below). Apply for Standard access in the Pinterest developer portal → your app.")
+
+
+def site_blocked(link: str | None) -> str:
+    from urllib.parse import urlsplit
+
+    host = ""
+    try:
+        host = (urlsplit(link or "").hostname or "").removeprefix("www.")
+    except ValueError:
+        pass
+    site = host or "your website"
+    tried = f"with the link to {site} and again without it" if link else "even though it has no link"
+    return (f"Pinterest refused this pin (\"Sorry! This site doesn't allow you to save Pins\") {tried}, so Pinterest "
+            f"has most likely flagged {site} as spam. Its filter does this to new sites, often by mistake. The pin is "
+            f"handed to you to post by hand. To fix it for good, try saving a pin from https://{host or 'your website'} "
+            "on pinterest.com yourself; if Pinterest blocks it there too, ask Pinterest to review the site in the "
+            "Pinterest Help Centre (search \"blocked website\"). Once it's unblocked, Publish now works again.")
+
+
 MEDIA_POLLS = 60
 MEDIA_POLL_SECONDS = 5
 
@@ -207,6 +226,7 @@ async def publish(session, post: Post, account: SocialAccount, media: list[Media
         else:
             body["media_source"] = {"source_type": "image_base64", **_b64(images[0])}
         r = await c.post(f"{base}/pins", headers=_bearer(tok), json=body)
+        tried_link = body.get("link")
         if not r.is_success and body.get("link") and "allow you to save pins" in common.error_message(r).lower():
             # Pinterest blocks the linked site (or treats the link as a redirect). Pin it without the link rather
             # than not at all, and say so on the post.
@@ -218,6 +238,12 @@ async def publish(session, post: Post, account: SocialAccount, media: list[Media
                 add_warning(post, f"Pinterest refused the link {blocked} (\"This site doesn't allow you to save Pins\"), "
                                   "so the pin was posted without a link. Pinterest may have flagged that site; you can "
                                   "add the link to the pin on Pinterest by hand.")
+        if not r.is_success and "allow you to save pins" in common.error_message(r).lower():
+            # Refused with the link and again without it: Pinterest has flagged the site itself (its spam filter
+            # does this to new sites, often by mistake). Hand this pin to a person instead of failing it.
+            e = PublishError(site_blocked(tried_link or post.link_url))
+            e.hand_over = True
+            raise e
         if not r.is_success and "trial access" in common.error_message(r).lower():
             e = PublishError(TRIAL_BLOCKED)
             e.manual_fallback = True  # hand the pin to a person instead of failing every day

@@ -85,6 +85,10 @@ class Capability:
     message_note: str = ""
 
 
+LINKEDIN_MESSAGES = ("LinkedIn has no API for reading messages. Add one with Add a message, or connect the mailbox your "
+                     "LinkedIn message emails go to (Integrations → Email inbox) and new messages come in by themselves. "
+                     "You send the reply on LinkedIn and mark it as sent here.")
+
 CAPABILITIES: dict[str, Capability] = {
     "facebook_page": Capability(
         "Facebook page", True, True, like=True, max_reply_chars=8000,
@@ -121,12 +125,14 @@ CAPABILITIES: dict[str, Capability] = {
         read_permissions=("r_organization_social", "r_organization_social_feed"), reply_permissions=("w_organization_social_feed",),
         note="Comments, replies and reactions on your company page posts from the last 30 days (also posts made on "
              "LinkedIn itself), plus posts that mention your page and reshares. LinkedIn doesn't share members' "
-             "names with apps, so they show as LinkedIn member, and it has no API for page messages."),
+             "names with apps, so they show as LinkedIn member, and it has no API for page messages.",
+        message_note=LINKEDIN_MESSAGES),
     "linkedin_person": Capability(
         "LinkedIn profile", True, False, read_permissions=("r_member_postAnalytics",),
         note="LinkedIn doesn't let apps read the comments or reactions on a personal profile's posts (only approved "
              "partners get that). It does share how many comments, reactions and reshares each post has: the Activity "
-             "tab shows them as they grow, for posts published from the studio. Open the post on LinkedIn to reply."),
+             "tab shows them as they grow, for posts published from the studio. Open the post on LinkedIn to reply.",
+        message_note=LINKEDIN_MESSAGES),
     "pinterest": Capability(
         "Pinterest", False, False,
         note="Pinterest's API has no access to comments. Open each pin on Pinterest to read and answer comments."),
@@ -136,7 +142,8 @@ CAPABILITIES: dict[str, Capability] = {
 SYNC_PLATFORMS = [p for p, c in CAPABILITIES.items() if c.sync]
 # Activity: reactions, reshares and (LinkedIn profiles) comment / reaction counts. Shown in the Activity tab, already read: nothing to answer, no notifications.
 ACTIVITY_KINDS = ("reaction", "share", "count")  # count: LinkedIn profile post counts
-MESSAGE_REPLY_CHARS = {"facebook_page": 2000, "instagram": 1000, "bluesky": 1000, "mastodon": 500}
+MESSAGE_REPLY_CHARS = {"facebook_page": 2000, "instagram": 1000, "bluesky": 1000, "mastodon": 500,
+                       "linkedin_person": 8000, "linkedin_org": 8000}  # LinkedIn: answered by hand (by_hand.py)
 OPEN_ONLY_PLATFORMS = ["linkedin_person", "pinterest"]
 
 LISTENING_SOURCES: dict[str, dict] = {

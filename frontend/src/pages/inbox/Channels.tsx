@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, ExternalLink, Link2Off, PlugZap } from "lucide-react";
+import { AlertTriangle, AtSign, CheckCircle2, ExternalLink, Link2Off, PlugZap } from "lucide-react";
 import { api } from "../../api/client";
 import { useAuth } from "../../auth/AuthContext";
 import { Button, Card } from "../../components/ui";
@@ -85,6 +85,7 @@ export default function Channels({ status }: { status: Status }) {
               );
             })}
           </ul>
+          <MailAlerts status={status} />
           {missing.length > 0 && (
             <details className="mt-4 text-sm">
               <summary className="cursor-pointer font-medium text-primary-700">How to add more platforms</summary>
@@ -137,6 +138,46 @@ function ProfileCountsButton({ accountId }: { accountId: string }) {
         <PlugZap size={13} /> {go.isPending ? "Opening LinkedIn…" : "Turn on post counts"}
       </Button>
       {go.error && <p className="mt-1 text-xs text-danger">{(go.error as Error).message}</p>}
+    </div>
+  );
+}
+
+
+// LinkedIn messages come in through LinkedIn's own email alerts (Email inbox integrations).
+function MailAlerts({ status }: { status: Status }) {
+  const { can } = useAuth();
+  const boxes = status.mail_alerts ?? [];
+  const hasLinkedIn = status.accounts.some((a) => a.platform.startsWith("linkedin"));
+  if (!boxes.length && !hasLinkedIn) return null;
+  return (
+    <div className="mt-5 border-t border-line pt-4 text-sm">
+      <h3 className="mb-1 flex items-center gap-1.5 font-semibold"><AtSign size={15} className="text-muted" /> LinkedIn messages by email</h3>
+      {boxes.length === 0 ? (
+        <p className="text-xs text-muted">
+          LinkedIn has no API for messages, but it emails you each one. Connect the mailbox those emails go to and new
+          LinkedIn messages come into the Messages tab by themselves (read-only: nothing is marked read or moved).{" "}
+          {can("integration.manage") ? <Link to="/settings/integrations" className="font-medium text-primary-700 hover:underline">Add an Email inbox</Link>
+            : "Ask an administrator to add an Email inbox in Integrations."}
+          {" "}Or paste one with Add a message.
+        </p>
+      ) : (
+        <ul className="space-y-2">
+          {boxes.map((b) => (
+            <li key={b.id} className="text-xs">
+              <div className="flex items-center gap-1.5">
+                <span className="font-medium text-ink">{b.name}</span>
+                {b.ok === false ? <AlertTriangle size={13} className="text-amber-600" aria-label="Needs attention" />
+                  : b.ok ? <CheckCircle2 size={13} className="text-emerald-600" aria-label="Working" /> : null}
+              </div>
+              <div className="text-muted">
+                {b.address}{b.folder !== "INBOX" ? ` · ${b.folder}` : ""} · {b.last_run_at ? `checked ${ago(b.last_run_at)}` : "not checked yet"}
+                {b.ok && b.added ? ` · ${b.added} new` : ""}
+              </div>
+              {b.ok === false && b.message && <div className="mt-1 rounded-md bg-amber-50 px-2.5 py-2 text-amber-900">{b.message}</div>}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

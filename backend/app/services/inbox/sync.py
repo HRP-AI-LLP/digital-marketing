@@ -211,6 +211,10 @@ async def notify_new(session: AsyncSession, org_id: uuid.UUID, items: list[Inbox
 
 # ------------------------------------------------------------------ actions
 async def thread_of(session: AsyncSession, item: InboxItem) -> list[InboxItem]:
+    if item.thread_key and item.thread_key.startswith("dm:"):  # messages answered by hand (by_hand.py)
+        rows = (await session.scalars(select(InboxItem).where(InboxItem.thread_key == item.thread_key)
+                .order_by(InboxItem.published_at.asc().nulls_first(), InboxItem.created_at.asc()).limit(100))).all()
+        return list(rows) or [item]
     if not item.thread_key or not item.social_account_id:
         return [item]
     rows = (await session.scalars(select(InboxItem).where(
@@ -222,6 +226,10 @@ async def thread_of(session: AsyncSession, item: InboxItem) -> list[InboxItem]:
 def can_reply(item: InboxItem) -> tuple[bool, str | None]:
     if item.is_own:
         return False, "This is your own reply."
+    if (item.raw or {}).get("by_hand"):
+        from app.services.inbox.by_hand import REASON
+
+        return False, REASON
     if item.kind == "count":
         return False, "LinkedIn doesn't let apps read or answer profile comments. Open the post to reply there."
     if item.kind in ACTIVITY_KINDS:

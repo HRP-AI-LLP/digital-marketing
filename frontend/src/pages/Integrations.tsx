@@ -35,11 +35,11 @@ const GROUPS: { id: string; label: string; kinds: string[]; blurb: string }[] = 
   { id: "web", label: "Search, data, hosting", kinds: ["search", "seo_data", "social_data", "media_host"], blurb: "Web search finds competitors and powers listening and the free keyword tools (DuckDuckGo works free without a key). All other keys here are optional: DataForSEO (paid) adds search volumes, keyword difficulty and exact Google rankings; a free YouTube Data API key and an X API token (paid) add detail to Social presence and Listening. Instagram, Threads and Google Business Profile fetch images from a public URL, so a media host is needed for them." },
   { id: "apps", label: "Social apps", kinds: ["social_app", "google"], blurb: "Your developer app credentials. They let you connect accounts on the Social accounts page." },
   { id: "website", label: "Website", kinds: ["website"], blurb: "Your company website, so SEO articles can be published from the article page. WordPress needs only a free application password (Users → Profile → Application passwords). Free Yoast SEO, Rank Math and Redirection plugins are used when present, never required. For a custom site (React, Next.js…), give a webhook address that receives a signed JSON copy of each article; or use “Download for website” instead." },
-  { id: "notify", label: "Email, Telegram", kinds: ["smtp", "telegram"], blurb: "How notifications leave the app. Each person chooses what they receive in Notifications." },
+  { id: "notify", label: "Email, Telegram", kinds: ["smtp", "imap", "telegram"], blurb: "How notifications leave the app (each person chooses what they receive in Notifications), and an Email inbox (IMAP) that brings LinkedIn's message alerts into the Inbox, since LinkedIn has no API for reading messages." },
 ];
 const KIND_LABEL: Record<string, string> = {
   llm: "Text model", image: "Images", video: "AI video", tts: "Voice-over", stock: "Stock media", search: "Web search",
-  media_host: "Media hosting", social_data: "Public social data", social_app: "Social app", google: "Google", smtp: "Email", telegram: "Telegram", website: "Website", seo_data: "Keyword data (optional)",
+  media_host: "Media hosting", social_data: "Public social data", social_app: "Social app", google: "Google", smtp: "Email", imap: "Email inbox", telegram: "Telegram", website: "Website", seo_data: "Keyword data (optional)",
 };
 const TYPE_LABEL: Record<string, string> = {
   chat: "Text", embed: "Embeddings", image: "Image", voice: "Voice", tts_model: "Speech model", video: "Video", other: "Other",
@@ -219,6 +219,9 @@ function ProviderForm({ spec, existing, onClose }: { spec: Spec; existing?: Prov
         {spec.id === "smtp" && (
           <SmtpPresets onPick={(p) => setSecrets({ ...secrets, host: p.host, port: p.port, security: p.security,
             from_email: secrets.from_email || secrets.username || "" })} />
+        )}
+        {spec.id === "imap" && (
+          <SmtpPresets presets={IMAP_PRESETS} onPick={(p) => setSecrets({ ...secrets, host: p.host, port: p.port, security: p.security })} />
         )}
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Name"><Input required value={name} onChange={(e) => setName(e.target.value)} /></Field>
@@ -680,15 +683,30 @@ const SMTP_PRESETS = [
   { id: "outlook", label: "Outlook.com / Hotmail", host: "smtp-mail.outlook.com", port: "587", security: "starttls", note: "" },
 ];
 
-function SmtpPresets({ onPick }: { onPick: (p: { host: string; port: string; security: string }) => void }) {
+// Reading LinkedIn's message alerts (Email inbox integration).
+const IMAP_PRESETS = [
+  { id: "google", label: "Gmail / Google Workspace", host: "imap.gmail.com", port: "993", security: "ssl",
+    note: "Turn on 2-step verification and use an app password (Google account → Security → App passwords). IMAP is on by default." },
+  { id: "godaddy", label: "GoDaddy Professional Email", host: "imap.secureserver.net", port: "993", security: "ssl",
+    note: "Username is your full address; the password is that mailbox's password." },
+  { id: "zoho", label: "Zoho Mail (India)", host: "imap.zoho.in", port: "993", security: "ssl",
+    note: "Turn on IMAP access in Zoho Mail settings, and use an app-specific password if two-factor sign-in is on." },
+  { id: "outlook", label: "Outlook.com / Microsoft 365", host: "outlook.office365.com", port: "993", security: "ssl",
+    note: "Microsoft has switched off password sign-in for IMAP on most mailboxes; if the test is refused, forward LinkedIn's emails to a Gmail or Zoho address and use that." },
+];
+
+function SmtpPresets({ onPick, presets = SMTP_PRESETS }: {
+  onPick: (p: { host: string; port: string; security: string }) => void;
+  presets?: { id: string; label: string; host: string; port: string; security: string; note: string }[];
+}) {
   const [id, setId] = useState("");
-  const p = SMTP_PRESETS.find((x) => x.id === id);
+  const p = presets.find((x) => x.id === id);
   return (
     <div className="rounded-lg border border-line bg-primary-50/40 p-3">
       <Field label="Quick setup: which email provider?">
-        <Select value={id} onChange={(e) => { setId(e.target.value); const x = SMTP_PRESETS.find((y) => y.id === e.target.value); if (x) onPick(x); }}>
+        <Select value={id} onChange={(e) => { setId(e.target.value); const x = presets.find((y) => y.id === e.target.value); if (x) onPick(x); }}>
           <option value="">Choose to fill in the server settings…</option>
-          {SMTP_PRESETS.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}
+          {presets.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}
         </Select>
       </Field>
       {p?.note && <p className="mt-2 text-sm text-muted">{p.note}</p>}
