@@ -240,7 +240,7 @@ function ProviderForm({ spec, existing, onClose }: { spec: Spec; existing?: Prov
           ))}
         </div>
         {spec.fields.some((f) => f.name === "workflow_json") && (
-          <Field label="ComfyUI workflow (API format JSON)" hint="Use {{prompt}}, {{negative}}, {{width}}, {{height}} and {{seed}} where values should go.">
+          <Field label="ComfyUI workflow (optional)" hint="Leave empty to use the built-in workflow for the model you choose (Z-Image Turbo, or any checkpoint). For your own graph: Workflow → Export (API), and use {{prompt}}, {{negative}}, {{width}}, {{height}} and {{seed}} where values should go.">
             <Textarea rows={6} className="font-mono text-xs" value={secrets.workflow_json ?? ""} onChange={set("workflow_json")} />
           </Field>
         )}

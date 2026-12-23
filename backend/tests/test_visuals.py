@@ -459,3 +459,20 @@ async def test_demo_behind_a_sign_in(client, signin_site):
     r = await client.put("/content/brand/visuals", headers=o["h"], json={"demos": [{"product": "HRP HRMS", "clear_login": True,
                                                                                    "urls": [f"{signin_site}/login.html"]}]})
     assert r.json()["demos"][0]["has_password"] is False
+
+
+def test_comfy_builds_a_workflow_for_the_chosen_model():
+    """No workflow pasted: Z-Image Turbo (diffusion model + Qwen encoder) and plain checkpoints get a ready graph."""
+    from app.services import image_gen
+
+    opts = {"UNETLoader": ["z_image_turbo_bf16.safetensors"], "CheckpointLoaderSimple": ["sdxl.safetensors"],
+            "CLIPLoader": ["qwen_3_4b.safetensors"], "VAELoader": ["ae.safetensors"]}
+    wf = image_gen.comfy_default_workflow(opts, "z_image_turbo_bf16.safetensors", "a cat", "", 1024, 768, 7)
+    assert wf["1"]["inputs"]["unet_name"] == "z_image_turbo_bf16.safetensors"
+    assert wf["2"]["inputs"] == {"clip_name": "qwen_3_4b.safetensors", "type": "lumina2"}
+    assert wf["5"]["inputs"]["text"] == "a cat" and wf["7"]["inputs"]["width"] == 1024 and wf["8"]["inputs"]["seed"] == 7
+    assert wf["10"]["class_type"] == "SaveImage"
+    wf = image_gen.comfy_default_workflow(opts, "sdxl.safetensors", "a dog", "", 512, 512, 1)
+    assert wf["1"]["class_type"] == "CheckpointLoaderSimple" and wf["2"]["inputs"]["text"] == "a dog"
+    with pytest.raises(image_gen.ImageGenError):
+        image_gen.comfy_default_workflow({"UNETLoader": ["flux.safetensors"]}, "flux.safetensors", "x", "", 512, 512, 1)

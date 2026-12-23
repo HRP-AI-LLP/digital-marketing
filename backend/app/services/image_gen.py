@@ -318,7 +318,7 @@ async def _a1111(cfg, model, prompt, negative, width, height, seed) -> bytes:
 def comfy_workflow(raw: str, prompt: str, negative: str, width: int, height: int, seed: int) -> dict:
     """Fill {{prompt}}, {{negative}}, {{width}}, {{height}}, {{seed}} in an API-format ComfyUI workflow."""
     if not raw or not raw.strip():
-        raise ImageGenError("ComfyUI needs a workflow: export it with 'Save (API format)' and paste it in the integration.")
+        raise ImageGenError("ComfyUI needs a workflow: in ComfyUI use Workflow → Export (API) and paste the file in the integration.")
 
     def s(v: str) -> str:
         return json.dumps(v)[1:-1]  # JSON-escape without the quotes
@@ -338,6 +338,66 @@ def comfy_workflow(raw: str, prompt: str, negative: str, width: int, height: int
     return wf
 
 
+# ---------------------------------------------------------------- ComfyUI without a pasted workflow
+async def _comfy_options(http: httpx.AsyncClient, base: str) -> dict[str, list[str]]:
+    """The model files ComfyUI has, per loader node."""
+    out: dict[str, list[str]] = {}
+    for node, field in (("CheckpointLoaderSimple", "ckpt_name"), ("UNETLoader", "unet_name"),
+                        ("CLIPLoader", "clip_name"), ("VAELoader", "vae_name")):
+        try:
+            r = await http.get(f"{base}/object_info/{node}")
+            out[node] = [n for n in r.json()[node]["input"]["required"][field][0] if isinstance(n, str)] if r.is_success else []
+        except Exception:  # noqa: BLE001 - an older ComfyUI without that node
+            out[node] = []
+    return out
+
+
+def comfy_default_workflow(opts: dict[str, list[str]], model: str | None, prompt: str, negative: str,
+                           width: int, height: int, seed: int) -> dict:
+    """A ready-made workflow for the chosen model, so nothing has to be pasted:
+    - a diffusion model with a Qwen text encoder (Z-Image Turbo, Lumina 2): ComfyUI's own Z-Image template;
+    - a checkpoint (SD 1.5, SDXL and similar): the standard text-to-image graph."""
+    unets, ckpts = opts.get("UNETLoader") or [], opts.get("CheckpointLoaderSimple") or []
+    clips, vaes = opts.get("CLIPLoader") or [], opts.get("VAELoader") or []
+    pick = model if model in unets or model in ckpts else None
+    if pick is None:
+        pick = next((u for u in unets if "z_image" in u.lower() or "lumina" in u.lower()), None) or (ckpts[0] if ckpts else None)
+    if pick in unets:
+        clip = next((c for c in clips if "qwen" in c.lower()), None)
+        vae = next((v for v in vaes if v.lower().startswith("ae")), None) or (vaes[0] if vaes else None)
+        if not clip or not vae:
+            raise ImageGenError("ComfyUI: this diffusion model needs a Qwen text encoder and a VAE (ae.safetensors) in "
+                                "ComfyUI's models folders, or paste your own workflow (Workflow → Export (API)).")
+        return {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": pick, "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "lumina2"}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+            "4": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0}},
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": negative or ""}},
+            "7": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
+            "8": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0],
+                                                     "latent_image": ["7", 0], "seed": seed, "steps": 8, "cfg": 1.0,
+                                                     "sampler_name": "res_multistep", "scheduler": "simple", "denoise": 1.0}},
+            "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+            "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": "hrp-studio"}},
+        }
+    if pick in ckpts:
+        return {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": pick}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": prompt}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["1", 1], "text": negative or "blurry, low quality, text, watermark"}},
+            "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
+            "5": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0],
+                                                     "latent_image": ["4", 0], "seed": seed, "steps": 25, "cfg": 6.5,
+                                                     "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
+            "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+            "7": {"class_type": "SaveImage", "inputs": {"images": ["6", 0], "filename_prefix": "hrp-studio"}},
+        }
+    raise ImageGenError("ComfyUI has no model yet: add a checkpoint or a diffusion model (ComfyUI → Models), or paste "
+                        "your own workflow (Workflow → Export (API)).")
+
+
 def _comfy_reachable(base: str) -> None:
     from app.services.llm.discovery import cloud_cant_reach
 
@@ -348,12 +408,15 @@ def _comfy_reachable(base: str) -> None:
 async def _comfyui(cfg, model, prompt, negative, width, height, seed) -> bytes:
     raw = _secrets(cfg).get("workflow_json") or (cfg.settings or {}).get("workflow_json") or ""
     w, h = _gen_dims(width, height, int((cfg.settings or {}).get("max_side") or 1024), 8)
-    wf = comfy_workflow(raw, prompt, negative, w, h, seed)
     base = _base(cfg)
     _comfy_reachable(base)
     from app.services.llm.discovery import access_headers
 
     async with LOCAL_GPU_LOCK, http_client(60, headers=access_headers(cfg)) as http:
+        if raw.strip():
+            wf = comfy_workflow(raw, prompt, negative, w, h, seed)
+        else:  # no workflow pasted: the built-in one for the chosen model
+            wf = comfy_default_workflow(await _comfy_options(http, base), model or (cfg.settings or {}).get("default_model"), prompt, negative, w, h, seed)
         r = await http.post(f"{base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex})
         _raise_for(r, cfg.name)
         pid = r.json().get("prompt_id")
@@ -758,8 +821,7 @@ async def _test_a1111(cfg: ProviderConfig) -> str:
 @tester("comfyui")
 async def _test_comfyui(cfg: ProviderConfig) -> str:
     raw = _secrets(cfg).get("workflow_json") or (cfg.settings or {}).get("workflow_json") or ""
-    wf = comfy_workflow(raw, "test", "test", 512, 512, 1)
-    missing = [p for p in ("{{prompt}}",) if p not in raw]
+    missing = [p for p in ("{{prompt}}",) if raw.strip() and p not in raw]
     _comfy_reachable(_base(cfg))
     from app.services.llm.discovery import access_headers
 
@@ -767,7 +829,14 @@ async def _test_comfyui(cfg: ProviderConfig) -> str:
         r = await http.get(f"{_base(cfg)}/system_stats")
         _raise_for(r, cfg.name)
         dev = ((r.json().get("devices") or [{}])[0]).get("name", "unknown device")
-    msg = f"Connected to ComfyUI on {dev}. Workflow has {len(wf)} nodes."
+        if raw.strip():
+            wf = comfy_workflow(raw, "test", "test", 512, 512, 1)
+            how = f"your workflow ({len(wf)} nodes)"
+        else:
+            wf = comfy_default_workflow(await _comfy_options(http, _base(cfg)), (cfg.settings or {}).get("default_model"), "test", "", 512, 512, 1)
+            loader = next(iter(wf.values()))["inputs"]
+            how = f"the built-in workflow for {loader.get('unet_name') or loader.get('ckpt_name')}"
+    msg = f"Connected to ComfyUI on {dev}. Images use {how}."
     if missing:
         msg += " Warning: the workflow has no {{prompt}} placeholder, so every image will look the same."
     return msg
