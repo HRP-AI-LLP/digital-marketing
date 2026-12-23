@@ -563,16 +563,19 @@ async def generate_from_reference(session: AsyncSession, scene: str, ref: bytes,
             errors.append(f"{cfg.name}: monthly budget reached")
             continue
         fn = _gemini_ref if _style(cfg) == "gemini_image" else _openai_ref
+        from app.core.db import release
+
+        await release(session)  # in a job: don't hold an idle database connection through a slow image call
         t0 = time.perf_counter()
         try:
             raw = await keys.with_keys(cfg, lambda: fn(cfg, model, prompt, ref, ref_mime, width, height))
             data = await asyncio.to_thread(cover_fit, raw, width, height)
         except Exception as e:  # noqa: BLE001
-            _log_usage(session, cfg, model, task, ok=False, error=str(e)[:1000], latency=int((time.perf_counter() - t0) * 1000))
+            await _log_usage(session, cfg, model, task, ok=False, error=str(e)[:1000], latency=int((time.perf_counter() - t0) * 1000))
             v = await health.record_failure(cfg, model, e)
             errors.append(f"{cfg.name}: {(v.reason + '. ') if v.reason else ''}{str(e)[:200]}")
             continue
-        _log_usage(session, cfg, model, task, ok=True, error=None, latency=int((time.perf_counter() - t0) * 1000))
+        await _log_usage(session, cfg, model, task, ok=True, error=None, latency=int((time.perf_counter() - t0) * 1000))
         await session.flush()
         await health.record_success(cfg, model)
         return GeneratedImage(data, cfg.provider, cfg.id, model, prompt, "")
@@ -596,15 +599,24 @@ STYLES = {
 
 
 # ----------------------------------------------------------------------------- public API
-def _log_usage(session: AsyncSession, cfg: ProviderConfig, model: str, task: str, *, ok: bool, error: str | None,
-               latency: int) -> None:
+async def _log_usage(session: AsyncSession, cfg: ProviderConfig, model: str, task: str, *, ok: bool, error: str | None,
+                     latency: int) -> None:
+    """Recorded in its own transaction (best effort), never in the caller's: see llm.router._log_now."""
+    from app.core.db import SessionLocal, set_tenant
     from app.services.llm import pricing
 
     price = pricing.cost(cfg.provider, cfg.settings or {}, model or "", "image", units=1).cost
-    session.add(LlmUsage(
-        organization_id=cfg.organization_id, provider_id=cfg.id, provider=cfg.provider, model=model or "-", task=task,
-        kind="image", units=1 if ok else 0, cost_usd=round(price if ok else 0, 6), ok=ok, error=error, latency_ms=latency,
-    ))
+    try:
+        async with SessionLocal() as s:
+            set_tenant(s, cfg.organization_id)
+            s.add(LlmUsage(
+                organization_id=cfg.organization_id, provider_id=cfg.id, provider=cfg.provider, model=model or "-",
+                task=task, kind="image", units=1 if ok else 0, cost_usd=round(price if ok else 0, 6), ok=ok, error=error,
+                latency_ms=latency,
+            ))
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - usage records are best effort
+        log.warning("couldn't record image usage: %s", e)
 
 
 async def generate(session: AsyncSession, prompt: str, width: int, height: int, *, negative: str | None = None,
@@ -635,6 +647,9 @@ async def generate(session: AsyncSession, prompt: str, width: int, height: int, 
         if await over_budget(session, cfg):
             errors.append(f"{cfg.name}: monthly budget reached")
             continue
+        from app.core.db import release
+
+        await release(session)  # in a job: don't hold an idle database connection through a slow image call
         t0 = time.perf_counter()
         try:
             from app.services.llm import keys
@@ -653,11 +668,11 @@ async def generate(session: AsyncSession, prompt: str, width: int, height: int, 
                 continue
         except Exception as e:  # noqa: BLE001
             log.warning("image provider %s failed: %s", cfg.name, e)
-            _log_usage(session, cfg, model, task, ok=False, error=str(e)[:1000], latency=int((time.perf_counter() - t0) * 1000))
+            await _log_usage(session, cfg, model, task, ok=False, error=str(e)[:1000], latency=int((time.perf_counter() - t0) * 1000))
             v = await health.record_failure(cfg, model, e)
             errors.append(f"{cfg.name}: {(v.reason + '. ') if v.reason else ''}{str(e)[:200]}")
             continue
-        _log_usage(session, cfg, model, task, ok=True, error=None, latency=int((time.perf_counter() - t0) * 1000))
+        await _log_usage(session, cfg, model, task, ok=True, error=None, latency=int((time.perf_counter() - t0) * 1000))
         await session.flush()
         await health.record_success(cfg, model)
         return GeneratedImage(data, cfg.provider, cfg.id, model, prompt, negative)

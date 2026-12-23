@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db import release
 from app.core.crypto import decrypt_json
 from app.models import LlmUsage, ProviderConfig, TaskRoute
 from app.services.llm import client as llm
@@ -180,12 +181,14 @@ async def _complete(session: AsyncSession, task: str, prompt: str | None, *, mes
         )
     msgs = messages or [{"role": "user", "content": prompt or ""}]
     chain, _ = await health.order_chain(session, chain)
+
     errors, waits = [], []  # waits: seconds until each failed model can be tried again (None: not temporary)
     for cfg, model in chain:
         if await over_budget(session, cfg):
             errors.append(f"{cfg.name}: monthly budget reached")
             waits.append(None)
             continue
+        await release(session)  # in a job: don't hold an idle database connection through a slow AI call
         try:
             try:
                 r = await keys.with_keys(cfg, lambda: llm.chat(conn_from(cfg), model, msgs, system=system,

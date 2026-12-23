@@ -51,3 +51,44 @@ def platform_session() -> AsyncSession:
     session = SessionLocal()
     session.info["bypass_rls"] = True
     return session
+
+
+# ----------------------------------------------------------------------------- long work inside a background job
+# A job's session keeps its connection while a transaction is open. During minutes of work that don't touch the
+# database (an AI call, a voice-over, rendering a video) that connection sits idle in a transaction, and Neon closes
+# it (it also lets the database sleep after a few idle minutes): the next query then fails with "connection is
+# closed". Before such work, release() ends the open transaction so the connection goes back to the pool; the next
+# query takes a fresh, checked one. Only in background jobs (an API request keeps all-or-nothing saving), and only
+# when nothing is waiting to be saved.
+import contextvars  # noqa: E402
+import logging  # noqa: E402
+
+_job_session: contextvars.ContextVar[AsyncSession | None] = contextvars.ContextVar("job_session", default=None)
+
+
+def mark_job_session(session: AsyncSession) -> contextvars.Token:
+    session.info["job"] = True
+    return _job_session.set(session)
+
+
+def unmark_job_session(token: contextvars.Token) -> None:
+    _job_session.reset(token)
+
+
+async def release(session: AsyncSession | None = None) -> bool:
+    """End the job session's open transaction before long non-database work. Returns True when it did."""
+    s = session if session is not None else _job_session.get()
+    if s is None or not s.info.get("job") or not s.in_transaction():
+        return False
+    if s.new or s.dirty or s.deleted:  # unsaved changes: the caller decides when they're saved
+        return False
+    lock = s.info.setdefault("release_lock", __import__("asyncio").Lock())
+    if lock.locked():
+        return False
+    async with lock:
+        try:
+            await s.commit()  # expire_on_commit=False: loaded objects stay usable
+            return True
+        except Exception as e:  # noqa: BLE001 - never fail the work over this
+            logging.getLogger("db").warning("couldn't release the job's connection: %s", e)
+            return False

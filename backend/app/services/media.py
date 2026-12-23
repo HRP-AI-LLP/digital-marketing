@@ -676,6 +676,9 @@ def _image_fields(post: Post, meta: dict, template: str | None = None) -> dict:
 
 async def render_template(name: str, fields: dict, width: int, height: int, style: BrandStyle,
                           photo: str | None = None, theme: str | None = None) -> bytes:
+    from app.core.db import release
+
+    await release()  # in a job: rendering shouldn't hold an idle database connection
     spec = TEMPLATES[name]
     if spec.three_d:
         return await render_3d_png(name, fields, width, height, style)
@@ -751,7 +754,10 @@ def _scene_of(name: str) -> str:
 
 async def render_3d_png(name: str, fields: dict, width: int, height: int, style: BrandStyle, *, session=None,
                         model_asset_id=None, screenshot: str | None = None) -> bytes:
+    from app.core.db import release
+
     f, assets = await _three_d_inputs(session, fields, style, _scene_of(name), model_asset_id or fields.get("model_asset_id"), screenshot)
+    await release()  # in a job: rendering shouldn't hold an idle database connection
     html = render_html(name, f, width, height, style, motion="still", duration=THREE_D["clip_seconds"])
     return await render.render_png(html, width, height, require_ok=True, assets=assets, at=THREE_D["clip_seconds"] / 2, timeout_s=60)
 
@@ -759,7 +765,10 @@ async def render_3d_png(name: str, fields: dict, width: int, height: int, style:
 async def render_3d_clip(name: str, fields: dict, width: int, height: int, style: BrandStyle, out: Path, *, seconds: float,
                          loop: bool = True, session=None, model_asset_id=None, fps: int | None = None, quality: float | None = None,
                          screenshot: str | None = None) -> Path:
+    from app.core.db import release
+
     f, assets = await _three_d_inputs(session, fields, style, _scene_of(name), model_asset_id or fields.get("model_asset_id"), screenshot)
+    await release()  # in a job: rendering shouldn't hold an idle database connection
     f["quality"] = quality or THREE_D["quality"]
     seconds = min(THREE_D["max_seconds"], seconds)
     html = render_html(name, f, width, height, style, motion="loop" if loop else "intro", duration=seconds)

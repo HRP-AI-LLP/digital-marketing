@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.db import SessionLocal, platform_session, set_tenant
+from app.core.db import SessionLocal, mark_job_session, platform_session, set_tenant, unmark_job_session
 from app.models import Job
 
 log = logging.getLogger("worker")
@@ -406,11 +406,14 @@ class Worker:
                 else:
                     session.info["bypass_rls"] = True
                 ctx = JobContext(job.id, job.kind, job.organization_id, job.payload or {}, session, job.attempts)
+                token = mark_job_session(session)
                 try:
                     result = await asyncio.wait_for(fn(ctx), timeout=time_limit(job.kind))
                 except TimeoutError as e:
                     raise JobTimeout(f"Stopped after {time_limit(job.kind) // 60} min without finishing (a service didn't "
                                      "answer). It will be retried.") from e
+                finally:
+                    unmark_job_session(token)
                 await session.commit()
             await self._finish(job.id, status="done", result=result or {}, error=None, finished_at=datetime.now(UTC), progress=None)
             self._done_ids.append(job.id)
@@ -651,6 +654,10 @@ async def run_inline(kind: str, org_id: uuid.UUID | None, payload: dict) -> dict
         else:
             session.info["bypass_rls"] = True
         ctx = JobContext(uuid.uuid4(), kind, org_id, payload, session, 1)
-        result = await fn(ctx)
+        token = mark_job_session(session)
+        try:
+            result = await fn(ctx)
+        finally:
+            unmark_job_session(token)
         await session.commit()
         return result

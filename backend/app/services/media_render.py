@@ -342,6 +342,9 @@ def ffmpeg_exe() -> str:
 async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
     """Run a command, returning (exit code, stderr). Falls back to a thread when the event loop has no
     subprocess support (e.g. a Windows SelectorEventLoop)."""
+    from app.core.db import release
+
+    await release()  # in a job: an ffmpeg run shouldn't hold an idle database connection
     try:
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     except NotImplementedError:

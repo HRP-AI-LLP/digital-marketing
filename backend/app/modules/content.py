@@ -67,6 +67,15 @@ async def _tz(ctx: JobContext):
 
 
 # ------------------------------------------------------------------ post.generate
+def _plain_error(e: BaseException) -> str:
+    """Database hiccups in words, not SQL."""
+    t = str(e)
+    if "connection is closed" in t or "connection was closed" in t or "InterfaceError" in t or "rolled back due to a previous exception" in t:
+        return ("the connection to the database dropped while the post was being made (the database sleeps when idle "
+                "and closed it).")
+    return t
+
+
 async def _fail_generation(ctx: JobContext, post_id: uuid.UUID, message: str) -> None:
     s = ctx.session
     await s.rollback()
@@ -114,7 +123,7 @@ async def generate(ctx: JobContext) -> dict | None:
         if await offline_now(e):
             await _wait_generation(ctx, post_id)
             raise WaitForNetwork() from e
-        msg = f"Couldn't write this post: {e}"
+        msg = f"Couldn't write this post: {_plain_error(e)}"
         wait = ai_wait(e)
         if wait and ctx.attempt < MAX_ATTEMPTS:
             # only rate limits: the job runner tries again when a provider is free (doesn't use up an attempt)

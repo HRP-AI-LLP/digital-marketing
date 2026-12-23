@@ -210,6 +210,9 @@ async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice:
             if await over_budget(session, cfg):
                 errors.append(f"{cfg.name}: monthly budget reached")
                 continue
+        from app.core.db import release
+
+        await release(session)  # in a job: a long voice-over shouldn't hold an idle database connection
         t0 = time.perf_counter()
         words: list[Word] = []
         try:
@@ -222,29 +225,39 @@ async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice:
             info = await probe(out_path)
             duration = float(info.get("duration") or 0) or (words[-1].end if words else len(text) / 14)
         except Exception as e:  # noqa: BLE001
-            _usage(session, cfg, prov, v, ok=False, error=str(e)[:500], latency=int((time.perf_counter() - t0) * 1000))
+            await _usage(session, cfg, prov, v, ok=False, error=str(e)[:500], latency=int((time.perf_counter() - t0) * 1000))
             if cfg is not None:
                 await health.record_failure(cfg, v, e)
             errors.append(f"{cfg.name if cfg else prov} ({v}): {str(e)[:200]}")
             continue
-        _usage(session, cfg, prov, v, ok=True, units=int(round(duration)), latency=int((time.perf_counter() - t0) * 1000))
+        await _usage(session, cfg, prov, v, ok=True, units=int(round(duration)), latency=int((time.perf_counter() - t0) * 1000))
         if cfg is not None:
             await health.record_success(cfg, v)
         return TtsResult(out_path, duration, prov, v, words or _estimate_words(text, duration))
     raise TtsError("All voice-over services failed. " + " | ".join(errors))
 
 
-def _usage(session, cfg: ProviderConfig | None, provider: str, voice: str, *, ok: bool, units: int = 0,
-           error: str | None = None, latency: int = 0) -> None:
+async def _usage(session, cfg: ProviderConfig | None, provider: str, voice: str, *, ok: bool, units: int = 0,
+                 error: str | None = None, latency: int = 0) -> None:
+    """Recorded in its own transaction (best effort), never in the caller's: see llm.router._log_now."""
     org_id = cfg.organization_id if cfg is not None else session.info.get("org_id")
     if org_id is None:
         return
+    from app.core.db import SessionLocal, set_tenant
     from app.services.llm import pricing
 
     c = pricing.cost(provider, (cfg.settings or {}) if cfg is not None else {}, voice, "tts", units=units).cost
-    session.add(LlmUsage(organization_id=org_id, provider_id=cfg.id if cfg is not None else None, provider=provider,
-                         model=voice, task="tts", kind="tts", units=units,
-                         cost_usd=c if ok else 0, ok=ok, error=error, latency_ms=latency))
+    try:
+        async with SessionLocal() as s:
+            set_tenant(s, org_id)
+            s.add(LlmUsage(organization_id=org_id, provider_id=cfg.id if cfg is not None else None, provider=provider,
+                           model=voice, task="tts", kind="tts", units=units,
+                           cost_usd=c if ok else 0, ok=ok, error=error, latency_ms=latency))
+            await s.commit()
+    except Exception as e:  # noqa: BLE001 - usage records are best effort
+        import logging
+
+        logging.getLogger("tts").warning("couldn't record voice-over usage: %s", e)
 
 
 # ----------------------------------------------------------------------------- voices

@@ -144,7 +144,10 @@ async def test_ai_prompts_forbid_people_and_people_images_are_redrawn(client, mo
     monkeypatch.setattr(router, "over_budget", no_budget)
     monkeypatch.setattr(keys, "with_keys", with_keys)
     monkeypatch.setattr(health, "record_success", ok)
-    monkeypatch.setattr(image_gen, "_log_usage", lambda *a, **k: None)
+    async def no_log(*a, **k):
+        return None
+
+    monkeypatch.setattr(image_gen, "_log_usage", no_log)
     async with SessionLocal() as s:
         set_tenant(s, o["id"])
         img = await image_gen.generate(s, "office", 64, 64, seed=10)
