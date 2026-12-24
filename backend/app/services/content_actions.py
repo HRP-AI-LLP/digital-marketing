@@ -164,6 +164,7 @@ async def regenerate_by_id(session: AsyncSession, post_id: str | uuid.UUID, user
         meta["avoid"] = list(meta.get("avoid") or []) + [post.rejection_reason]
     meta["previous_text"] = (post.text or "")[:3000]
     meta.pop("keep_media", None)
+    meta.pop("media_pending", None)  # a new version is wanted, not just the media
     post.meta = meta
     post.status = "planned"
     post.error = None

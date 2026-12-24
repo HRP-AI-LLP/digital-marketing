@@ -141,6 +141,77 @@ PLATFORMS: dict[str, Platform] = {p.id: p for p in [
               ("categories", "Industries", 200)),
              "Investors and journalists. Factual company profile: what the company does, products, markets, founding "
              "facts that you confirm. No hype.", "Once; update after milestones.", per="company", color="0288D1"),
+    # --- more launch sites and directories
+    Platform("launchingnext", "Launching Next", "launch", "https://www.launchingnext.com", "https://www.launchingnext.com/submit/",
+             (("name", "Name", 40), ("tagline", "Tagline", 80), ("description", "Description", 500)),
+             "Startup fans browsing new launches. Plain one-liner, then what it does and for whom.",
+             "Any day; free listings wait in a queue.", color="0F766E"),
+    Platform("saashub", "SaaSHub", "directory", "https://www.saashub.com", "https://www.saashub.com/submit",
+             (("name", "Name", 40), ("tagline", "Tagline", 80), ("description", "Description", 600),
+              ("alternatives", "Well-known alternatives it competes with", 200)),
+             "Buyers comparing software alternatives. Factual: what it does, who it's for, how it differs from the "
+             "named alternatives. Name only real competitors you're sure of.", "Any day.", color="E11D48"),
+    Platform("alternativeto", "AlternativeTo", "directory", "https://alternativeto.net", "https://alternativeto.net",
+             (("name", "Name", 40), ("tagline", "Short description", 120), ("description", "Description", 800),
+              ("alternatives", "Apps it's an alternative to", 200)),
+             "People looking for alternatives to a known app. Sign in, then 'Add new app'. Say which apps it replaces "
+             "and why someone would switch, factually.", "Any day; new apps are checked by moderators.",
+             color="1E40AF"),
+    Platform("saasworthy", "SaaSworthy", "directory", "https://www.saasworthy.com", "https://www.saasworthy.com",
+             (("name", "Name", 40), ("tagline", "Tagline", 80), ("description", "Description", 800),
+              ("features", "Key features (comma separated)", 400)),
+             "Business software buyers. Factual description, features and who it suits. Use 'List your product' "
+             "on the site.", "Any day.", color="F59E0B"),
+    Platform("futuretools", "FutureTools", "ai", "https://www.futuretools.io", "https://www.futuretools.io/submit-a-tool",
+             (("name", "Name", 40), ("tagline", "Short description", 100), ("description", "Description", 500)),
+             "Curated AI tools directory. The one thing the AI does, in plain words, and who uses it.",
+             "Any day; tools are curated, not all are accepted.", ai_only=True, color="4F46E5"),
+    # --- communities where an honest, useful post works
+    Platform("devto", "DEV Community", "community", "https://dev.to", "https://dev.to/new",
+             ((T, "Article title", 120), ("tags", "Tags (up to 4, comma separated)", 80), ("body", "Article (Markdown)", 6000)),
+             "Developers. A genuinely useful technical article (how you built something, a lesson, a tutorial) that "
+             "mentions the product once, naturally, near the end. No sales pitch: promotional posts get removed.",
+             "Any weekday morning US time.", color="0A0A0A",
+             tips=("Use up to 4 tags; #showdev is for sharing what you built.",)),
+    Platform("quora", "Quora", "community", "https://www.quora.com", "https://www.quora.com",
+             (("questions", "Questions worth answering (search these on Quora)", 400), ("answer", "Answer", 3000)),
+             "People asking practical questions. Suggest 3 real kinds of questions to search for, then write one "
+             "helpful answer that stands on its own and mentions the product only where it truly helps, saying you "
+             "built it. Never copy the same answer to many questions.", "Any day; one or two answers a week.",
+             color="B92B27"),
+    # --- review sites for software and for services
+    Platform("capterra", "Capterra (with GetApp and Software Advice)", "review", "https://www.capterra.com",
+             "https://www.capterra.com/vendors/sign-up",
+             (("description", "Product description", 1000), ("categories", "Categories", 200),
+              ("features", "Key features (comma separated)", 400)),
+             "Business software buyers. One free vendor listing appears on Capterra, GetApp and Software Advice. "
+             "Factual description, categories and features. Reviews come only from real customers.",
+             "List once; ask customers for reviews regularly.", color="FF9D28"),
+    Platform("trustradius", "TrustRadius", "review", "https://www.trustradius.com", "https://www.trustradius.com/vendors",
+             (("description", "Product description", 1000), ("categories", "Categories", 200)),
+             "B2B buyers who read detailed reviews. Factual description and categories. Reviews come only from "
+             "real customers.", "Claim once; ask customers for reviews regularly.", color="2F6FDE"),
+    Platform("clutch", "Clutch", "review", "https://clutch.co", "https://clutch.co/get-listed",
+             (("tagline", "Tagline", 80), ("description", "Company description", 1500),
+              ("services", "Services and focus (comma separated)", 400)),
+             "Companies hiring IT, AI and consulting firms. Describe the company's services, industries and how you "
+             "work, factually. Reviews come from real clients (Clutch interviews them).",
+             "List once; ask happy clients for reviews.", per="company", color="17313B",
+             tips=("Best for your consultancy and custom-solution offerings.",)),
+    Platform("goodfirms", "GoodFirms", "review", "https://www.goodfirms.co", "https://www.goodfirms.co/get-listed",
+             (("tagline", "Tagline", 80), ("description", "Company description", 1500),
+              ("services", "Services (comma separated)", 400)),
+             "Buyers looking for software and IT service companies. Company description, services and focus "
+             "areas, factually. Reviews come only from real clients.", "List once; ask clients for reviews.",
+             per="company", color="1E3A8A"),
+    Platform("googlebusiness", "Google Business Profile", "profile", "https://www.google.com/business/",
+             "https://www.google.com/business/",
+             (("description", "Business description", 750), ("categories", "Business categories", 200),
+              ("services", "Services (comma separated)", 400)),
+             "People finding you on Google Search and Maps. Plain description of what the company does and where it "
+             "serves; no links, no promotions in the description (Google's rule). Reviews come only from real "
+             "customers.", "Once; add a post or photo now and then.", per="company", color="4285F4",
+             tips=("Verification by Google can take a few days.",)),
 ]}
 
 

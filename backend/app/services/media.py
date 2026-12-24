@@ -488,6 +488,17 @@ async def load_brand(session: AsyncSession) -> BrandProfile | None:
 
 
 # ============================================================================ helpers
+def _cloud_size(size: tuple[int, int]) -> tuple[int, int]:
+    """On the cloud, videos render with the long side capped (default 1280: 720×1280 for a Short): less than half
+    the work and memory of 1080×1920, and the platforms show it full-screen. 0 turns the cap off."""
+    cap = get_settings().cloud_video_max_side if get_settings().cloud else 0
+    w, h = size
+    if not cap or max(w, h) <= cap:
+        return size
+    k = cap / max(w, h)
+    return round(w * k / 2) * 2, round(h * k / 2) * 2
+
+
 def _size(meta: dict, default: tuple[int, int]) -> tuple[int, int]:
     s = meta.get("size")
     if isinstance(s, str) and re.fullmatch(r"\d{2,4}x\d{2,4}", s):
@@ -1474,7 +1485,7 @@ async def generate_for_post(session: AsyncSession, post: Post, brand: BrandProfi
             async with render.heavy():
                 if meta.get("course_format") == "lesson":
                     return [await _make_lesson_video(session, post, meta, style)]
-                return [await _make_video(session, post, meta, style, _size(meta, plat.video_size))]
+                return [await _make_video(session, post, meta, style, _cloud_size(_size(meta, plat.video_size)))]
     except MediaUnavailable:
         raise
     except render.RenderError as e:

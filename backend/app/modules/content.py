@@ -110,6 +110,14 @@ async def generate(ctx: JobContext) -> dict | None:
     await s.commit()
     try:
         result = await svc.generate_post(s, post)
+    except WaitForNetwork:
+        if (post.meta or {}).get("media_pending"):
+            # the text is written; only the video waits for the server: keep the text, come back for the media
+            post.status, post.error = "planned", None
+            await s.commit()
+        else:
+            await _wait_generation(ctx, post_id)
+        raise
     except NoProviderError as e:
         if await offline_now():
             await _wait_generation(ctx, post_id)

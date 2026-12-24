@@ -41,7 +41,9 @@ async def test_plan_write_submit_track_and_remind(client, monkeypatch):
     r = await client.get("/launches", headers=h)
     assert r.status_code == 200, r.text
     d = r.json()
-    assert {p["id"] for p in d["platforms"]} >= {"producthunt", "hackernews", "reddit", "g2", "trustpilot", "crunchbase"}
+    assert {p["id"] for p in d["platforms"]} >= {"producthunt", "hackernews", "reddit", "g2", "trustpilot", "crunchbase",
+                                                 "saashub", "devto", "capterra", "clutch", "googlebusiness"}
+    assert len(d["platforms"]) == 30
     assert any(s["name"] == "HRP HRMS" and s["kind"] == "product" for s in d["subjects"])
 
     calls = []

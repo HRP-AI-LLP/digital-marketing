@@ -187,7 +187,11 @@ async def internal_tick(request: Request):
         return PlainTextResponse("Forbidden", status_code=403)
     if not settings.automation_enabled:
         return {"skipped": "automation is switched off here"}
-    from app.services.jobs import tick_worker
+    import time as _time
+
+    from app.services.jobs import REQUEST_ENDS, REQUEST_LIFETIME_S, tick_worker
+
+    REQUEST_ENDS.set(_time.monotonic() + REQUEST_LIFETIME_S)  # jobs started from here inherit it
 
     from datetime import UTC, datetime, timedelta
 

@@ -14,6 +14,7 @@ import socket
 import traceback
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -102,6 +103,11 @@ def periodic(seconds: int, name: str | None = None, *, offline_ok: bool = False)
 
 class PermanentError(Exception):
     """Raise from a handler to fail the job without retrying."""
+
+
+# Cloud: when the request running jobs will be cut off (monotonic clock). Unset elsewhere (laptop worker).
+REQUEST_ENDS: ContextVar[float | None] = ContextVar("request_ends", default=None)
+REQUEST_LIFETIME_S = 28 * 60  # Cloud Scheduler and Cloud Tasks close the request after 30 minutes
 
 
 class WaitForNetwork(Exception):

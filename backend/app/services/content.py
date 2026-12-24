@@ -38,6 +38,7 @@ from app.models import (
     Schedule,
     SocialAccount,
 )
+from app.services.jobs import WaitForNetwork
 from app.services.llm import router as llm_router
 from app.services.platforms import PLATFORMS, POST_TYPES, Platform, supported_types
 
@@ -975,6 +976,8 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
         err = "no media was produced"
     except ImportError:
         err = "the media studio isn't available yet"
+    except WaitForNetwork:
+        raise  # the server is busy: the job comes back later and builds the media then
     except Exception as e:
         log.exception("media generation failed for post %s", post.id)
         err = str(e)[:300] or type(e).__name__
@@ -1086,6 +1089,19 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
 
     before = collab.snapshot(post)
 
+    pending = meta.pop("media_pending", None)
+    if isinstance(pending, dict) and post.text:
+        # written earlier; only the media was waiting for the server: build it now, don't rewrite the post
+        try:
+            await build_media(session, post, brand)
+        except WaitForNetwork:
+            set_meta(post, media_pending=pending)
+            raise
+        route(post, cfg, hold_reason=pending.get("hold") or None, now=now, auto_approve=auto_approve_posts(org))
+        add_activity(session, post, "generated", f"Media ready → {STATUSES.get(post.status, post.status)}")
+        return GenerateResult(post.id, post.status, notify_review=post.status == "in_review",
+                              warnings=list((post.meta or {}).get("warnings") or []))
+
     # 1. plan
     await plan_post(session, post, schedule, cfg, tz)
 
@@ -1143,7 +1159,11 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
             hold.append(f"the reviewer model scored it {score:g}/10")
 
     # 5. media
-    await build_media(session, post, brand)
+    try:
+        await build_media(session, post, brand)
+    except WaitForNetwork:
+        set_meta(post, media_pending={"hold": "; ".join(hold)})  # keep the text; the handler commits it
+        raise
 
     # 6. route
     route(post, cfg, hold_reason="; ".join(hold) or None, now=now, auto_approve=auto_approve_posts(org))

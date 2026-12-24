@@ -914,3 +914,74 @@ async def test_rewrite_failed_posts_and_publish_on_their_own(client, fake):
     r = await client.post(f"/content/posts/{p5.id}/regenerate", headers=o["h"], json={"publish": True})
     assert r.status_code == 200 and "publishes on its own" in r.json()["message"]
     assert (await get_post(o["id"], p5.id)).mode == "full_auto"
+
+
+async def test_media_waiting_for_the_server_keeps_the_written_text(client, fake, monkeypatch):
+    """Cloud: a video that can't start now (another one is rendering, or too little request time is left) hands the
+    job back. The post keeps its text, and the next run only builds the media."""
+    from app.services import media as media_mod
+    from app.services.jobs import WaitForNetwork
+
+    real = media_mod.generate_for_post
+    calls = {"n": 0}
+
+    async def busy_once(session, post, brand):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise WaitForNetwork(120, "Waiting for another video to finish on the server")
+        return await real(session, post, brand)
+
+    monkeypatch.setattr(media_mod, "generate_for_post", busy_once)
+    o = await new_org(client)
+    acc = await mk_account(o["id"])
+    p = await mk_post(o["id"], acc, mode="full_auto", post_type="image", meta={"post_type_fixed": True})
+    with pytest.raises(WaitForNetwork):
+        await generate(o["id"], p.id)
+    post = await get_post(o["id"], p.id)
+    assert post.status == "planned" and post.text.startswith("Unique post") and post.meta.get("media_pending") == {"hold": ""}
+    written = post.text
+    assert fake.count("write") == 1
+    res = await generate(o["id"], p.id)
+    post = await get_post(o["id"], p.id)
+    assert res["status"] == "scheduled" and post.text == written and post.media_ids
+    assert fake.count("write") == 1 and "media_pending" not in post.meta
+
+
+async def test_cloud_video_never_queues_or_starts_late(monkeypatch):
+    import asyncio
+    import time
+
+    from app.core.config import get_settings
+    from app.services import media_render as r
+    from app.services.jobs import REQUEST_ENDS, WaitForNetwork
+
+    monkeypatch.setattr(get_settings(), "deploy_mode", "cloud")
+    REQUEST_ENDS.set(time.monotonic() + 5 * 60)  # only 5 minutes of the request left
+    with pytest.raises(WaitForNetwork, match="fresh run"):
+        async with r.heavy():
+            pass
+    REQUEST_ENDS.set(time.monotonic() + 28 * 60)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def first():
+        async with r.heavy():
+            started.set()
+            await release.wait()
+
+    t = asyncio.create_task(first())
+    await started.wait()
+    with pytest.raises(WaitForNetwork, match="another video"):
+        async with r.heavy():
+            pass
+    release.set()
+    await t
+    async with r.heavy():  # free again
+        pass
+    assert media_mod_size() == (720, 1280)
+
+
+def media_mod_size():
+    from app.services import media as media_mod
+
+    return media_mod._cloud_size((1080, 1920))

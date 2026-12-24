@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     # is off unless this is true. Turned off, not removed.
     cloud_housekeeping: bool = False
     daily_run_time: str = "10:07"  # HH:MM local (org time zone): when the daily run happens; every post is planned for it
+    cloud_video_max_side: int = 1280  # cloud: render videos with the long side capped (0 = full size)
     daily_run_minutes: int = 25  # one daily-run request (Cloud Scheduler / Cloud Tasks allow 30 minutes)
     daily_run_max_minutes: int = 120  # the whole daily run, continuations included
     tasks_queue: str = ""  # Cloud Tasks queue for exact-time wake-ups (cloud); empty = regular ticks only

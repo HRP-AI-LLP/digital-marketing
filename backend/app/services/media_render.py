@@ -366,6 +366,7 @@ def _slots() -> asyncio.Semaphore:
 
 
 _heavy_sem: dict[int, asyncio.Semaphore] = {}
+HEAVY_NEEDS_S = 15 * 60  # on the cloud: a video starts only with at least this much of its request left
 
 
 @asynccontextmanager
@@ -379,7 +380,18 @@ async def heavy():
             _heavy_sem.clear()
         _heavy_sem[loop] = asyncio.Semaphore(1)
     sem = _heavy_sem[loop]
-    if sem.locked():
+    if get_settings().cloud:
+        # Cloud Run gives CPU only while a request is open, and the request running jobs ends after 30 minutes.
+        # So don't queue behind another video or start one late in a request: hand the job back to wait for a
+        # fresh run (no attempt used up; the post keeps its text).
+        from app.services.jobs import REQUEST_ENDS, WaitForNetwork
+
+        if sem.locked():
+            raise WaitForNetwork(120, "Waiting for another video to finish on the server")
+        ends = REQUEST_ENDS.get()
+        if ends is not None and ends - time.monotonic() < HEAVY_NEEDS_S:
+            raise WaitForNetwork(60, "Waiting for a fresh run with enough time to build the video")
+    elif sem.locked():
         await release()  # waiting our turn: don't hold a database connection meanwhile
     async with sem:
         yield
