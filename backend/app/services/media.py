@@ -1468,10 +1468,13 @@ async def generate_for_post(session: AsyncSession, post: Post, brand: BrandProfi
         if kind == "animation":
             default = plat.image_size if "image" in plat.post_types else plat.video_size
             return [await _make_motion(session, post, meta, style, _size(meta, default), gif=False)]
-        if kind == "video" and meta.get("course_format") == "lesson":
-            return [await _make_lesson_video(session, post, meta, style)]
         if kind == "video":
-            return [await _make_video(session, post, meta, style, _size(meta, plat.video_size))]
+            # one video build at a time on this server: two or three at once (each a browser plus ffmpeg at full
+            # size) run a small cloud instance out of memory, and the crash takes every user's request with it
+            async with render.heavy():
+                if meta.get("course_format") == "lesson":
+                    return [await _make_lesson_video(session, post, meta, style)]
+                return [await _make_video(session, post, meta, style, _size(meta, plat.video_size))]
     except MediaUnavailable:
         raise
     except render.RenderError as e:

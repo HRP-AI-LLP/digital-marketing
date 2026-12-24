@@ -365,6 +365,26 @@ def _slots() -> asyncio.Semaphore:
     return _ffmpeg_sem[loop]
 
 
+_heavy_sem: dict[int, asyncio.Semaphore] = {}
+
+
+@asynccontextmanager
+async def heavy():
+    """Hold while building a whole video (browser captures + several ffmpeg runs): one at a time per server."""
+    from app.core.db import release
+
+    loop = id(asyncio.get_running_loop())
+    if loop not in _heavy_sem:
+        if len(_heavy_sem) > 8:
+            _heavy_sem.clear()
+        _heavy_sem[loop] = asyncio.Semaphore(1)
+    sem = _heavy_sem[loop]
+    if sem.locked():
+        await release()  # waiting our turn: don't hold a database connection meanwhile
+    async with sem:
+        yield
+
+
 def _last_progress(text: str) -> str:
     m = re.findall(r"time=\s*(\d+:\d+:\d+(?:\.\d+)?)", text)
     return f" (it had reached {m[-1].split('.')[0]} of video)" if m else ""
