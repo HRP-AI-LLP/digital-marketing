@@ -985,10 +985,11 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
         post.post_type = "text"
         post.media_ids = []
         return
-    raise GenerationError(
-        f"Couldn't create the {label} for this {platform_of(post.platform).label} post: {err}. "
-        "Check the image and video providers in Settings → Integrations, then press Regenerate."
-    )
+    err = err.rstrip(". ")
+    hint = ("The server was busy building other videos; press Regenerate to try again."
+            if "ffmpeg" in err and ("stopped" in err or "too long" in err)
+            else "Check the image and video providers in Settings → Integrations, then press Regenerate.")
+    raise GenerationError(f"Couldn't create the {label} for this {platform_of(post.platform).label} post: {err}. {hint}")
 
 
 # ------------------------------------------------------------------ 6. route

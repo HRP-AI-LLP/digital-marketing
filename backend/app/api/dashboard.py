@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 
 from app.core.deps import Context, get_context, require
-from app.services import dashboard_insights, system_map
+from app.services import dashboard_insights, kpi_doctor, system_map
 from app.services.platforms import PLATFORMS
 from app.models import (
     CompanyProfile, Job, Membership, PresenceAudit, Post, ProviderConfig, Schedule, SocialAccount,
@@ -150,6 +150,27 @@ async def insights(
     return await dashboard_insights.insights(ctx.session, ctx.org.timezone, days=days, start=start, end=end,
                                              platforms=plats, account_id=account_id, post_type=post_type or None,
                                              pillar_id=pillar_id)
+
+
+@router.post("/dashboard/insights/advice")
+async def insights_advice(
+    metric: str, days: int = Query(30, ge=1, le=365), start: date | None = None, end: date | None = None,
+    platforms: str | None = None, account_id: uuid.UUID | None = None, post_type: str | None = None,
+    pillar_id: uuid.UUID | None = None, ctx: Context = Depends(require("content.view")),
+):
+    """An AI-written plan to lift one falling KPI, from the same filtered numbers the dashboard shows."""
+    if ctx.org is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Choose an organization first.")
+    plats = [p.strip() for p in (platforms or "").split(",") if p.strip()] or None
+    data = await dashboard_insights.insights(ctx.session, ctx.org.timezone, days=days, start=start, end=end,
+                                             platforms=plats, account_id=account_id, post_type=post_type or None,
+                                             pillar_id=pillar_id)
+    try:
+        return await kpi_doctor.advise(ctx.session, data, metric, ctx.org.name)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+    except Exception as e:  # the AI provider's own message is the useful part
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Couldn't write a plan: {e}") from e
 
 
 @router.get("/system/map")

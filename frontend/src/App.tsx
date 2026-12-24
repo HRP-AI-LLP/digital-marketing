@@ -3,6 +3,7 @@ import { useAuth } from "./auth/AuthContext";
 import Layout from "./components/Layout";
 import Activity from "./pages/Activity";
 import Privacy from "./pages/Privacy";
+import Launches from "./pages/Launches";
 import PrivacyNotice from "./pages/PrivacyNotice";
 import Tasks from "./pages/Tasks";
 import ChangePassword from "./pages/ChangePassword";
@@ -88,6 +89,7 @@ export default function App() {
         <Route path="academy/*" element={<Guard perm="content.view"><Academy /></Guard>} />
         <Route path="products" element={<Guard perm="content.view"><Products /></Guard>} />
         <Route path="offerings" element={<Guard perm="content.view"><Offerings /></Guard>} />
+        <Route path="launches" element={<Guard perm="content.view"><Launches /></Guard>} />
         <Route path="media" element={<Guard perm="media.manage"><MediaStudio /></Guard>} />
         <Route path="link-in-bio" element={<Guard perm="linkinbio.manage"><LinkInBio /></Guard>} />
         <Route path="grow" element={<Guard perm="links.view"><GrowFollowers /></Guard>} />

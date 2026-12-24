@@ -17,7 +17,9 @@ import base64
 import glob
 import io
 import logging
+import os
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -264,6 +266,13 @@ async def render_video(html: str, width: int, height: int, duration: float, out_
                        assets: dict | None = None) -> Path:
     """Record an animated page to H.264 MP4 (yuv420p, high profile, faststart), frame-accurate."""
     _check_size(width, height)
+    async with _slots():
+        return await _render_video(html, width, height, duration, out_path, fps=fps, timeout_s=max(timeout_s, 120 + duration * 20),
+                                   crf=crf, require_ok=require_ok, flatten=flatten, assets=assets)
+
+
+async def _render_video(html: str, width: int, height: int, duration: float, out_path: Path, *, fps: int,
+                        timeout_s: float, crf: int, require_ok: bool, flatten: bool, assets: dict | None) -> Path:
     w2, h2 = width - width % 2, height - height % 2
     args = ["-f", "image2pipe", "-framerate", str(fps), "-c:v", "mjpeg", "-i", "-",
             "-vf", f"scale={w2}:{h2}:flags=lanczos,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
@@ -339,31 +348,80 @@ def ffmpeg_exe() -> str:
         raise RenderError("ffmpeg isn't available. Run: pip install imageio-ffmpeg") from e
 
 
+# Video encodes are CPU-bound: on a small server several at once only make every one of them slow enough to time
+# out. Queue them instead (time spent waiting here doesn't count towards any ffmpeg time limit).
+_FFMPEG_SLOTS = max(1, (os.cpu_count() or 2) // 2)
+_ffmpeg_sem: dict[int, asyncio.Semaphore] = {}
+STALL_S = 180  # stop ffmpeg only when it has printed no progress for this long
+
+
+def _slots() -> asyncio.Semaphore:
+    """One semaphore per event loop (a semaphore can't be shared across loops, e.g. between tests)."""
+    loop = id(asyncio.get_running_loop())
+    if loop not in _ffmpeg_sem:
+        if len(_ffmpeg_sem) > 8:
+            _ffmpeg_sem.clear()
+        _ffmpeg_sem[loop] = asyncio.Semaphore(_FFMPEG_SLOTS)
+    return _ffmpeg_sem[loop]
+
+
+def _last_progress(text: str) -> str:
+    m = re.findall(r"time=\s*(\d+:\d+:\d+(?:\.\d+)?)", text)
+    return f" (it had reached {m[-1].split('.')[0]} of video)" if m else ""
+
+
 async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
     """Run a command, returning (exit code, stderr). Falls back to a thread when the event loop has no
-    subprocess support (e.g. a Windows SelectorEventLoop)."""
+    subprocess support (e.g. a Windows SelectorEventLoop).
+
+    A run is stopped when it prints no progress for STALL_S seconds (or `timeout_s`, if shorter). One that keeps
+    making progress may take up to 4× `timeout_s` (at least 30 minutes), so a slow, busy server finishes the
+    video instead of throwing the work away."""
     from app.core.db import release
 
     await release()  # in a job: an ffmpeg run shouldn't hold an idle database connection
-    try:
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-    except NotImplementedError:
-        import subprocess
+    hard = max(timeout_s * 4, 1800.0)
+    stall = float(min(timeout_s, STALL_S))
+    async with _slots():
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        except NotImplementedError:
+            import subprocess
 
-        def run() -> tuple[int, str]:
-            try:
-                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout_s, check=False)
-            except subprocess.TimeoutExpired:
-                raise RenderError("ffmpeg took too long and was stopped.")
-            return r.returncode, r.stderr.decode(errors="ignore")
+            def run() -> tuple[int, str]:
+                try:
+                    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=hard, check=False)
+                except subprocess.TimeoutExpired:
+                    raise RenderError("ffmpeg took too long and was stopped.")
+                return r.returncode, r.stderr.decode(errors="ignore")
 
-        return await asyncio.to_thread(run)
-    try:
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-    except TimeoutError:
-        proc.kill()
-        raise RenderError("ffmpeg took too long and was stopped.")
-    return proc.returncode or 0, err.decode(errors="ignore")
+            return await asyncio.to_thread(run)
+        started = time.monotonic()
+        buf = bytearray()
+        try:
+            while True:
+                left = hard - (time.monotonic() - started)
+                if left <= 0:
+                    raise RenderError(f"ffmpeg ran for {int(hard // 60)} minutes and was stopped"
+                                      f"{_last_progress(buf.decode(errors='ignore'))}. The server is too busy or the video too long.")
+                try:
+                    chunk = await asyncio.wait_for(proc.stderr.read(8192), timeout=min(stall, left))
+                except TimeoutError:
+                    if time.monotonic() - started >= hard:
+                        continue
+                    raise RenderError(f"ffmpeg stopped making progress for {int(stall)} seconds and was stopped"
+                                      f"{_last_progress(buf.decode(errors='ignore'))}.") from None
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 65536:
+                    del buf[:-65536]
+            await asyncio.wait_for(proc.wait(), timeout=60)
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+            raise
+        return proc.returncode or 0, buf.decode(errors="ignore")
 
 
 async def run_ffmpeg(args: list[str], timeout_s: float = 300) -> str:

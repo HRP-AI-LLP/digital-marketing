@@ -28,7 +28,7 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 # What each task does, in words people use (unknown kinds fall back to the technical name)
 LABELS = {
     "post.generate": "Write a post (text and media)", "post.publish": "Publish a post", "post.metrics": "Refresh post results",
-    "media.generate": "Create an image or video", "demos.capture": "Capture product demo screens", "academy.outline": "Plan a course's lessons", "products.analyse": "Analyse a product from its demo", "products.ideas": "Write post ideas for a product", "offerings.discover": "Find offerings on the website", "offerings.analyse": "Analyse an offering", "offerings.ideas": "Write post ideas for an offering", "account.refresh": "Refresh a connected account",
+    "media.generate": "Create an image or video", "demos.capture": "Capture product demo screens", "academy.outline": "Plan a course's lessons", "products.analyse": "Analyse a product from its demo", "products.ideas": "Write post ideas for a product", "offerings.discover": "Find offerings on the website", "offerings.analyse": "Analyse an offering", "offerings.ideas": "Write post ideas for an offering", "launches.write": "Write a launch listing", "launches.daily": "Launch reminders and numbers", "privacy.sweep": "Delete personal data past its retention", "privacy.rekey": "Re-encrypt stored data", "account.refresh": "Refresh a connected account",
     "inbox.sync": "Fetch new comments and messages", "inbox.listen": "Listen for mentions",
     "intel.crawl": "Read the company website", "intel.competitor_crawl": "Read a competitor's website",
     "intel.competitors": "Find competitors", "intel.extract": "Build the company profile", "intel.ideas": "Suggest topics",

@@ -6,7 +6,7 @@ import { Network,
   CalendarDays, CheckCheck, ChevronsUpDown, FileText, Gauge, History, Image, KeyRound,
   LineChart, LogOut, Menu, Plug, Coins, Radar, Settings, ShieldCheck, Bell, Users as UsersIcon, X, Globe2, ListChecks, Cpu,
   Palette, Clock, Share2, FileDown, Inbox as InboxIcon, Lightbulb, Megaphone, Bot, Ear, ScanSearch, KeySquare, Link2, MousePointerClick, Webhook,
-  DatabaseBackup, Lock, UserPlus, GraduationCap, Boxes, Briefcase, ShieldHalf, FileLock2 } from "lucide-react";
+  DatabaseBackup, Lock, UserPlus, GraduationCap, Boxes, Briefcase, ShieldHalf, FileLock2, Rocket } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import NotificationBell from "./NotificationBell";
 import InboxBadge from "./InboxBadge";
@@ -24,6 +24,7 @@ export const NAV: Group[] = [
     items: [
       { to: "/products", label: "My Products", icon: Boxes, perm: "content.view" },
       { to: "/offerings", label: "My Offerings", icon: Briefcase, perm: "content.view" },
+      { to: "/launches", label: "Launches", icon: Rocket, perm: "content.view" },
       { to: "/calendar", label: "Calendar", icon: CalendarDays, perm: "content.view" },
       { to: "/approvals", label: "Approvals", icon: CheckCheck, perm: "content.approve" },
       { to: "/posts", label: "All posts", icon: ListChecks, perm: "content.view" },

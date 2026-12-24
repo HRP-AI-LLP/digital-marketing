@@ -110,3 +110,50 @@ async def test_failed_tasks_list_matches_the_dashboard_warning(client):
     recent = (await client.get("/jobs", params={"status": "failed", "since": (datetime.now(UTC) - timedelta(hours=1)).isoformat()},
                                headers=o["h"])).json()
     assert [r["kind"] for r in recent] == ["post.generate"]
+
+
+async def test_falling_kpis_get_a_diagnosis_and_an_ai_plan(client, monkeypatch):
+    """Last period did well on LinkedIn with links and images; this period posted less, plain text, no links."""
+    o = await new_org(client)
+    oid = o["id"]
+    now = datetime.now(UTC)
+    li = await mk_account(oid, platform="linkedin_org", name="HRP page")
+    for i in range(6):  # previous period: 6 strong image posts with links and a question
+        p = await mk_post(oid, li, status="published", post_type="image", text="Which report do you read first?",
+                          link_url="https://hrpai.in", hashtags=["hr", "ai", "payroll"],
+                          scheduled_at=now - timedelta(days=35 + i), published_at=now - timedelta(days=35 + i))
+        await add(oid, PostMetric(organization_id=oid, post_id=p.id, impressions=500, likes=40, comments=5, clicks=10))
+    for i in range(3):  # this period: 3 weak text posts
+        p = await mk_post(oid, li, status="published", post_type="text", text="We ship things.",
+                          scheduled_at=now - timedelta(days=5 + i), published_at=now - timedelta(days=5 + i))
+        await add(oid, PostMetric(organization_id=oid, post_id=p.id, impressions=100, likes=1))
+    d = (await client.get("/dashboard/insights?days=30", headers=o["h"])).json()
+    diag = d["diagnosis"]
+    assert {"published", "impressions", "engagements", "engagement_rate", "clicks"} <= set(diag)
+    imp = diag["impressions"]
+    assert "fell from 3,000 to 300" in imp["summary"]
+    text = " ".join(imp["findings"])
+    assert "Fewer posts: 3 against 6" in text and "100 impressions on average" in text
+    assert "fewer hashtags" in text and "image or video" in text
+    assert any("hashtags" in a["text"] for a in imp["actions"])
+    clicks = " ".join(diag["clicks"]["findings"])
+    assert "Fewer posts carry a link: 0 against 6" in clicks
+    assert any("first comment" in a["text"] for a in diag["clicks"]["actions"])
+    assert "ask the reader" in " ".join(diag["engagement_rate"]["findings"])
+    assert all(a["link"].startswith("/") for k in diag.values() for a in k["actions"])
+
+    from app.services.llm import router as llm_router
+    seen = {}
+
+    async def fake(session, task, prompt, **kw):
+        seen["task"], seen["prompt"] = task, prompt
+        return {"diagnosis": "Fewer, plainer posts.", "plan": [{"title": "Bring back images", "why": "500 vs 100", "how": "Two a week"}],
+                "post_ideas": ["A payroll myth"]}
+    monkeypatch.setattr(llm_router, "complete_json", fake)
+    r = await client.post("/dashboard/insights/advice?metric=impressions&days=30", headers=o["h"])
+    assert r.status_code == 200, r.text
+    a = r.json()
+    assert a["plan"][0]["title"] == "Bring back images" and a["post_ideas"] == ["A payroll myth"]
+    assert seen["task"] == "plan" and "Fewer posts: 3 against 6" in seen["prompt"]
+    r = await client.post("/dashboard/insights/advice?metric=nope&days=30", headers=o["h"])
+    assert r.status_code == 400

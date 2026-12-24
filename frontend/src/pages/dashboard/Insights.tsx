@@ -1,9 +1,9 @@
 // The analytics half of the home dashboard: one filter bar scoping every KPI, chart and table below it.
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query";
 import Heatmap3D, { type Cube } from "./Heatmap3D";
-import { ArrowDownRight, ArrowUpRight, Box, CalendarRange, Filter, Layers, Minus, RotateCcw, Table2, X } from "lucide-react";
+import { ArrowDownRight, ArrowRight, ArrowUpRight, Box, CalendarRange, Filter, Layers, Lightbulb, Minus, RotateCcw, Sparkles, Stethoscope, Table2, X } from "lucide-react";
 import { api } from "../../api/client";
 import {
   Columns, DataTable, Donut, Empty, Funnel, Gauge, HBars, OTHER, Panel, Pie3D, Radar, SERIES, Scatter, Skyline3D,
@@ -12,13 +12,17 @@ import {
 import { PlatformBadge } from "../analytics/vizkit";
 import { useAuth } from "../../auth/AuthContext";
 import { ReconnectButton } from "../../components/ReconnectButton";
+import { Modal } from "../../components/ui";
 
 type Kpi = { key: string; label: string; value: number; previous: number; delta: number | null; spark: number[]; format: "num" | "pct"; invert: boolean };
 type Day = { date: string; posts: number; impressions: number; reach: number; engagements: number; likes: number; comments: number; shares: number; saves: number; video_views: number; clicks: number; engagement_rate: number; by_platform: Record<string, number> };
 type Row = { key: string; label: string; posts: number; impressions: number; engagements: number; clicks: number; engagement_rate: number; color?: string | null };
 type Channel = { id: string; platform: string; platform_label: string; name: string; status: string; followers: number | null; followers_change: number | null; followers_series: (number | null)[]; posts: number; engagements: number; impressions: number; engagement_rate: number; last_published_at: string | null };
 type TopPost = { id: string; platform: string; platform_label: string; post_type: string; title: string; published_at: string; external_url: string | null; impressions: number; engagements: number; clicks: number; engagement_rate: number; has_metrics: boolean };
+type Diagnosis = { summary: string; findings: string[]; actions: { text: string; link?: string }[] };
+type Advice = { key: string; diagnosis: string; plan: { title: string; why: string; how: string }[]; post_ideas: string[] };
 export type Insights = {
+  diagnosis?: Record<string, Diagnosis>;
   period: { start: string; end: string; days: number; previous_start: string; previous_end: string; timezone: string };
   kpis: Kpi[]; daily: Day[];
   followers: { total: (number | null)[]; by_platform: { platform: string; label: string; values: (number | null)[] }[]; now: number | null; change: number | null };
@@ -100,7 +104,7 @@ export default function DashboardInsights() {
       {q.error && <div className="rounded-xl border border-danger/20 bg-danger-tint px-4 py-3 text-sm text-danger">{(q.error as Error).message}</div>}
       {!d ? <div className="grid h-64 place-items-center text-sm text-muted">Loading your numbers…</div> : (
         <div className={`space-y-5 transition-opacity ${q.isFetching ? "opacity-70" : ""}`}>
-          <Body d={d} f={f} set={set} />
+          <Body d={d} f={f} set={set} qs={qs.toString()} />
         </div>
       )}
     </div>
@@ -180,7 +184,8 @@ function FilterBar({ f, set, active, reset, d, loading }: {
 }
 
 // ------------------------------------------------------------------ body
-function Body({ d, f, set }: { d: Insights; f: ReturnType<typeof useFilters>["f"]; set: ReturnType<typeof useFilters>["set"] }) {
+function Body({ d, f, set, qs }: { d: Insights; f: ReturnType<typeof useFilters>["f"]; set: ReturnType<typeof useFilters>["set"]; qs: string }) {
+  const [why, setWhy] = useState<string | null>(null);
   const canReconnect = useAuth().can("integration.manage");
   const nav = useNavigate();
   const colours = useMemo(() => channelColours([...d.filters.platforms, ...d.by_platform.map((r) => r.key)]), [d]);
@@ -257,9 +262,20 @@ function Body({ d, f, set }: { d: Insights; f: ReturnType<typeof useFilters>["f"
     <>
       {/* KPI row */}
       <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-        {kpis.map((k, i) => <KpiCard key={k.key} k={k} labels={longDates} prevLabel={prevLabel} color={SERIES[i % 2 === 0 ? 0 : 0]}
-          active={kpiMetric(k.key) === metric} onClick={kpiMetric(k.key) ? () => pickKpi(k.key) : undefined} />)}
+        {kpis.map((k, i) => (
+          <div key={k.key} className="flex flex-col">
+            <KpiCard k={k} labels={longDates} prevLabel={prevLabel} color={SERIES[i % 2 === 0 ? 0 : 0]}
+              active={kpiMetric(k.key) === metric} onClick={kpiMetric(k.key) ? () => pickKpi(k.key) : undefined} />
+            {d.diagnosis?.[k.key] && (
+              <button type="button" onClick={() => setWhy(k.key)}
+                className="mx-3 -mt-px inline-flex items-center justify-center gap-1 rounded-b-xl border border-t-0 border-red-200 bg-red-50 px-2 py-1.5 text-xs font-medium text-danger hover:bg-red-100">
+                <Stethoscope size={13} /> Why it fell · how to fix
+              </button>
+            )}
+          </div>
+        ))}
       </section>
+      {why && d.diagnosis?.[why] && <WhyPanel k={kpis.find((x) => x.key === why)!} diag={d.diagnosis[why]} qs={qs} onClose={() => setWhy(null)} />}
 
       {/* performance over time + posts per channel */}
       <section className="grid gap-5 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
@@ -496,6 +512,71 @@ function KpiCard({ k, labels, prevLabel, color, active, onClick }: { k: Kpi; lab
       <div className="mt-2 -mx-1"><Sparkline values={k.spark} labels={labels} format={fmt} color={color} width={150} height={34} title={k.label} /></div>
       <div className="mt-1 text-[11px] text-muted">Before: <span className="tabular-nums text-ink/70">{fmt(k.previous)}</span></div>
     </Wrap>
+  );
+}
+
+/** Why a KPI fell and what to do: the server's arithmetic diagnosis, plus an optional AI plan on request. */
+function WhyPanel({ k, diag, qs, onClose }: { k: Kpi; diag: Diagnosis; qs: string; onClose: () => void }) {
+  const ai = useMutation({ mutationFn: () => api<Advice>(`/dashboard/insights/advice?metric=${k.key}&${qs}`, { method: "POST" }) });
+  return (
+    <Modal title={`Why ${k.label.toLowerCase()} fell`} onClose={onClose} wide>
+      <div className="space-y-5 text-sm">
+        <p className="font-medium text-ink">{diag.summary}</p>
+        {diag.findings.length > 0 && (
+          <div>
+            <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">What changed</h3>
+            <ul className="space-y-1.5">
+              {diag.findings.map((x) => <li key={x} className="flex gap-2"><span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />{x}</li>)}
+            </ul>
+          </div>
+        )}
+        {diag.actions.length > 0 && (
+          <div>
+            <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted">What to do</h3>
+            <ul className="space-y-1.5">
+              {diag.actions.map((a) => (
+                <li key={a.text} className="flex items-start gap-2 rounded-lg border border-line p-2.5">
+                  <Lightbulb size={15} className="mt-0.5 shrink-0 text-amber-500" />
+                  <span className="flex-1">{a.text}</span>
+                  {a.link && <Link to={a.link} onClick={onClose} className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-primary-700 hover:underline">Go <ArrowRight size={12} /></Link>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {diag.findings.length === 0 && diag.actions.length === 0 && <p className="text-muted">No single cause stands out in the numbers. Try the AI plan below, or narrow the filters to one channel.</p>}
+        <div className="rounded-xl border border-primary-200 bg-primary-50/50 p-3">
+          {!ai.data ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-muted">Want a two-week plan written from these numbers and your best and weakest posts?</span>
+              <button type="button" onClick={() => ai.mutate()} disabled={ai.isPending}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-primary-700 disabled:opacity-60">
+                <Sparkles size={14} />{ai.isPending ? "Writing the plan…" : "Get an AI plan"}
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p>{ai.data.diagnosis}</p>
+              <ol className="space-y-2">
+                {ai.data.plan.map((p, i) => (
+                  <li key={i} className="rounded-lg bg-white p-2.5 shadow-sm">
+                    <div className="font-semibold">{i + 1}. {p.title}</div>
+                    {p.why && <div className="mt-0.5 text-xs text-muted">{p.why}</div>}
+                    {p.how && <div className="mt-1">{p.how}</div>}
+                  </li>
+                ))}
+              </ol>
+              {ai.data.post_ideas.length > 0 && (<div>
+                <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">Post ideas</div>
+                <ul className="list-disc space-y-0.5 pl-5">{ai.data.post_ideas.map((x) => <li key={x}>{x}</li>)}</ul>
+              </div>)}
+              <button type="button" onClick={() => ai.mutate()} disabled={ai.isPending} className="text-xs text-primary-700 hover:underline">{ai.isPending ? "Writing…" : "Write it again"}</button>
+            </div>
+          )}
+          {ai.error && <p className="mt-2 text-danger">{(ai.error as Error).message}</p>}
+        </div>
+      </div>
+    </Modal>
   );
 }
 

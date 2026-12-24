@@ -15,7 +15,7 @@ from app.services import privacy
 from app.services.jobs import JobContext, enqueue_now, handler, org_ids_active, periodic
 
 log = logging.getLogger(__name__)
-FIELD_VERSION = 1  # bump when field_crypto.setup() gains columns: existing rows are encrypted at the next run
+FIELD_VERSION = 2  # bump when field_crypto.setup() gains columns: existing rows are encrypted at the next run
 
 
 @handler("privacy.sweep")

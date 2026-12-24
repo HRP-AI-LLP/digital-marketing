@@ -99,6 +99,7 @@ def setup() -> None:
         return
     from app.models import AuditLog, NotificationPref, RefreshToken
     from app.models.inbox import InboxItem
+    from app.models.launches import ReviewInvite
     from app.models.privacy import BreachIncident, PrivacyRequest
 
     def private_message(i) -> bool:  # direct messages (and LinkedIn messages added by hand): not public
@@ -110,3 +111,4 @@ def setup() -> None:
     register(NotificationPref, ("target",))
     register(PrivacyRequest, ("subject", "contact", "details", "outcome"))
     register(BreachIncident, ("description", "actions"))
+    register(ReviewInvite, ("name", "email"))

@@ -19,6 +19,7 @@ from app.models import ContentPillar, Post, PostMetric, SocialAccount
 from app.models.analytics_ext import AccountMetric
 from app.models.links import LinkClick, TrackedLink
 from app.models.listening import ListeningMention
+from app.services import kpi_doctor
 from app.services.analytics import WEEKDAYS, engagements
 from app.services.platforms import PLATFORMS, POST_TYPES
 
@@ -115,10 +116,30 @@ async def insights(session: AsyncSession, tz: str | None, *, days: int = 30, sta
     # weekday × hour × week cube for the 3D heatmap (only cells with posts are sent)
     cube: dict[tuple[int, int, int], dict] = defaultdict(lambda: {"posts": 0, "engagements": 0, "impressions": 0, "clicks": 0, "platforms": {}})
     top = []
+    # what the KPI doctor needs to explain a drop: the previous period broken down the same way, plus content traits
+    prev_by_platform: dict[str, dict] = defaultdict(blank)
+    prev_by_type: dict[str, dict] = defaultdict(blank)
+    prev_posts_per_account: dict[str, int] = defaultdict(int)
+    traits = {k: {"cur": 0, "prev": 0} for k in ("with_metrics", "link_posts", "hashtags", "visual", "question")}
+    recent_cut = now - timedelta(days=3)
+    recent_posts = 0
+    for p in pub:
+        side = "prev" if p.published_at < t0 else "cur"
+        traits["with_metrics"][side] += p.id in metrics
+        traits["link_posts"][side] += bool(p.link_url or "http" in (p.text or "") or "http" in (p.first_comment or ""))
+        traits["hashtags"][side] += len(p.hashtags or [])
+        traits["visual"][side] += bool(p.media_ids) or (p.post_type or "text") not in ("text", "link")
+        traits["question"][side] += "?" in (p.text or "")
+        if side == "cur" and p.published_at >= recent_cut:
+            recent_posts += 1
     for p in pub:
         local = p.published_at.astimezone(zone)
         if p.published_at < t0:
             add(prev, p)
+            add(prev_by_platform[p.platform], p)
+            add(prev_by_type[p.post_type or "text"], p)
+            if p.social_account_id:
+                prev_posts_per_account[str(p.social_account_id)] += 1
             continue
         add(cur, p)
         d = local.date()
@@ -300,7 +321,28 @@ async def insights(session: AsyncSession, tz: str | None, *, days: int = 30, sta
     heatmap = [{"weekday": wd, "day": WEEKDAYS[wd], "hour": hr, "posts": v["posts"], "engagements": v["engagements"],
                 "engagement_rate": _rate(v["engagements"], v["impressions"])} for (wd, hr), v in sorted(heat.items())]
 
+    def share(k: str, side: str) -> float:
+        base = cur["posts"] if side == "cur" else prev["posts"]
+        return traits[k][side] / base if base else 0.0
+
+    doctor_ctx = {
+        "cur": cur, "prev": prev, "by_platform": by_platform, "prev_by_platform": prev_by_platform,
+        "by_type": by_type, "by_pillar": by_pillar, "platform_label": platform_label,
+        "type_label": lambda k: POST_TYPES.get(k, k), "pillar_label": pillar_label,
+        "channels": channels, "prev_posts_per_account": prev_posts_per_account, "pipeline": pipe,
+        "heatmap": heatmap, "recent_posts": recent_posts,
+        "with_metrics": traits["with_metrics"], "link_posts": traits["link_posts"],
+        "link_clicks": {"cur": link_cur, "prev": link_prev},
+        "avg_hashtags": {s: (traits["hashtags"][s] / (cur if s == "cur" else prev)["posts"]) if (cur if s == "cur" else prev)["posts"] else 0
+                         for s in ("cur", "prev")},
+        "visual_share": {s: share("visual", s) for s in ("cur", "prev")},
+        "question_share": {s: share("question", s) for s in ("cur", "prev")},
+        "mentions_negative": men_tot.get("negative", 0),
+    }
+    diagnosis = kpi_doctor.diagnose(kpis, doctor_ctx)
+
     return {
+        "diagnosis": diagnosis,
         "period": {"start": d0.isoformat(), "end": d1.isoformat(), "days": n,
                    "previous_start": p0.isoformat(), "previous_end": p1.isoformat(), "timezone": str(zone)},
         "kpis": kpis,
