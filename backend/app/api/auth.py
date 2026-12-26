@@ -145,16 +145,36 @@ def device_label(name: str | None, user_agent: str | None) -> str | None:
     return f"{browser} on {system}" if system else browser
 
 
+REPLACED = ("You were signed out because your account signed in on another device or browser. "
+            "Only one sign-in at a time is allowed.")
+
+
+async def _end_other_sessions(session: AsyncSession, user: User) -> int:
+    """Single sign-in: a new sign-in ends every earlier one. Refresh tokens stop working and the new token version
+    rejects the old access tokens at once, so the other browsers are signed out on their next request."""
+    if not get_settings().single_session or is_demo(user):  # the shared demo account is used by many people at once
+        return 0
+    res = await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        .values(revoked_at=_hard_revoked_at(), revoked_reason="replaced")
+    )
+    user.token_version += 1
+    return res.rowcount or 0
+
+
 async def _complete_login(session: AsyncSession, user: User, org: Organization | None, device: str | None,
                           ip: str | None, via: str | None = None) -> TokenOut:
     user.last_login_at = datetime.now(UTC)
+    ended = await _end_other_sessions(session, user)
     tokens = await _issue(session, user, org, device, ip=ip)
     audit.record(
         session,
         action="auth.login",
         organization_id=org.id if org else None,
         actor=user,
-        summary=f"Signed in{f' on {device}' if device else ''}{f' ({via})' if via else ''}",
+        summary=f"Signed in{f' on {device}' if device else ''}{f' ({via})' if via else ''}"
+                + (f"; signed out {ended} other session{'s' if ended != 1 else ''}" if ended else ""),
         ip=ip,
     )
     known = [d for d in (user.known_devices or []) if isinstance(d, str)]
@@ -238,6 +258,8 @@ async def refresh(body: RefreshIn) -> TokenOut:
             tokens = await _issue(session, user, org, token.device_name, previous=token)
             await session.commit()
             return tokens
+        if token.revoked_at is not None and token.revoked_reason == "replaced":
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, REPLACED)
         if token.revoked_at is not None and token.revoked_reason == "signed_out":
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "You were signed out on this device. Sign in again.")
         if token.revoked_at is not None:

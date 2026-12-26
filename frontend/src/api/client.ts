@@ -3,6 +3,16 @@
 
 export const API = "/api/v1";
 const REFRESH_KEY = "dm.refresh";
+const SIGNED_OUT_KEY = "dm.signed_out_reason";
+
+/** Why this browser was signed out without asking (read once by the sign-in page). */
+export function takeSignedOutReason(): string | null {
+  try {
+    const v = sessionStorage.getItem(SIGNED_OUT_KEY);
+    if (v) sessionStorage.removeItem(SIGNED_OUT_KEY);
+    return v;
+  } catch { return null; }
+}
 
 export type Organization = {
   id: string; name: string; slug: string; timezone: string; website: string | null;
@@ -104,7 +114,15 @@ export async function refreshSession(): Promise<boolean> {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ refresh_token: rt }),
     });
-    if (!res.ok) { clearTokens(); return false; }
+    if (!res.ok) {
+      // Signed in somewhere else (one sign-in at a time): keep the reason for the sign-in page.
+      try {
+        const detail = String((await res.json())?.detail ?? "");
+        if (res.status === 401 && /another device or browser/.test(detail)) sessionStorage.setItem(SIGNED_OUT_KEY, detail);
+      } catch { /* not JSON, or storage unavailable */ }
+      clearTokens();
+      return false;
+    }
     applyTokens(await res.json());
     return true;
   })().finally(() => { refreshing = null; });

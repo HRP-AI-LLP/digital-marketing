@@ -26,6 +26,7 @@ os.environ["MIGRATION_DATABASE_URL"] = _with_db(_base.migration_database_url, TE
 os.environ["DB_NULL_POOL"] = "true"
 os.environ["PLATFORM_ADMIN_EMAIL"] = "admin@hrpai.in"
 os.environ["PLATFORM_ADMIN_PASSWORD"] = "Admin12345!"
+os.environ["SINGLE_SESSION"] = "false"  # tests sign one user in many times; test_one_sign_in_at_a_time turns it on
 os.environ["SECRET_KEY"] = "test-secret-key-0123456789-abcdefghijklmnop"
 get_settings.cache_clear()
 

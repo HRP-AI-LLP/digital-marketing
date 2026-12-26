@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     encryption_keys_old: str = ""  # earlier ENCRYPTION_KEYs during a rotation (comma separated, read only)
     access_token_minutes: int = 30
     refresh_token_days: int = 30
+    single_session: bool = True  # a new sign-in signs the same user out everywhere else
 
     platform_admin_email: str = "admin@hrpai.in"
     platform_admin_name: str = "Prashant"

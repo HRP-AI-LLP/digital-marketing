@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { takeSignedOutReason } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, Field, Input } from "../components/ui";
 
@@ -40,6 +41,7 @@ export default function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [signedOut] = useState(takeSignedOutReason);  // signed in on another device or browser
   const [busy, setBusy] = useState(false);
   // Second step (two-step sign-in is on for this account).
   const [challenge, setChallenge] = useState<string | null>(null);
@@ -71,6 +73,7 @@ export default function Login() {
         <h2 className="text-2xl font-bold">Sign in</h2>
         <p className="mt-1 text-muted">Use the email your administrator added you with.</p>
       </div>
+      {signedOut && !error && <Alert tone="warn">{signedOut}</Alert>}
       {error && <Alert>{error}</Alert>}
       <Field label="Email">
         <Input type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} />

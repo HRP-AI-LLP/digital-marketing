@@ -312,3 +312,19 @@ async def test_new_device_sign_in_email(client, admin, monkeypatch):
     res = await jobsvc.run_inline("security.signin_notice", uuid.UUID(org_id), rows[0].payload)
     assert res == {"sent": True}
     assert sent[0][0] == email and "iPhone app" in sent[0][2]
+
+
+async def test_one_sign_in_at_a_time_with_two_step(client, admin, monkeypatch):
+    """With one sign-in at a time, finishing a two-step sign-in signs the other browsers out too."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "single_session", True)
+    tokens, email, pw = await _new_org(client, "Twofa One Seat Org")
+    secret, codes = await _enable(client, tokens)
+    challenge = (await client.post("/auth/login", json={"email": email, "password": pw})).json()["challenge"]
+    r = await client.post("/auth/login/2fa", json={"challenge": challenge, "recovery_code": codes[0]})
+    assert r.status_code == 200, r.text
+    assert (await client.get("/auth/me", headers=auth(tokens))).status_code == 401
+    r2 = await client.post("/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert r2.status_code == 401 and "another device or browser" in r2.json()["detail"]
+    assert (await client.get("/auth/me", headers=auth(r.json()))).status_code == 200

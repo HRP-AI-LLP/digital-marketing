@@ -151,11 +151,11 @@ async def test_user_in_two_orgs_can_switch(client):
     uid = r.json()["member"]["user_id"]
     assert (await client.post(f"/users/{uid}/reset-password", headers=auth(a))).status_code == 403
 
-    pa = await login(client, "admin@hrpai.in", ADMIN_PW, org_id=acme["id"])  # platform support access
-    assert pa["organization"]["id"] == acme["id"]
     sw = await client.post("/auth/switch-organization", headers=auth(a),
                            json={"organization_id": acme["id"], "refresh_token": a["refresh_token"]})
     assert sw.status_code == 200 and sw.json()["organization"]["name"] == "Acme Retail"
+    pa = await login(client, "admin@hrpai.in", ADMIN_PW, org_id=acme["id"])  # platform support access
+    assert pa["organization"]["id"] == acme["id"]
 
 
 async def test_suspended_org_blocks_its_users(client):
@@ -193,3 +193,38 @@ async def test_audit_log_search_filter_sort(client):
     who = facets["actors"][0]["key"]
     w = (await client.get("/audit", params={"actor": who}, headers=h)).json()
     assert w["total"] == facets["actors"][0]["count"]
+
+
+async def test_one_sign_in_at_a_time(client, monkeypatch):
+    """Signing in on a second browser or device signs the first one out at once, with a clear reason."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "single_session", True)  # off for the rest of the suite (conftest)
+    a = await login(client, "admin@hrpai.in", ADMIN_PW)
+    r = await client.post("/platform/organizations", headers=auth(a),
+                          json={"name": "One Seat Co", "admin_email": "seat@one-seat.in", "admin_name": "Seat"})
+    pw = r.json()["temporary_password"]
+    first = (await client.post("/auth/login", json={"email": "seat@one-seat.in", "password": pw,
+                                                    "device_name": "Chrome on Windows"})).json()
+    assert (await client.get("/auth/me", headers=auth(first))).status_code == 200
+    second = (await client.post("/auth/login", json={"email": "seat@one-seat.in", "password": pw,
+                                                     "device_name": "Firefox on Windows"})).json()
+    # the first browser: its access token stops working now, and its refresh says why
+    assert (await client.get("/auth/me", headers=auth(first))).status_code == 401
+    r = await client.post("/auth/refresh", json={"refresh_token": first["refresh_token"]})
+    assert r.status_code == 401 and "another device or browser" in r.json()["detail"]
+    # the reused old token isn't treated as theft: the new sign-in keeps working and can refresh
+    assert (await client.get("/auth/me", headers=auth(second))).status_code == 200
+    r = await client.post("/auth/refresh", json={"refresh_token": second["refresh_token"]})
+    assert r.status_code == 200
+    assert (await client.get("/auth/me", headers=auth(r.json()))).status_code == 200
+    items = (await client.get("/audit", headers=auth(r.json()))).json()["items"]
+    assert any("signed out 1 other session" in (i["summary"] or "") for i in items)
+
+
+def test_one_sign_in_at_a_time_is_on_by_default(monkeypatch):
+    """Nothing set anywhere: the rule is on (only the test suite switches it off)."""
+    from app.core.config import Settings
+
+    monkeypatch.delenv("SINGLE_SESSION", raising=False)
+    assert Settings(_env_file=None).single_session is True
