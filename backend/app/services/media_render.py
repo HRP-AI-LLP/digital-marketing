@@ -397,6 +397,27 @@ async def heavy():
         yield
 
 
+def _cpu_usec() -> int | None:
+    """CPU time this container has used so far (cgroup v2, as on Cloud Run gen2), or None where it can't be read."""
+    try:
+        for line in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines():
+            if line.startswith("usage_usec "):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _cpu_note(cpu0: int | None, t0: float) -> str:
+    """How much CPU the server actually gave while ffmpeg ran: tells a starved server from a slow video."""
+    cpu1 = _cpu_usec()
+    wall = time.monotonic() - t0
+    if cpu0 is None or cpu1 is None or wall <= 0:
+        return ""
+    cores = (cpu1 - cpu0) / 1e6 / wall
+    return f" The server gave it {cores:.2f} of {os.cpu_count() or '?'} CPUs on average."
+
+
 def _last_progress(text: str) -> str:
     m = re.findall(r"time=\s*(\d+:\d+:\d+(?:\.\d+)?)", text)
     return f" (it had reached {m[-1].split('.')[0]} of video)" if m else ""
@@ -429,20 +450,22 @@ async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
 
             return await asyncio.to_thread(run)
         started = time.monotonic()
+        cpu0 = _cpu_usec()
         buf = bytearray()
         try:
             while True:
                 left = hard - (time.monotonic() - started)
                 if left <= 0:
                     raise RenderError(f"ffmpeg ran for {int(hard // 60)} minutes and was stopped"
-                                      f"{_last_progress(buf.decode(errors='ignore'))}. The server is too busy or the video too long.")
+                                      f"{_last_progress(buf.decode(errors='ignore'))}. The server is too busy or the video too long."
+                                      f"{_cpu_note(cpu0, started)}")
                 try:
                     chunk = await asyncio.wait_for(proc.stderr.read(8192), timeout=min(stall, left))
                 except TimeoutError:
                     if time.monotonic() - started >= hard:
                         continue
                     raise RenderError(f"ffmpeg stopped making progress for {int(stall)} seconds and was stopped"
-                                      f"{_last_progress(buf.decode(errors='ignore'))}.") from None
+                                      f"{_last_progress(buf.decode(errors='ignore'))}.{_cpu_note(cpu0, started)}") from None
                 if not chunk:
                     break
                 buf += chunk
