@@ -72,6 +72,13 @@ def _out(c: Course, counts: dict | None = None, full: bool = False, page_url: st
         d["outline"] = c.outline or {"modules": []}
         d["story"] = (c.outline or {}).get("story")
         d["public_page"] = academy.public_page_on(c)
+        d["voice_profile"] = st.get("voice_profile") or "default"
+        d["playlists_off"] = bool(st.get("playlists_off"))
+        d["playlist_error"] = st.get("playlist_error")
+        d["playlists"] = [{"key": k, "url": v.get("url"), "count": len(v.get("items") or {}),
+                           "lang": k.split(":")[1] if k.count(":") == 2 else "en",
+                           "format": k.split(":")[2] if k.count(":") == 2 else "lesson"}
+                          for k, v in (st.get("playlists") or {}).items() if v.get("id")]
         d["page_url"] = page_url
         d["challenges"] = [{k: ch.get(k) for k in ("month", "title", "task", "post_ids", "solution_post_ids")}
                            for _, ch in sorted((st.get("challenges") or {}).items(), reverse=True)]
@@ -115,6 +122,8 @@ class CoursePatch(BaseModel):
     next_lesson: int | None = Field(None, ge=1)
     status: str | None = None
     public_page: bool | None = None
+    voice_profile: str | None = Field(None, max_length=40)  # a voice id | "standard" | "default"
+    playlists_off: bool | None = None
 
 
 async def _clean_accounts(ctx: Context, raw: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -205,6 +214,25 @@ async def update_course(cid: uuid.UUID, body: CoursePatch, ctx: Context = Depend
         c.outline = outline
     if body.public_page is not None:
         c.settings = {**(c.settings or {}), "public_page": bool(body.public_page)}
+    if body.voice_profile is not None:
+        v = body.voice_profile
+        if v not in ("standard", "default"):
+            from app.models import VoiceProfile
+
+            try:
+                ok = await ctx.session.get(VoiceProfile, uuid.UUID(v)) is not None
+            except ValueError:
+                ok = False
+            if not ok:
+                raise _bad("That voice doesn't exist.")
+        st = dict(c.settings or {})
+        if v == "default":
+            st.pop("voice_profile", None)
+        else:
+            st["voice_profile"] = v
+        c.settings = st
+    if body.playlists_off is not None:
+        c.settings = {**(c.settings or {}), "playlists_off": bool(body.playlists_off)}
     if body.status is not None:
         if body.status not in ("active", "done"):
             raise _bad("Status must be active or done.")
@@ -365,3 +393,19 @@ async def add_to_link_in_bio(cid: uuid.UUID, ctx: Context = Depends(require("lin
     page.links = links
     await ctx.session.commit()
     return {"added": True, "url": url}
+
+
+@router.post("/courses/{cid}/playlists/sync")
+async def sync_playlists(cid: uuid.UUID, ctx: Context = Depends(require("content.create"))):
+    """Put every published lesson video into the course's YouTube playlists, in lesson order."""
+    from app.services.social import google, youtube_playlists
+    from app.services.social.common import PublishError
+
+    c = await _course(ctx, cid)
+    try:
+        tok = await google._token(ctx.session)
+    except PublishError as e:
+        raise _bad(str(e)) from None
+    out = await youtube_playlists.sync_course(ctx.session, tok, c)
+    await ctx.session.commit()
+    return out

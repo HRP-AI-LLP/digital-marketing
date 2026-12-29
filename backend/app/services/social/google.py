@@ -251,6 +251,10 @@ async def _publish_youtube(session, post: Post, account: SocialAccount, media: l
     vid = d.get("id")
     if not vid:
         return None, None
+    if pm.get("course_id"):  # Academy: the lesson joins its course playlist, in lesson order (never fails the publish)
+        from app.services.social import youtube_playlists
+
+        await youtube_playlists.add_video(session, tok, post, account, vid)
     return vid, (f"https://www.youtube.com/watch?v={vid}" if long_form else f"https://www.youtube.com/shorts/{vid}")
 
 

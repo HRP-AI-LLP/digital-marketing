@@ -1220,7 +1220,11 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
         voice_note = None
         if voice_on and any(s["voiceover"] for s in script):
             try:  # one natural take for the whole script, cut per scene
-                clips = await tts.synthesize_lines(session, [s["voiceover"] or "" for s in script], tmp, voice=voice)
+                from app.services import voice_clone
+
+                custom = await voice_clone.choice_for(session, post)
+                clips = await tts.synthesize_lines(session, [s["voiceover"] or "" for s in script], tmp, voice=voice,
+                                                   custom=custom)
             except WaitForNetwork:
                 raise  # the custom voice's computer is off: the post waits for it
             except Exception as e:  # noqa: BLE001
@@ -1446,8 +1450,11 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
         clips: list = [None] * len(script)
         voice_note = None
         try:
+            from app.services import voice_clone
+
             clips = await tts.synthesize_lines(session, [str(s.get("voiceover") or s.get("heading") or "") for s in script],
-                                               tmp, voice=meta.get("voice") or None)
+                                               tmp, voice=meta.get("voice") or None,
+                                               custom=await voice_clone.choice_for(session, post))
         except WaitForNetwork:
             raise  # the custom voice's computer is off: the post waits for it
         except Exception as e:  # noqa: BLE001

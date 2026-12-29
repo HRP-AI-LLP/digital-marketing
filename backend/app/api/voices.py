@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 
 from app.core.deps import Context, require
-from app.models import Organization, VoiceProfile
+from app.models import Organization, SocialAccount, VoiceProfile
 from app.services import audit, voice_clone
 
 router = APIRouter(prefix="/voices", tags=["voices"])
@@ -34,8 +34,15 @@ async def _company(ctx: Context) -> str:
 async def overview(speaker: str | None = None, ctx: Context = Depends(require("integration.view"))):
     profs = (await ctx.session.scalars(select(VoiceProfile).order_by(VoiceProfile.created_at))).all()
     srv = await voice_clone.server(ctx.session)
-    name = speaker or (profs[-1].speaker_name if profs else "your name")
+    # the script carries {speaker} where the name goes: the page fills it in as you type (no reload per keystroke)
+    name = speaker or "{speaker}"
+    org = await ctx.session.get(Organization, ctx.org_id) if ctx.org_id else None
+    accounts = (await ctx.session.scalars(select(SocialAccount).order_by(SocialAccount.platform))).all()
+    by_account = ((org.publishing or {}).get("voices") or {}) if org is not None else {}
     return {"voices": [voice_clone.public(p) for p in profs], "script": voice_clone.script(name, await _company(ctx)),
+            "accounts": [{"id": str(a.id), "platform": a.platform, "name": a.name,
+                          "voice": by_account.get(str(a.id)) or "default"}
+                         for a in accounts if a.platform not in ("google", "meta", "linkedin")],
             "tips": voice_clone.TIPS, "server": {"connected": srv is not None, "name": srv.name if srv else None},
             "min_seconds": voice_clone.MIN_SPEECH_S, "good_seconds": voice_clone.GOOD_SPEECH_S}
 
@@ -82,12 +89,17 @@ async def add_recording(vid: uuid.UUID, file: UploadFile = File(...), ctx: Conte
 
 
 @router.get("/{vid}/recordings/{sid}/audio")
-async def recording_audio(vid: uuid.UUID, sid: str, ctx: Context = Depends(require("integration.manage"))):
+async def recording_audio(vid: uuid.UUID, sid: str, version: Literal["after", "before"] = "after",
+                          ctx: Context = Depends(require("integration.manage"))):
+    """A recording after noise cancellation (what the voice is made from), or before it (as recorded)."""
     prof = await _get(ctx, vid)
     s = next((x for x in prof.samples or [] if x.get("id") == sid), None)
     if s is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Recording not found.")
-    return Response(voice_clone.load(s["path"], "sample"), media_type="audio/wav",
+    path = s.get("raw_path") if version == "before" else s["path"]
+    if not path:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "This recording was saved before the original was kept.")
+    return Response(voice_clone.load(path, "sample"), media_type="audio/wav",
                     headers={"Cache-Control": "no-store"})
 
 
@@ -140,6 +152,7 @@ async def update_voice(vid: uuid.UUID, body: VoiceUpdate, ctx: Context = Depends
 
 class PreviewIn(BaseModel):
     text: str = Field(min_length=1, max_length=600)
+    as_video: bool = False  # mixed and encoded the way a video plays it (soft music under the voice)
 
 
 @router.post("/{vid}/preview")
@@ -150,12 +163,21 @@ async def preview(vid: uuid.UUID, body: PreviewIn, ctx: Context = Depends(requir
     if cfg is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Connect the voice server first (Settings → Integrations → "
                                                          "Your computer's helper).")
+    from app.services.tts import speakable
+
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "preview.wav"
         try:
-            await voice_clone.speak(cfg, prof, body.text, out)
+            await voice_clone.speak(cfg, prof, speakable(body.text) if body.as_video else body.text, out)
         except voice_clone.VoiceError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+        if body.as_video:
+            from app.services.media import music_files
+
+            files = music_files()
+            m4a = Path(tmp) / "in-video.m4a"
+            await voice_clone.as_in_video(out, m4a, files[0] if files else None)
+            return Response(m4a.read_bytes(), media_type="audio/mp4", headers={"Cache-Control": "no-store"})
         return Response(out.read_bytes(), media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
@@ -169,3 +191,28 @@ async def delete_voice(vid: uuid.UUID, ctx: Context = Depends(require("integrati
     await ctx.session.delete(prof)
     await ctx.session.commit()
     return {"deleted": True}
+
+
+class AssignIn(BaseModel):
+    accounts: dict[str, str]  # account id -> voice id | "standard" | "default"
+
+
+@router.post("/assignments")
+async def assign(body: AssignIn, ctx: Context = Depends(require("integration.manage"))):
+    """Which voice speaks each social account's posts (a course's own choice comes first)."""
+    org = await ctx.session.get(Organization, ctx.org_id)
+    ids = {str(p.id) for p in (await ctx.session.scalars(select(VoiceProfile))).all()}
+    accs = {str(a.id) for a in (await ctx.session.scalars(select(SocialAccount))).all()}
+    clean = {}
+    for acc, v in body.accounts.items():
+        if acc not in accs:
+            continue
+        if v not in ("standard", "default") and v not in ids:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "That voice doesn't exist.")
+        if v != "default":
+            clean[acc] = v
+    org.publishing = {**(org.publishing or {}), "voices": clean}
+    audit.record(ctx.session, action="voice.assigned", organization_id=ctx.org_id, actor=ctx.user, entity_type="voice",
+                 summary="Changed which voice speaks each account's posts", ip=ctx.ip)
+    await ctx.session.commit()
+    return {"accounts": clean}

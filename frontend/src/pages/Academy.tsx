@@ -29,6 +29,8 @@ type Course = {
   outline_status: string | null; outline_error: string | null; created_at: string | null;
   outline?: { modules: { title: string; lessons: { title: string; summary: string; kind?: string }[] }[]; story?: Story }; lessons?: Lesson[];
   story?: Story | null; public_page?: boolean; page_url?: string | null; challenges?: Challenge[];
+  voice_profile?: string; playlists_off?: boolean; playlist_error?: string | null;
+  playlists?: { key: string; url: string; count: number; lang: string; format: string }[];
 };
 type LessonPost = { id: string; platform: string; status: string; post_type: string; format: string; lang: string; title: string | null; error: string | null };
 
@@ -297,9 +299,15 @@ function CourseExtras({ course: c, edit, onPatch, patching }: { course: Course; 
     onSuccess: (r) => done(`The solution is ready: ${r.post_ids.length} draft post${r.post_ids.length === 1 ? "" : "s"} in Posts.`) });
   const bio = useMutation({ mutationFn: () => api<{ added: boolean }>(`/academy/courses/${c.id}/link-in-bio`, { method: "POST" }),
     onSuccess: (r) => setMsg(r.added ? "Added to the top of your Link in bio page." : "It's already on your Link in bio page.") });
+  const voicesQ = useQuery({ queryKey: ["voices"], queryFn: () => api<{ voices: { id: string; name: string; ready: boolean; is_default: boolean }[] }>("/voices"),
+    retry: false });
+  const readyVoices = (voicesQ.data?.voices ?? []).filter((v) => v.ready);
+  const defVoice = voicesQ.data?.voices.find((v) => v.is_default);
+  const sync = useMutation({ mutationFn: () => api<{ added: number; videos: number; error: string | null }>(`/academy/courses/${c.id}/playlists/sync`, { method: "POST" }),
+    onSuccess: (r) => done(r.error ? r.error : `${r.added} video${r.added === 1 ? "" : "s"} added; ${r.videos} published lesson video${r.videos === 1 ? "" : "s"} are in the playlists, in order.`) });
   const month = new Date().toISOString().slice(0, 7);
   const thisMonth = (c.challenges ?? []).find((x) => x.month === month);
-  const err = (challenge.error ?? solution.error ?? bio.error) as Error | null;
+  const err = (challenge.error ?? solution.error ?? bio.error ?? sync.error) as Error | null;
   return (
     <div className="grid gap-4 md:grid-cols-3">
       <Card className="p-4">
@@ -330,6 +338,36 @@ function CourseExtras({ course: c, edit, onPatch, patching }: { course: Course; 
               <Button key={x.month} variant="ghost" className="h-8 px-3 text-sm" disabled={solution.isPending} onClick={() => solution.mutate(x.month)}>
                 Post the {x.month} solution</Button>
             ))}
+          </div>
+        )}
+      </Card>
+      <Card className="p-4">
+        <div className="mb-1 font-semibold">Voice</div>
+        <div className="text-sm text-muted">Who speaks this course's videos.</div>
+        <Select className="mt-2 w-full" value={c.voice_profile ?? "default"} disabled={!edit || patching}
+          onChange={(e) => onPatch({ voice_profile: e.target.value })}>
+          <option value="default">Account / default voice{defVoice ? ` (${defVoice.name})` : ""}</option>
+          {readyVoices.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+          <option value="standard">Standard voice</option>
+        </Select>
+        <Link to="/settings/voice" className="mt-1 block text-xs text-brand hover:underline">Add or record voices</Link>
+      </Card>
+      <Card className="p-4 md:col-span-2">
+        <div className="mb-1 font-semibold">YouTube playlists</div>
+        <div className="text-sm text-muted">Every lesson video joins this course's playlist on YouTube, in lesson order (full lessons and Shorts, English and Hindi, each get their own).</div>
+        {c.playlist_error && !c.playlists_off && <div className="mt-2"><Alert tone="warn">{c.playlist_error}</Alert></div>}
+        {(c.playlists ?? []).length > 0 && (
+          <ul className="mt-2 space-y-1 text-sm">{c.playlists!.map((pl) => (
+            <li key={pl.key}><a href={pl.url} target="_blank" rel="noreferrer" className="text-brand hover:underline">
+              {pl.format === "lesson" ? "Lessons" : "Shorts"}{pl.lang === "hi" ? " (हिंदी)" : ""}</a> · {pl.count} video{pl.count === 1 ? "" : "s"}</li>
+          ))}</ul>
+        )}
+        {edit && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {!c.playlists_off && <Button variant="secondary" className="h-8 px-3 text-sm" disabled={sync.isPending} onClick={() => sync.mutate()}>
+              {sync.isPending ? "Updating…" : "Add published videos now"}</Button>}
+            <Button variant="ghost" className="h-8 px-3 text-sm" disabled={patching} onClick={() => onPatch({ playlists_off: !c.playlists_off })}>
+              {c.playlists_off ? "Turn playlists on" : "Turn playlists off"}</Button>
           </div>
         )}
       </Card>

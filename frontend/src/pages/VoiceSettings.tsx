@@ -8,13 +8,14 @@ import { Alert, Badge, Button, Card, Field, Input, PageHeader, Select, Spinner, 
 
 type Analysis = { seconds: number; speech_seconds: number; mean_db: number | null; peak_db: number | null; noise_db: number | null;
   source_rate: number | null; score: number; tips: string[] };
-type Sample = { id: string; name: string; seconds: number; speech_seconds: number; analysis: Analysis; added_at: string };
+type Sample = { id: string; name: string; seconds: number; speech_seconds: number; analysis: Analysis; added_at: string;
+  has_before?: boolean; cleaned?: boolean };
 type Voice = { id: string; name: string; speaker_name: string; status: "recording" | "ready" | "disabled"; is_default: boolean;
   when_offline: "wait" | "standard"; consent_at: string | null; samples: Sample[]; ready: boolean;
   analysis: { speech_seconds?: number; quality?: number; recordings?: number; tips?: string[] } };
 type Section = { title: string; text: string; consent?: boolean };
 type Data = { voices: Voice[]; script: Section[]; tips: string[]; server: { connected: boolean; name: string | null };
-  min_seconds: number; good_seconds: number };
+  min_seconds: number; good_seconds: number; accounts: { id: string; platform: string; name: string; voice: string }[] };
 
 const KEY = ["voices"];
 
@@ -22,13 +23,16 @@ export default function VoiceSettings() {
   const { can } = useAuth();
   const canEdit = can("integration.manage");
   const [speaker, setSpeaker] = useState("");
-  const q = useQuery({ queryKey: [...KEY, speaker], queryFn: () => api<Data>(`/voices${speaker ? `?speaker=${encodeURIComponent(speaker)}` : ""}`) });
+  const [selected, setSelected] = useState<string | null>(null);  // a voice id, or "new"
+  const q = useQuery({ queryKey: KEY, queryFn: () => api<Data>("/voices") });
   const d = q.data;
-  const voice = d?.voices[d.voices.length - 1];
+  const voices = d?.voices ?? [];
+  const current = selected === "new" ? null : (voices.find((v) => v.id === selected) ?? voices[voices.length - 1] ?? null);
+  const name = current?.speaker_name || speaker.trim();
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <PageHeader title="Voice"
-        description="Give every video and voice-over a real person's voice. She reads the script below, you upload the recording, and the voice server on your computer speaks every voice-over in her voice (open-source Chatterbox, English and Hindi, free)." />
+        description="Give videos and voice-overs a real person's voice. Add as many voices as you like, pick the default, and choose a voice for each course or social account. The voice server on your computer speaks them (open-source Chatterbox, English and Hindi, free)." />
       {q.error && <Alert>{(q.error as Error).message}</Alert>}
       {!d ? <Spinner /> : (
         <>
@@ -39,20 +43,77 @@ export default function VoiceSettings() {
               You can record and upload now; the voice is used once the server is connected.
             </Alert>
           )}
-          {voice ? <VoiceCard v={voice} d={d} canEdit={canEdit} /> : <NewVoice canEdit={canEdit} speaker={speaker} setSpeaker={setSpeaker} />}
-          <ScriptCard d={d} speaker={voice?.speaker_name || speaker} />
+          {voices.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {voices.map((v) => (
+                <button key={v.id} type="button" onClick={() => setSelected(v.id)}
+                  className={`rounded-full border px-3 py-1.5 text-sm ${current?.id === v.id ? "border-brand bg-brand/10 font-medium text-brand" : "border-line bg-white hover:bg-slate-50"}`}>
+                  {v.name}{v.is_default ? " · default" : ""}{v.status !== "ready" ? (v.status === "disabled" ? " · off" : " · recording") : ""}
+                </button>
+              ))}
+              {canEdit && (
+                <button type="button" onClick={() => { setSelected("new"); setSpeaker(""); }}
+                  className={`rounded-full border border-dashed px-3 py-1.5 text-sm ${selected === "new" ? "border-brand text-brand" : "border-line text-muted hover:bg-slate-50"}`}>
+                  + Add a voice
+                </button>
+              )}
+            </div>
+          )}
+          {current ? <VoiceCard key={current.id} v={current} d={d} canEdit={canEdit} />
+            : <NewVoice canEdit={canEdit} speaker={speaker} setSpeaker={setSpeaker} onCreated={(id) => { setSelected(id); setSpeaker(""); }} />}
+          {voices.some((v) => v.ready) && <WhoSpeaks d={d} canEdit={canEdit} />}
+          <ScriptCard d={d} speaker={name} />
         </>
       )}
     </div>
   );
 }
 
-function NewVoice({ canEdit, speaker, setSpeaker }: { canEdit: boolean; speaker: string; setSpeaker: (s: string) => void }) {
+function WhoSpeaks({ d, canEdit }: { d: Data; canEdit: boolean }) {
+  const qc = useQueryClient();
+  const [map, setMap] = useState<Record<string, string>>(() => Object.fromEntries(d.accounts.map((a) => [a.id, a.voice])));
+  const save = useMutation({ mutationFn: () => api("/voices/assignments", { method: "POST", json: { accounts: map } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: KEY }) });
+  const ready = d.voices.filter((v) => v.ready);
+  const def = d.voices.find((v) => v.is_default);
+  const dirty = d.accounts.some((a) => (map[a.id] ?? "default") !== a.voice);
+  return (
+    <Card>
+      <h2 className="mb-1 font-semibold">Who speaks what</h2>
+      <p className="mb-3 text-sm text-muted">
+        A course's own voice (chosen on its page in Academy) comes first, then the account's voice below, then the default
+        voice{def ? ` (${def.name})` : " (none set: the standard voice)"}.
+      </p>
+      {save.error && <div className="mb-2"><Alert>{(save.error as Error).message}</Alert></div>}
+      {d.accounts.length === 0 ? <p className="text-sm text-muted">No social accounts connected yet.</p> : (
+        <div className="divide-y divide-line">
+          {d.accounts.map((a) => (
+            <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+              <div className="text-sm"><span className="font-medium">{a.name}</span> <span className="text-muted">· {a.platform}</span></div>
+              <Select className="w-64" value={map[a.id] ?? "default"} disabled={!canEdit}
+                onChange={(e) => setMap({ ...map, [a.id]: e.target.value })}>
+                <option value="default">Default voice{def ? ` (${def.name})` : ""}</option>
+                {ready.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                <option value="standard">Standard voice (no custom voice)</option>
+              </Select>
+            </div>
+          ))}
+        </div>
+      )}
+      {canEdit && d.accounts.length > 0 && (
+        <div className="mt-3 flex justify-end"><Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>{save.isPending ? "Saving…" : "Save"}</Button></div>
+      )}
+    </Card>
+  );
+}
+
+function NewVoice({ canEdit, speaker, setSpeaker, onCreated }: { canEdit: boolean; speaker: string; setSpeaker: (s: string) => void;
+  onCreated: (id: string) => void }) {
   const qc = useQueryClient();
   const [consent, setConsent] = useState(false);
   const create = useMutation({
-    mutationFn: () => api<Voice>("/voices", { method: "POST", json: { speaker_name: speaker, consent } }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: KEY }),
+    mutationFn: () => api<Voice>("/voices", { method: "POST", json: { speaker_name: speaker.trim(), consent } }),
+    onSuccess: async (v) => { await qc.invalidateQueries({ queryKey: KEY }); setConsent(false); onCreated(v.id); },
   });
   return (
     <Card>
@@ -81,7 +142,7 @@ function ScriptCard({ d, speaker }: { d: Data; speaker: string }) {
         {d.script.map((s) => (
           <div key={s.title} className={`rounded-xl border p-4 ${s.consent ? "border-amber-300 bg-amber-50" : "border-line bg-white"}`}>
             <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">{s.title}</div>
-            <p className="whitespace-pre-line text-lg leading-relaxed">{s.text}</p>
+            <p className="whitespace-pre-line text-lg leading-relaxed">{s.text.split("{speaker}").join(speaker || "(your name)")}</p>
           </div>
         ))}
       </div>
@@ -116,7 +177,7 @@ function VoiceCard({ v, d, canEdit }: { v: Voice; d: Data; canEdit: boolean }) {
             <p className="text-xs text-muted">Consent confirmed {v.consent_at ? new Date(v.consent_at).toLocaleDateString() : ""}</p>
           </div>
           <div className="flex items-center gap-2">
-            {v.is_default && <Badge tone="brand"><CheckCircle2 size={12} className="mr-1 inline" />Speaks every voice-over</Badge>}
+            {v.is_default && <Badge tone="brand"><CheckCircle2 size={12} className="mr-1 inline" />Default voice</Badge>}
             <Badge tone={v.status === "ready" ? "brand" : v.status === "disabled" ? "neutral" : "danger"}>
               {v.status === "ready" ? "Ready" : v.status === "disabled" ? "Switched off" : "Needs more recording"}
             </Badge>
@@ -137,7 +198,8 @@ function VoiceCard({ v, d, canEdit }: { v: Voice; d: Data; canEdit: boolean }) {
       {canEdit && (
         <Card>
           <h2 className="mb-1 font-semibold">2. Record or upload</h2>
-          <p className="mb-3 text-sm text-muted">She reads the script below, starting with the consent paragraph. Record here with the microphone, or upload a file from a voice-recorder app (MP3, M4A, WAV, OGG, WebM).</p>
+          <p className="mb-3 text-sm text-muted">She reads the script below, starting with the consent paragraph. Record here with the microphone, or upload a file from a voice-recorder app (MP3, M4A, WAV, OGG, WebM).
+            Background noise and other voices are removed automatically (in the browser while recording, then again when the recording is saved), so only her voice is kept.</p>
           <Recorder onDone={(b) => upload.mutate(b)} busy={upload.isPending} />
           <div className="mt-4 flex flex-wrap items-end gap-2">
             <Field label="Or upload a recording"><input type="file" accept="audio/*,video/webm" onChange={(e) => setFile(e.target.files?.[0] ?? null)} className="text-sm" /></Field>
@@ -162,8 +224,8 @@ function VoiceCard({ v, d, canEdit }: { v: Voice; d: Data; canEdit: boolean }) {
           {canEdit && (
             <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-line pt-4">
               {v.is_default
-                ? <Button variant="secondary" onClick={() => save.mutate({ is_default: false })}>Stop using it for voice-overs</Button>
-                : <Button onClick={() => save.mutate({ is_default: true })}><Volume2 size={15} /> Use for every voice-over</Button>}
+                ? <Button variant="secondary" onClick={() => save.mutate({ is_default: false })}>Stop it being the default</Button>
+                : <Button onClick={() => save.mutate({ is_default: true })}><Volume2 size={15} /> Make it the default voice</Button>}
               <Field label="When the computer is off">
                 <Select value={v.when_offline} onChange={(e) => save.mutate({ when_offline: e.target.value })}>
                   <option value="wait">Wait for it (posts with a voice-over are made later)</option>
@@ -199,7 +261,7 @@ function Recorder({ onDone, busy }: { onDone: (b: Blob & { name?: string }) => v
   const start = async () => {
     setErr("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
       const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
       const r = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 128000 } : undefined);
       chunks.current = [];
@@ -233,25 +295,19 @@ function Recorder({ onDone, busy }: { onDone: (b: Blob & { name?: string }) => v
 }
 
 function SampleRow({ vid, s, canEdit, onDelete }: { vid: string; s: Sample; canEdit: boolean; onDelete: () => void }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const audio = useRef<HTMLAudioElement | null>(null);
-  const [playing, setPlaying] = useState(false);
-  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
-  const play = async () => {
-    let u = url;
-    if (!u) { u = URL.createObjectURL(await apiBlob(`/voices/${vid}/recordings/${s.id}/audio`)); setUrl(u); }
-    if (!audio.current) { audio.current = new Audio(u); audio.current.onended = () => setPlaying(false); }
-    if (playing) { audio.current.pause(); setPlaying(false); } else { await audio.current.play(); setPlaying(true); }
-  };
   const a = s.analysis;
   return (
     <li className="py-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" onClick={play} className="rounded-full border border-line p-1.5 hover:bg-slate-50" aria-label="Play">{playing ? <Pause size={14} /> : <Play size={14} />}</button>
         <span className="font-medium">{s.name}</span>
         <span className="text-muted">{Math.round(s.speech_seconds)} s of speech</span>
         <Badge tone={a.score >= 75 ? "brand" : a.score >= 50 ? "neutral" : "danger"}>Quality {a.score}/100</Badge>
+        {s.cleaned && <Badge tone="neutral">Noise removed</Badge>}
         {canEdit && <button type="button" onClick={onDelete} className="ml-auto text-xs text-muted hover:text-danger">Remove</button>}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        {s.has_before && <PlayButton label="Before (as recorded)" path={`/voices/${vid}/recordings/${s.id}/audio?version=before`} />}
+        <PlayButton label={s.has_before ? "After (noise removed)" : "Play"} path={`/voices/${vid}/recordings/${s.id}/audio`} />
       </div>
       <div className="mt-1 text-xs text-muted">
         Loudness {a.mean_db ?? "–"} dB · peak {a.peak_db ?? "–"} dB · background {a.noise_db ?? "–"} dB{a.source_rate ? ` · ${Math.round(a.source_rate / 1000)} kHz` : ""}
@@ -261,26 +317,54 @@ function SampleRow({ vid, s, canEdit, onDelete }: { vid: string; s: Sample; canE
   );
 }
 
+function PlayButton({ label, path }: { label: string; path: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const audio = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [err, setErr] = useState("");
+  useEffect(() => () => { audio.current?.pause(); if (url) URL.revokeObjectURL(url); }, [url]);
+  const play = async () => {
+    try {
+      let u = url;
+      if (!u) { u = URL.createObjectURL(await apiBlob(path)); setUrl(u); }
+      if (!audio.current) { audio.current = new Audio(u); audio.current.onended = () => setPlaying(false); }
+      if (playing) { audio.current.pause(); setPlaying(false); } else { await audio.current.play(); setPlaying(true); }
+    } catch (e) { setErr((e as Error).message); }
+  };
+  return (
+    <button type="button" onClick={play} title={err || undefined}
+      className="inline-flex items-center gap-1.5 rounded-full border border-line px-3 py-1 text-xs hover:bg-slate-50">
+      {playing ? <Pause size={12} /> : <Play size={12} />} {label}
+    </button>
+  );
+}
+
 function TryIt({ v, connected }: { v: Voice; connected: boolean }) {
   const [text, setText] = useState("नमस्ते दोस्तों! आज हम Python में variables सीखेंगे। Let's get started!");
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
+  const [plain, setPlain] = useState<string | null>(null);
+  const [video, setVideo] = useState<string | null>(null);
+  useEffect(() => () => { if (plain) URL.revokeObjectURL(plain); }, [plain]);
+  useEffect(() => () => { if (video) URL.revokeObjectURL(video); }, [video]);
   const go = useMutation({
-    mutationFn: () => apiFile(`/voices/${v.id}/preview`, { text }),
-    onSuccess: ({ blob }) => { if (url) URL.revokeObjectURL(url); setUrl(URL.createObjectURL(blob)); },
+    mutationFn: (asVideo: boolean) => apiFile(`/voices/${v.id}/preview`, { text, as_video: asVideo }).then((r) => ({ ...r, asVideo })),
+    onSuccess: ({ blob, asVideo }) => { const u = URL.createObjectURL(blob); if (asVideo) setVideo(u); else setPlain(u); },
   });
   return (
     <div className="space-y-2">
-      <p className="text-sm text-muted">Type anything in English or Hindi and hear it in {v.speaker_name}'s voice.</p>
+      <p className="text-sm text-muted">Type anything in English or Hindi and hear it in {v.speaker_name}'s voice: on its own, or the way it sounds in a video (same voice-over processing, soft music under the voice, the video's audio format).</p>
       <Textarea rows={2} maxLength={600} value={text} onChange={(e) => setText(e.target.value)} />
       {go.error && <Alert>{(go.error as Error).message}</Alert>}
       <div className="flex flex-wrap items-center gap-3">
-        <Button variant="secondary" onClick={() => go.mutate()} disabled={!connected || go.isPending || !text.trim()}>
-          <Volume2 size={15} /> {go.isPending ? "Speaking… (first time can take a minute)" : "Hear it"}
+        <Button variant="secondary" onClick={() => go.mutate(false)} disabled={!connected || go.isPending || !text.trim()}>
+          <Volume2 size={15} /> {go.isPending && go.variables === false ? "Speaking… (first time can take a minute)" : "Hear the voice"}
+        </Button>
+        <Button variant="secondary" onClick={() => go.mutate(true)} disabled={!connected || go.isPending || !text.trim()}>
+          <Volume2 size={15} /> {go.isPending && go.variables === true ? "Making the video sound…" : "Hear it as in a video"}
         </Button>
         {!connected && <span className="text-xs text-muted">Connect the voice server first.</span>}
-        {url && <audio src={url} controls autoPlay className="h-9" />}
       </div>
+      {plain && <div className="flex items-center gap-2 text-xs text-muted"><span className="w-24">Voice only</span><audio src={plain} controls className="h-9" /></div>}
+      {video && <div className="flex items-center gap-2 text-xs text-muted"><span className="w-24">As in a video</span><audio src={video} controls autoPlay className="h-9" /></div>}
     </div>
   );
 }

@@ -191,7 +191,7 @@ def _cfg_voice(cfg: ProviderConfig) -> str:
 
 
 async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice: str | None = None,
-                     provider: str | None = None, rate: str = "+0%") -> TtsResult:
+                     provider: str | None = None, rate: str = "+0%", custom=None) -> TtsResult:
     """Voice-over with automatic fallback: if a voice service fails or hits its limit, the next one is used,
     ending with the free Edge voices."""
     from app.services.llm import health
@@ -200,9 +200,9 @@ async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice:
     text = speakable(text)
     if not text:
         raise TtsError("There's no voice-over text.")
-    custom = await _custom_voice(session, text, out_path, voice)
-    if custom is not None:
-        return custom
+    spoken = await _custom_voice(session, text, out_path, voice, custom)
+    if spoken is not None:
+        return spoken
     steps = await tts_chain(session, voice, provider)
     with_cfg = [(c, v, p) for c, p, v in steps if c is not None]
     ordered, _ = await health.order_chain(session, with_cfg)
@@ -242,15 +242,18 @@ async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice:
     raise TtsError("All voice-over services failed. " + " | ".join(errors))
 
 
-async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice: str | None) -> "TtsResult | None":
-    """The default custom voice (a real person's, cloned with consent) speaks every voice-over. None when there is
-    no such voice, its voice server isn't set up, or the computer is off and the voice is set to fall back."""
+async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice: str | None,
+                        custom=None) -> "TtsResult | None":
+    """A custom voice (a real person's, cloned with consent) speaks the voice-over: the one chosen for this post,
+    course or account (`custom`, a VoiceProfile), else the default one. custom="standard" (or voice="standard")
+    means the standard voices. None when there is no such voice, its voice server isn't set up, or the computer is
+    off and the voice is set to fall back."""
     from app.services import voice_clone
     from app.services.media_render import probe, run_ffmpeg
 
-    if voice == "standard":  # explicitly the standard voices
+    if voice == "standard" or custom == "standard":  # explicitly the standard voices
         return None
-    prof = await voice_clone.default_profile(session)
+    prof = custom if custom is not None and not isinstance(custom, str) else await voice_clone.default_profile(session)
     cfg = await voice_clone.server(session) if prof else None
     if prof is None or cfg is None:
         return None
@@ -404,7 +407,8 @@ async def _test_kokoro(cfg: ProviderConfig) -> str:
 
 
 # ----------------------------------------------------------------------------- whole-script voice-over
-async def synthesize_lines(session: AsyncSession, lines: list[str], work: Path, *, voice: str | None = None) -> list["TtsResult | None"]:
+async def synthesize_lines(session: AsyncSession, lines: list[str], work: Path, *, voice: str | None = None,
+                           custom=None) -> list["TtsResult | None"]:
     """Voice-over for a video's scenes, spoken as ONE take so the voice keeps its natural flow and intonation from
     scene to scene (one take per scene sounds like a robot restarting). The take is cut at the scene boundaries using
     the word timings. Falls back to one take per scene when the voice gives no word timings."""
@@ -417,7 +421,7 @@ async def synthesize_lines(session: AsyncSession, lines: list[str], work: Path, 
         return out
     parts = [spoken[i] if spoken[i][-1] in ".!?…" else spoken[i] + "." for i in idx]
     full_text = " ".join(parts)
-    full = await synthesize(session, full_text, work / "vo_full.mp3", voice=voice)
+    full = await synthesize(session, full_text, work / "vo_full.mp3", voice=voice, custom=custom)
     if len(idx) == 1:
         out[idx[0]] = full
         return out
@@ -440,7 +444,7 @@ async def synthesize_lines(session: AsyncSession, lines: list[str], work: Path, 
             placed += 1
     if not full.words or placed < len(full.words) * 0.8 or any(not g for g in groups):
         for i in idx:  # no usable word timings: one take per scene
-            out[i] = await synthesize(session, spoken[i], work / f"vo_{i:02d}.mp3", voice=voice)
+            out[i] = await synthesize(session, spoken[i], work / f"vo_{i:02d}.mp3", voice=voice, custom=custom)
         return out
     for j, i in enumerate(idx):
         start = max(0.0, groups[j][0].start - 0.06)

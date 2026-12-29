@@ -162,15 +162,30 @@ def _num(pattern: str, text: str) -> float | None:
     return round(v, 1) if v not in (float("inf"), float("-inf")) else None
 
 
+RNNOISE_MODEL = Path(__file__).resolve().parent.parent / "data" / "rnnoise" / "sh.rnnn"
+
+
+def clean_filters() -> str:
+    """Noise cancellation that keeps only the speaker's voice: cut rumble and hiss outside the voice band, then an
+    RNNoise speech model (trained to remove background noise and other voices), then a light spectral clean-up of
+    what steady noise is left (fan, AC)."""
+    chain = ["highpass=f=80", "lowpass=f=11000"]
+    if RNNOISE_MODEL.exists():
+        m = str(RNNOISE_MODEL).replace("\\", "/").replace(":", "\\:")
+        chain.append(f"arnndn=m='{m}':mix=0.9")
+    chain.append("afftdn=nr=8:nf=-50:tn=1")
+    return ",".join(chain)
+
+
 async def _to_wav(src: Path, dst: Path, extra_filters: str = "", start: float | None = None,
-                  length: float | None = None) -> None:
+                  length: float | None = None, clean: bool = False) -> None:
     args = []
     if start:
         args += ["-ss", f"{start:.2f}"]
     args += ["-i", str(src)]
     if length:
         args += ["-t", f"{length:.2f}"]
-    af = "highpass=f=70" + (f",{extra_filters}" if extra_filters else "")
+    af = (clean_filters() if clean else "highpass=f=70") + (f",{extra_filters}" if extra_filters else "")
     await _ffmpeg_text(["-y", *args, "-af", af, "-ac", "1", "-ar", str(SAMPLE_RATE), "-sample_fmt", "s16", str(dst)])
 
 
@@ -193,17 +208,26 @@ async def add_recording(session: AsyncSession, prof: VoiceProfile, data: bytes, 
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / f"in{ext}"
         src.write_bytes(data)
+        plain = Path(tmp) / "plain.wav"
+        await _to_wav(src, plain)
         wav = Path(tmp) / "clean.wav"
-        await _to_wav(src, wav)
+        await _to_wav(src, wav, clean=True)  # noise and other voices removed, only her voice kept
         info = await analyse(src)
-        clean = await analyse(wav)
-        info["speech_seconds"] = clean["speech_seconds"]
+        before, after = await analyse(plain), await analyse(wav)
+        cleaned = after["speech_seconds"] >= max(5.0, 0.6 * before["speech_seconds"])
+        if not cleaned:  # the clean-up took away too much (unusual voice or very noisy room): keep the plain one
+            wav = plain
+        info["speech_seconds"] = (after if cleaned else before)["speech_seconds"]
+        info["noise_cancelled"] = cleaned
         if info["speech_seconds"] < 5:
             raise VoiceError("No speech was found in this recording. Check that the right file was chosen and the "
                              "microphone was on.")
         rel = _store(prof.organization_id, wav.read_bytes(), "sample")
+        before_wav = Path(tmp) / "before.wav"  # as recorded (only converted), to compare before / after
+        await _ffmpeg_text(["-y", "-i", str(src), "-ac", "1", "-ar", str(SAMPLE_RATE), "-sample_fmt", "s16", str(before_wav)])
+        raw_rel = _store(prof.organization_id, before_wav.read_bytes(), "sample")
     sample = {"id": uuid.uuid4().hex[:12], "path": rel, "name": (filename or "recording")[:120],
-              "seconds": info["seconds"], "speech_seconds": info["speech_seconds"], "analysis": info,
+              "seconds": info["seconds"], "speech_seconds": info["speech_seconds"], "analysis": info, "cleaned": cleaned, "raw_path": raw_rel,
               "added_at": datetime.now(UTC).isoformat()}
     prof.samples = [*(prof.samples or []), sample]
     await rebuild(prof)
@@ -234,7 +258,8 @@ async def rebuild(prof: VoiceProfile) -> None:
             # trimmed of long pauses and evened out, so the clone gets a steady, clean sample of her voice
             await _to_wav(src, ref, "silenceremove=start_periods=1:start_threshold=-40dB:stop_periods=-1:"
                                     "stop_duration=0.6:stop_threshold=-40dB,loudnorm=I=-18:TP=-2:LRA=9",
-                          start=start, length=REFERENCE_S + 8)
+                          start=start, length=REFERENCE_S + 8,
+                          clean="cleaned" not in best)  # recordings saved before noise cancellation get it now
             data = ref.read_bytes()
         prof.reference_path = _store(prof.organization_id, data, "reference")
         prof.reference_hash = hashlib.sha256(data).hexdigest()
@@ -256,13 +281,32 @@ def remove_recording(prof: VoiceProfile, sample_id: str) -> None:
         raise VoiceError("That recording isn't part of this voice.")
     for s in gone:
         storage.delete(s.get("path"))
+        storage.delete(s.get("raw_path"))
     prof.samples = keep
 
 
 def delete_files(prof: VoiceProfile) -> None:
     for s in prof.samples or []:
         storage.delete(s.get("path"))
+        storage.delete(s.get("raw_path"))
     storage.delete(prof.reference_path)
+
+
+async def as_in_video(wav: Path, out: Path, music: Path | None) -> None:
+    """The voice the way a video plays it: the same MP3 voice-over step, soft music ducked under the voice (like the
+    lesson videos), and the video's AAC audio. Writes an .m4a."""
+    tmp_mp3 = out.with_suffix(".vo.mp3")
+    await _ffmpeg_text(["-y", "-i", str(wav), "-c:a", "libmp3lame", "-q:a", "2", str(tmp_mp3)])
+    if music is not None and music.exists():
+        fc = ("[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[v][key];"
+              "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.12,afade=t=in:st=0:d=1[m];"
+              "[m][key]sidechaincompress=threshold=0.03:ratio=12:attack=20:release=400:makeup=1[duck];"
+              "[v][duck]amix=inputs=2:normalize=0:duration=first[a]")
+        args = ["-y", "-i", str(tmp_mp3), "-stream_loop", "-1", "-i", str(music), "-filter_complex", fc, "-map", "[a]"]
+    else:
+        args = ["-y", "-i", str(tmp_mp3)]
+    await _ffmpeg_text([*args, "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(out)])
+    tmp_mp3.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------------------------- speaking
@@ -274,6 +318,41 @@ async def server(session: AsyncSession) -> ProviderConfig | None:
 async def default_profile(session: AsyncSession) -> VoiceProfile | None:
     return await session.scalar(select(VoiceProfile).where(VoiceProfile.is_default.is_(True),
                                                            VoiceProfile.status == "ready"))
+
+
+async def choice_for(session: AsyncSession, post) -> "VoiceProfile | str | None":
+    """Whose voice speaks this post: the post's own choice, else its course's, else its social account's, else the
+    default voice (None). Each level is a voice id, "standard" (the standard voices) or unset / "default" (ask the
+    next level). A chosen voice that isn't ready (deleted, switched off, too few recordings) counts as unset."""
+    import uuid as _uuid
+
+    from app.models import Organization
+    from app.models.academy import Course
+
+    m = getattr(post, "meta", None) or {}
+    picks = [m.get("voice_profile")]
+    if m.get("course_id"):
+        try:
+            course = await session.get(Course, _uuid.UUID(str(m["course_id"])))
+        except (ValueError, TypeError):
+            course = None
+        picks.append(((course.settings or {}).get("voice_profile")) if course is not None else None)
+    if getattr(post, "social_account_id", None):
+        org = await session.get(Organization, post.organization_id)
+        by_account = (((org.publishing or {}) if org is not None else {}).get("voices") or {})
+        picks.append(by_account.get(str(post.social_account_id)))
+    for pick in picks:
+        if not pick or pick == "default":
+            continue
+        if pick == "standard":
+            return "standard"
+        try:
+            prof = await session.get(VoiceProfile, _uuid.UUID(str(pick)))
+        except (ValueError, TypeError):
+            prof = None
+        if prof is not None and prof.status == "ready":
+            return prof
+    return None
 
 
 def voice_id(prof: VoiceProfile) -> str:
@@ -354,7 +433,8 @@ def public(prof: VoiceProfile) -> dict:
         "id": str(prof.id), "name": prof.name, "speaker_name": prof.speaker_name, "status": prof.status,
         "is_default": prof.is_default, "when_offline": prof.when_offline,
         "consent_at": prof.consent_at.isoformat() if prof.consent_at else None,
-        "samples": [{k: s.get(k) for k in ("id", "name", "seconds", "speech_seconds", "analysis", "added_at")}
+        "samples": [{**{k: s.get(k) for k in ("id", "name", "seconds", "speech_seconds", "analysis", "added_at")},
+                     "has_before": bool(s.get("raw_path")), "cleaned": bool(s.get("cleaned"))}
                     for s in prof.samples or []],
         "analysis": prof.analysis or {}, "ready": prof.status == "ready",
         "created_at": prof.created_at.isoformat() if prof.created_at else None,
