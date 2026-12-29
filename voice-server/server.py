@@ -1,4 +1,8 @@
-"""HRP Digital Marketing Studio: custom voice server (runs on your own computer's GPU).
+"""HRP Digital Marketing Studio: your computer's helper — custom voice and live code runs.
+
+Voice: speaks text in a cloned voice (below). Code: runs the code in Academy lessons (POST /run) with the tools
+installed on this computer — Python, Node.js, Java, C/C++, .NET, SQL (SQLite), PySpark, and Excel / VBA through
+Microsoft Excel — so the lesson videos show real output, real errors and real charts.
 
 Speaks any text in a cloned voice with Chatterbox Multilingual (Resemble AI, MIT licence: free for commercial use,
 English and Hindi among 23 languages). The studio sends the voice's reference clip once (PUT /voices/{id}) and then
@@ -22,6 +26,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+
+import runner
 
 HOST = os.environ.get("VOICE_SERVER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VOICE_SERVER_PORT", "8765"))
@@ -111,7 +117,25 @@ def speak(text: str, ref: Path, language: str, exaggeration: float, cfg_weight: 
 @app.get("/health")
 def health():
     return {"ok": True, "model": "test tone" if FAKE else "Chatterbox Multilingual", "device": device_name(),
-            "voices": sorted(p.stem for p in VOICES.glob("*.wav"))}
+            "voices": sorted(p.stem for p in VOICES.glob("*.wav")), "runner": runner.available(), "ai": runner.ai_info()}
+
+
+class RunIn(BaseModel):
+    language: str
+    code: str = Field(min_length=1, max_length=40000)
+    setup: str = ""  # Excel / VBA: cells to fill first, "A1: value" per line
+    stdin: str = ""
+    timeout: int = Field(90, ge=2, le=300)  # AI lessons wait for a model
+
+
+@app.post("/run")
+async def run(body: RunIn):
+    try:
+        return await run_in_threadpool(runner.run, body.language, body.code, body.setup, body.stdin, body.timeout)
+    except runner.Unavailable as e:
+        raise HTTPException(501, str(e)) from e
+    except runner.Refused as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @app.put("/voices/{voice_id}")

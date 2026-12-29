@@ -378,8 +378,18 @@ async def _test_voice_clone(cfg: ProviderConfig) -> str:
 
     h = await voice_clone.health(cfg)
     voices = h.get("voices") or []
+    langs = [k for k, ok in (h.get("runner") or {}).items() if ok]
+    ai = h.get("ai") or {}
+    code = (f" Lesson code runs here in: {', '.join(langs)}." if langs
+            else " It can't run lesson code yet: update the voice-server folder and restart it.")
+    if langs:
+        code += (f" AI lessons use the local model {ai.get('model') or ''}".rstrip() + "." if ai.get("local_model")
+                 else " AI lessons have no model yet: fill in voice-server/lesson.env (local model or demo keys).")
+        if ai.get("keys"):
+            code += f" Demo keys: {', '.join(ai['keys'])}."
     return (f"Connected to the voice server: {h.get('model', 'unknown model')} on {h.get('device', 'unknown device')}. "
-            f"It has {len(voices)} voice{'s' if len(voices) != 1 else ''} loaded. Make the voice in Settings → Voice.")
+            f"It has {len(voices)} voice{'s' if len(voices) != 1 else ''} loaded. Make the voice in Settings → Voice."
+            + code)
 
 
 @tester("kokoro_tts")

@@ -14,3 +14,23 @@ English and Hindi). Only clone the voice of someone who has agreed to it: the st
 
 Leave the window open (or add it to Windows startup) so posts made at the daily run time get the voice. The voices
 the studio sends are kept in the `voices` folder here.
+
+## Live code for Academy lessons
+
+The same helper runs the code in Academy lessons (`POST /run`) so lesson videos show real output, errors and charts.
+It uses what is installed on this computer: Python always (with pandas, numpy, matplotlib, seaborn and
+scikit-learn); Node.js, a JDK (Java 17+), MinGW gcc/g++, the .NET SDK, R, Go and PySpark (Java + `pip install pyspark`)
+if you install them; and Excel / VBA through Microsoft Excel. For VBA, in Excel: File → Options → Trust Center →
+Trust Center Settings → Macro Settings → tick "Trust access to the VBA project object model".
+
+Each run happens in a temporary folder that is deleted afterwards, with a time limit and without this computer's
+environment variables. Code that deletes files, starts programs or uses the network is refused.
+The studio's integration Test shows which languages are available.
+
+## AI, GenAI and RAG lessons
+
+Lesson code that calls an AI model uses a model on this computer or demo keys you choose. Copy `lesson.env.example`
+to `lesson.env` and fill it in: a local model (LM Studio or Ollama, OpenAI-compatible) and/or test keys. The lesson
+code reads them from the environment (`os.environ["LESSON_LLM_BASE_URL"]`, `LESSON_LLM_MODEL`, `OPENAI_API_KEY`…),
+which is also the right habit to teach. `lesson.env` never leaves this computer, and keys printed by a program are
+hidden in the output. Keep LM Studio / Ollama running while lessons are made.

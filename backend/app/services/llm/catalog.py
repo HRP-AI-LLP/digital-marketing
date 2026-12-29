@@ -248,7 +248,7 @@ CATALOG: list[ProviderSpec] = [
                       "DeepInfra's hosted Kokoro (low cost, trial credits)",
       docs="https://github.com/remsky/Kokoro-FastAPI", examples=("hexgrad/Kokoro-82M", "kokoro"),
       fields=(("api_key", "API key (DeepInfra key; leave empty for your own Kokoro-FastAPI server)", True),)),
-    P("voice_clone", "tts", "Custom voice server (your computer)", "voice_clone", "http://127.0.0.1:8765", key=False,
+    P("voice_clone", "tts", "Your computer's helper: custom voice and live code runs", "voice_clone", "http://127.0.0.1:8765", key=False,
       local=True, free="Free: open-source Chatterbox Multilingual (MIT licence, English and Hindi) on your computer's GPU",
       docs="https://huggingface.co/ResembleAI/chatterbox",
       fields=(("access_client_id", "Cloudflare Access client ID (for a tunnel protected by Access)", False),
@@ -258,7 +258,9 @@ CATALOG: list[ProviderSpec] = [
              "Publish it through your Cloudflare Tunnel like ComfyUI (e.g. voice.hrpai.in → http://127.0.0.1:8765), "
              "protect it with Cloudflare Access, and put the https address and the service token here.",
              "Then make the voice in Settings → Voice: the speaker reads the script there and you upload the recording.",
-             "The computer and the voice server must be on when posts with a voice-over are made.")),
+             "It also runs the code in Academy lessons with what is installed on this computer (Python always; Node.js, "
+             "Java, gcc/g++, .NET, PySpark and Excel / VBA if installed), so lesson videos show real output.",
+             "The computer and the helper must be on when posts with a voice-over or live code are made.")),
     P("openai_tts", "tts", "OpenAI text-to-speech", "openai_tts", "https://api.openai.com/v1", free="Paid",
       examples=("gpt-4o-mini-tts", "tts-1")),
 

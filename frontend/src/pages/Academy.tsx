@@ -18,13 +18,17 @@ type Catalog = {
   levels: string[];
   accounts: Account[];
 };
-type Lesson = { n: number; module_no: number; module: string; title: string; summary: string; made_at: string | null; posts: Record<string, number> };
+type Lesson = { n: number; module_no: number; module: string; title: string; summary: string; kind?: string; module_end?: boolean;
+  made_at: string | null; posts: Record<string, number> };
+type Story = { name: string; business: string; characters: string[]; data: string };
+type Challenge = { month: string; title: string; task: string; post_ids: string[]; solution_post_ids: string[] };
 type Course = {
   id: string; title: string; catalog_id: string | null; topic: string; audience: string; level: string; status: string;
   languages: string[]; formats: Record<string, boolean>; account_ids: Record<string, string[]>; next_lesson: number;
   lessons_total: number; modules_total: number; lessons_made: number; lessons_published: number;
   outline_status: string | null; outline_error: string | null; created_at: string | null;
-  outline?: { modules: { title: string; lessons: { title: string; summary: string }[] }[] }; lessons?: Lesson[];
+  outline?: { modules: { title: string; lessons: { title: string; summary: string; kind?: string }[] }[]; story?: Story }; lessons?: Lesson[];
+  story?: Story | null; public_page?: boolean; page_url?: string | null; challenges?: Challenge[];
 };
 type LessonPost = { id: string; platform: string; status: string; post_type: string; format: string; lang: string; title: string | null; error: string | null };
 
@@ -177,18 +181,22 @@ function CourseList() {
 
 // ------------------------------------------------------------------ outline editor (plain text)
 const outlineToText = (o: Course["outline"]) =>
-  (o?.modules ?? []).map((m) => `# ${m.title}\n` + m.lessons.map((l) => `- ${l.title}${l.summary ? ` | ${l.summary}` : ""}`).join("\n")).join("\n\n");
+  (o?.modules ?? []).map((m) => `# ${m.title}\n` + m.lessons.map((l) =>
+    `- ${l.kind && l.kind !== "lesson" ? `[${l.kind}] ` : ""}${l.title}${l.summary ? ` | ${l.summary}` : ""}`).join("\n")).join("\n\n");
 
 function textToOutline(t: string) {
-  const modules: { title: string; lessons: { title: string; summary: string }[] }[] = [];
+  const modules: { title: string; lessons: { title: string; summary: string; kind?: string }[] }[] = [];
   for (const raw of t.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) modules.push({ title: line.replace(/^#+\s*/, ""), lessons: [] });
     else {
       if (!modules.length) modules.push({ title: "Module 1", lessons: [] });
-      const [title, ...rest] = line.replace(/^[-*\d.)\s]+/, "").split("|");
-      if (title.trim()) modules[modules.length - 1].lessons.push({ title: title.trim(), summary: rest.join("|").trim() });
+      let body = line.replace(/^[-*\d.)\s]+/, "");
+      const kind = /^\[(project|capstone)\]\s*/i.exec(body)?.[1]?.toLowerCase();
+      if (kind) body = body.replace(/^\[(project|capstone)\]\s*/i, "");
+      const [title, ...rest] = body.split("|");
+      if (title.trim()) modules[modules.length - 1].lessons.push({ title: title.trim(), summary: rest.join("|").trim(), ...(kind ? { kind } : {}) });
     }
   }
   return { modules };
@@ -278,6 +286,58 @@ function LessonPosts({ courseId, n }: { courseId: string; n: number }) {
   );
 }
 
+// ------------------------------------------------------------------ running example, public page, monthly challenges
+function CourseExtras({ course: c, edit, onPatch, patching }: { course: Course; edit: boolean; onPatch: (b: object) => void; patching: boolean }) {
+  const qc = useQueryClient();
+  const [msg, setMsg] = useState<string | null>(null);
+  const done = (t: string) => { setMsg(t); void qc.invalidateQueries({ queryKey: ["academy"] }); };
+  const challenge = useMutation({ mutationFn: () => api<{ month: string; title: string; post_ids: string[] }>(`/academy/courses/${c.id}/challenges`, { method: "POST", json: {} }),
+    onSuccess: (r) => done(`“${r.title}” is ready: ${r.post_ids.length} draft post${r.post_ids.length === 1 ? "" : "s"} in Posts to review and publish.`) });
+  const solution = useMutation({ mutationFn: (month: string) => api<{ post_ids: string[] }>(`/academy/courses/${c.id}/challenges/${month}/solution`, { method: "POST" }),
+    onSuccess: (r) => done(`The solution is ready: ${r.post_ids.length} draft post${r.post_ids.length === 1 ? "" : "s"} in Posts.`) });
+  const bio = useMutation({ mutationFn: () => api<{ added: boolean }>(`/academy/courses/${c.id}/link-in-bio`, { method: "POST" }),
+    onSuccess: (r) => setMsg(r.added ? "Added to the top of your Link in bio page." : "It's already on your Link in bio page.") });
+  const month = new Date().toISOString().slice(0, 7);
+  const thisMonth = (c.challenges ?? []).find((x) => x.month === month);
+  const err = (challenge.error ?? solution.error ?? bio.error) as Error | null;
+  return (
+    <div className="grid gap-4 md:grid-cols-3">
+      <Card className="p-4">
+        <div className="mb-1 font-semibold">Running example</div>
+        {c.story ? (
+          <div className="text-sm"><div className="font-medium">{c.story.name}</div><div className="text-muted">{c.story.business}</div>
+            {c.story.characters?.length > 0 && <div className="mt-1 text-muted">People: {c.story.characters.join(", ")}</div>}</div>
+        ) : <div className="text-sm text-muted">Invented with the first lesson you make: one fictional business every lesson, exercise and project uses.</div>}
+      </Card>
+      <Card className="p-4">
+        <div className="mb-1 font-semibold">Public course page</div>
+        <div className="text-sm text-muted">Roadmap, published lessons, code with output, notes, quizzes and exercises. Lesson videos link to it in their description; add it to your Link in bio.</div>
+        {c.public_page && c.page_url && <a href={c.page_url} target="_blank" rel="noreferrer" className="mt-2 block break-all text-sm text-brand hover:underline">{c.page_url}</a>}
+        {edit && <Button variant="secondary" className="mt-2 h-8 px-3 text-sm" disabled={patching} onClick={() => onPatch({ public_page: !c.public_page })}>
+          {c.public_page ? "Turn off" : "Turn on"}</Button>}
+        {edit && c.public_page && <Button variant="ghost" className="ml-2 mt-2 h-8 px-3 text-sm" disabled={bio.isPending} onClick={() => bio.mutate()}>Add to Link in bio</Button>}
+      </Card>
+      <Card className="p-4">
+        <div className="mb-1 font-semibold">Monthly challenge</div>
+        <div className="text-sm text-muted">One problem from what the course has taught so far. Post it, then post the solution at the end of the month.</div>
+        {thisMonth && <div className="mt-2 text-sm"><span className="font-medium">{thisMonth.month}:</span> {thisMonth.title}</div>}
+        {edit && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            <Button variant="secondary" className="h-8 px-3 text-sm" disabled={challenge.isPending}
+              onClick={() => { if (!thisMonth || confirm("This month already has a challenge. Make a new one?")) challenge.mutate(); }}>
+              <Sparkles size={14} /> {challenge.isPending ? "Writing…" : thisMonth ? "Make a new one" : "Make this month's challenge"}</Button>
+            {(c.challenges ?? []).filter((x) => x.post_ids?.length && !x.solution_post_ids?.length).slice(0, 2).map((x) => (
+              <Button key={x.month} variant="ghost" className="h-8 px-3 text-sm" disabled={solution.isPending} onClick={() => solution.mutate(x.month)}>
+                Post the {x.month} solution</Button>
+            ))}
+          </div>
+        )}
+      </Card>
+      {(msg || err) && <div className="md:col-span-3">{err ? <Alert>{err.message}</Alert> : <Alert tone="info">{msg}</Alert>}</div>}
+    </div>
+  );
+}
+
 // ------------------------------------------------------------------ course page
 function CourseView() {
   const { id = "" } = useParams();
@@ -323,6 +383,8 @@ function CourseView() {
         <Alert>Couldn't plan the course: {c.outline_error} {edit && <Button variant="secondary" className="ml-2" onClick={() => replan.mutate()}>Try again</Button>}</Alert>
       )}
 
+      {lessons.length > 0 && <CourseExtras course={c} edit={edit} onPatch={(b) => patch.mutate(b)} patching={patch.isPending} />}
+
       {lessons.length > 0 && (
         <Card className="p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -346,7 +408,10 @@ function CourseView() {
                         <div className="flex flex-wrap items-center gap-3">
                           <span className={`w-8 shrink-0 text-right text-sm tabular-nums ${l.n === c.next_lesson ? "font-bold text-brand" : "text-muted"}`}>{l.n}</span>
                           <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setOpen(open === l.n ? null : l.n)}>
-                            <div className="font-medium">{l.title}</div>
+                            <div className="font-medium">{l.title}
+                              {l.kind === "project" && <span className="ml-2"><Badge tone="accent">Project</Badge></span>}
+                              {l.kind === "capstone" && <span className="ml-2"><Badge tone="brand">Capstone</Badge></span>}
+                              {l.module_end && l.kind !== "capstone" && <span className="ml-2 text-xs text-muted">+ interview / exam corner</span>}</div>
                             {l.summary && <div className="text-sm text-muted">{l.summary}</div>}
                           </button>
                           {made > 0 && (
@@ -383,7 +448,8 @@ function CourseView() {
       {editOutline !== null && (
         <Modal title="Edit outline" onClose={() => setEditOutline(null)} wide>
           <div className="space-y-3">
-            <p className="text-sm text-muted">One module per “# ” line, one lesson per “- ” line. Add “| summary” after a lesson title if you like.</p>
+            <p className="text-sm text-muted">One module per “# ” line, one lesson per “- ” line. Add “| summary” after a lesson title if you like.
+              Start a lesson with “[project]” or “[capstone]” to make it a build-along project.</p>
             <Textarea rows={20} className="font-mono text-sm" value={editOutline} onChange={(e) => setEditOutline(e.target.value)} />
             {patch.error && <Alert>{(patch.error as Error).message}</Alert>}
             <div className="flex justify-end"><Button disabled={patch.isPending} onClick={() => patch.mutate({ outline: textToOutline(editOutline) })}>Save outline</Button></div>

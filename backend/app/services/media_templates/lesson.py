@@ -14,9 +14,13 @@ from app.services.media_templates.kit import Kit, icon, icon_for
 FONT = "'Plus Jakarta Sans','Inter','Noto Sans Devanagari','Noto Sans',system-ui,sans-serif"
 MONO = "'JetBrains Mono','DejaVu Sans Mono','Noto Sans Mono',ui-monospace,monospace"
 KIND_LABEL = {"en": {"analogy": "Think of it like this", "code": "Let's code", "diagram": "How it fits together",
-                     "steps": "Step by step", "quiz": "Quick quiz", "recap": "Recap", "outro": "Up next"},
+                     "steps": "Step by step", "quiz": "Quick quiz", "recap": "Recap", "outro": "Up next",
+                     "practice": "Your turn", "solution": "Last lesson's challenge: solved", "interview": "Interview corner",
+                     "exam": "Exam corner", "project": "Project"},
               "hi": {"analogy": "ऐसे समझिए", "code": "चलिए code करें", "diagram": "पूरी तस्वीर",
-                     "steps": "Step by step", "quiz": "Quick quiz", "recap": "Recap", "outro": "अगला lesson"}}
+                     "steps": "Step by step", "quiz": "Quick quiz", "recap": "Recap", "outro": "अगला lesson",
+                     "practice": "अब आपकी बारी", "solution": "पिछले lesson का challenge: हल", "interview": "Interview corner",
+                     "exam": "Exam corner", "project": "Project"}}
 MAX_STEPS = 6
 
 
@@ -110,6 +114,7 @@ ul.pts li.now{{color:#fff}} ul.pts li.was{{color:rgba(255,255,255,.62)}}
 .prog{{position:absolute;left:0;bottom:0;height:6px;background:var(--secondary-light)}}
 .foot{{position:absolute;left:72px;right:72px;bottom:20px;font-size:17px;color:rgba(255,255,255,.55);display:flex;
   justify-content:space-between}}
+.why{{margin-top:18px;padding:14px 18px;border-radius:14px;background:rgba(250,204,21,.14);border-left:5px solid #facc15;font-size:26px;line-height:1.4}}
 """
 
 
@@ -172,7 +177,8 @@ def slide_html(k: Kit, slide: dict, step: int, ctx: dict) -> str:
             q = slide["quiz"]
             opts = "".join(f"<div class='opt{' ok' if step > 1 and i == q['answer'] else ''}'><b>{'ABCD'[i]}</b>{esc(o)}</div>"
                            for i, o in enumerate(q["options"]))
-            body = f"<div class='col quiz'><div class='q'>{esc(q['question'])}</div>{opts}</div>"
+            why = (f"<div class='why'>💡 {esc(q['explain'])}</div>" if step > 1 and q.get("explain") else "")
+            body = f"<div class='col quiz'><div class='q'>{esc(q['question'])}</div>{opts}{why}</div>"
         elif slide.get("diagram"):
             body = f"<div class='col'>{_diagram(slide['diagram'], step)}</div>"
             if bullets:

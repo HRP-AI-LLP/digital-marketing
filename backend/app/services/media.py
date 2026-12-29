@@ -1040,6 +1040,21 @@ async def _make_motion(session, post: Post, meta: dict, style: BrandStyle, size:
         render.rm_tree(tmp)
 
 
+# ---------------------------------------------------------------------------- live coding
+async def _live_clip(session, post: Post, meta: dict, live: dict, w: int, h: int, seconds: float, style: BrandStyle,
+                     out: Path, notes: list[str], *, heading: str = "", fps: int = 30, captions: bool = True) -> Path:
+    """A live-coding scene: the code really run on your computer's helper (code_runner), then typed, explained and
+    run on screen in a real-looking IDE (media_templates/ide.py), timed to the teacher's voice."""
+    from app.services import code_runner
+    from app.services.media_templates import ide
+
+    live = await code_runner.run_live(session, post, live, notes)
+    html = ide.scene_html(live, seconds, width=w, height=h, heading=heading, course=meta.get("course_title") or "",
+                          lang_ui=meta.get("lang") or "en", primary=(style.colors or {}).get("primary") or "#2563eb",
+                          captions=captions)
+    return await render.render_video(html, w, h, seconds, out, fps=fps, require_ok=True)
+
+
 # ---------------------------------------------------------------------------- short video
 def _script(post: Post, meta: dict) -> list[dict]:
     scenes = []
@@ -1047,7 +1062,8 @@ def _script(post: Post, meta: dict) -> list[dict]:
         if isinstance(s, dict) and (s.get("caption") or s.get("voiceover")):
             scenes.append({"caption": str(s.get("caption") or "")[:220], "voiceover": str(s.get("voiceover") or "")[:600],
                            "query": s.get("query") or s.get("visual") or s.get("broll") or "",
-                           **({"code": s["code"]} if isinstance(s.get("code"), dict) and s["code"].get("text") else {})})
+                           **({"code": s["code"]} if isinstance(s.get("code"), dict) and s["code"].get("text") else {}),
+                           **({"live": s["live"]} if isinstance(s.get("live"), dict) and s["live"].get("steps") else {})})
     if not scenes:
         for s in (meta.get("slides") or [])[:6]:
             if isinstance(s, dict) and s.get("heading"):
@@ -1242,11 +1258,23 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
         three_budget = 2
         used_icons: list[str] = []
         course = bool(meta.get("course_id"))  # Academy Shorts: teaching visuals, no product demos or team
+        live_notes: list[str] = []
         demo_videos, demo_shots = ([], []) if course else await _demo_footage(session, post, "phone" if h > w else "laptop")
         for i, (s, d) in enumerate(zip(script, durations)):
             query = s["query"] or keywords(f"{s['caption']} {s['voiceover']} {meta.get('image_brief') or ''}")
             vis, vkind, src = None, "image", "gradient"
-            if s.get("code"):
+            if s.get("live"):
+                try:
+                    vis = await _live_clip(session, post, meta, s["live"], w, h, d + video.XFADE + .1, style,
+                                           tmp / f"live_{i:02d}.mp4", live_notes, fps=VIDEO_FPS, captions=False)
+                    vkind, src = "video", "code"
+                except WaitForNetwork:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.info("live coding scene failed: %s", e)
+                    live_notes.append(f"A live-coding scene couldn't be drawn: {str(e)[:160]}")
+                    vis = None
+            if vis is None and s.get("code"):
                 try:
                     from app.services.media_templates import lesson as lesson_tpl
                     from app.services.media_templates.kit import Kit as _Kit
@@ -1310,7 +1338,7 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
             footage = src not in ("gradient", "code") and not src.startswith("3d:")
             styles.append("caption" if footage or src == "code" else "panel" if src.startswith("3d:") else "kinetic")
             scenes.append(video.Scene(duration=d, visual=vis, visual_kind=vkind, overlay=None,
-                                      zoom="still" if src == "code" else ("in", "right", "out", "left")[i % 4],
+                                      zoom=("none" if vkind == "video" else "still") if src == "code" else ("in", "right", "out", "left")[i % 4],
                                       transition=TRANSITIONS[i % len(TRANSITIONS)]))
         # 4. overlay track: kinetic captions + subtitles synced to the voice + progress bar + logo
         title = plain(meta.get("headline") or post.title or "")
@@ -1356,6 +1384,8 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
              "subtitles": any(sc["words"] for sc in ov_scenes)}
         if voice_note:
             m["voice_note"] = voice_note
+        if live_notes:
+            m["live_notes"] = live_notes[:6]
         if session.info.pop("team_note", None) and "team" not in sources:
             m["team_note"] = ("Scenes with your team were made without people: no image service that works from a "
                               "reference photo is available (Google Gemini image is out of credits, or add OpenAI GPT "
@@ -1370,6 +1400,31 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
 LESSON_SIZE = (1280, 720)
 LESSON_FPS = 24
 LESSON_MAX_S = 14.5 * 60  # YouTube accounts that are not verified can upload up to 15 minutes
+
+
+async def _lesson_description(session, post: Post, meta: dict, script: list[dict], starts: list[float], total: float,
+                              lang: str, asset_meta: dict) -> None:
+    """YouTube chapters from the slide timings plus a link to the lesson on the public course page, written into
+    the description (post.text)."""
+    from app.models.academy import Course
+    from app.models.identity import Organization
+    from app.services import academy
+    from app.services.content import platform_of
+
+    try:
+        chs = academy.chapters(script, starts, total, lang)
+        url = None
+        if meta.get("course_id"):
+            course = await session.get(Course, uuid.UUID(str(meta["course_id"])))
+            org = await session.get(Organization, post.organization_id)
+            if course is not None and org is not None and academy.public_page_on(course):
+                url = f"{academy.course_url(org.slug, course)}#lesson-{meta.get('lesson')}"
+        if chs:
+            asset_meta["chapters"] = chs
+        if post.platform == "youtube" and (chs or url):
+            post.text = academy.with_chapters(post.text, chs, url, platform_of(post.platform).max_chars)
+    except Exception as e:  # noqa: BLE001 - chapters are a nicety; the video still ships
+        log.info("lesson chapters skipped: %s", e)
 
 
 async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle) -> MediaAsset:
@@ -1403,12 +1458,15 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
                "total": len(script), "next_title": meta.get("next_title"),
                "follow": "अगले lesson के लिए subscribe करें" if lang == "hi" else "Subscribe for the next lesson"}
         use_3d = bool(meta.get("three_d", True)) and await webgl_ok()
+        live_notes: list[str] = []
         kit = Kit(w, h, style, theme="dark")
         kit_over = Kit(w, h, style, theme="dark", transparent=True)
         scenes: list[video.Scene] = []
         voice_clips: list[tuple[Path, float]] = []
         t = 0.0
+        starts: list[float] = []
         for i, (s, c) in enumerate(zip(script, clips)):
+            starts.append(t)
             words = len(str(s.get("voiceover") or "").split())
             d = (c.duration + 0.7) if c else max(4.0, words / 2.4)
             kind = s.get("kind")
@@ -1422,9 +1480,26 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
                     log.info("lesson 3D scene failed: %s", e)
                     bg3d = None
             c2 = {**ctx, "index": i, "over_3d": bg3d is not None}
-            n = lesson_tpl.steps_of(s)
             if c:
                 voice_clips.append((c.path, t + 0.35))
+            if kind == "live" and isinstance(s.get("live"), dict):
+                try:
+                    clip = await _live_clip(session, post, meta, s["live"], w, h, d + video.XFADE + .1, style,
+                                            tmp / f"live_{i:02d}.mp4", live_notes, heading=str(s.get("heading") or ""),
+                                            fps=LESSON_FPS)
+                    scenes.append(video.Scene(duration=d, visual=clip, visual_kind="video", zoom="none",
+                                              transition="smoothleft" if i % 3 == 0 else "fade"))
+                    t += d
+                    continue
+                except WaitForNetwork:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    log.info("live coding slide failed, showing the code as a slide: %s", e)
+                    live_notes.append(f"A live-coding slide couldn't be drawn: {str(e)[:160]}")
+                    s = {**s, "kind": "code", "code": {"language": s["live"].get("language", "text"),
+                                                       "text": __import__("app.services.media_templates.ide",
+                                                                          fromlist=["code_of"]).code_of(s["live"])[:1200]}}
+            n = lesson_tpl.steps_of(s)
             for step in range(1, n + 1):
                 sd = d / n
                 html = lesson_tpl.slide_html(kit_over if bg3d else kit, s, step, c2)
@@ -1456,6 +1531,10 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
              "captions": [str(s.get("heading") or "") for s in script]}
         if voice_note:
             m["voice_note"] = voice_note
+        if live_notes:
+            m["live_notes"] = live_notes[:6]
+        m["live_scenes"] = sum(1 for s in script if s.get("kind") == "live")
+        await _lesson_description(session, post, meta, script, starts, body_len + outro_d, lang, m)
         return await store_file(session, post.organization_id, out, "mp4", source="template:lesson", kind="video",
                                 mime="video/mp4", alt_text=_alt(post, meta, f"Lesson: {post.topic or ''}"),
                                 width=info["width"], height=info["height"], duration=info["duration"], meta=m)

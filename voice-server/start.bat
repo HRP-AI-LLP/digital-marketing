@@ -1,5 +1,5 @@
 @echo off
-REM HRP custom voice server: speaks voice-overs in your cloned voice on this computer's NVIDIA GPU.
+REM HRP helper: speaks voice-overs in your cloned voice (NVIDIA GPU) and runs Academy lesson code on this computer.
 REM First run: creates a Python environment and installs everything (about 5 GB with the model). Needs Python 3.11.
 cd /d "%~dp0"
 if not exist .venv (
@@ -12,6 +12,8 @@ if not exist .venv (
   pip install -r requirements.txt || (pause & exit /b 1)
 ) else (
   call .venv\Scripts\activate.bat
+  echo Checking for updates to the helper's packages...
+  pip install -q -r requirements.txt
 )
 python server.py
 pause

@@ -25,6 +25,7 @@ from app.api import canva as canva_api  # noqa: E402
 from app.api import linkinbio  # noqa: E402
 from app.api import links as links_api  # noqa: E402
 from app.api import follow as follow_api  # noqa: E402
+from app.api import learn as learn_api  # noqa: E402
 from app.api import system as system_api  # noqa: E402
 from app.api import reports as reports_api  # noqa: E402
 from app.api import email as email_api  # noqa: E402
@@ -88,7 +89,8 @@ TUNNEL_ALLOWED = re.compile(
     r"^(/api/v1/(social/oauth/[a-z_]+/callback|media/public/[0-9a-fA-F-]{36}/[^/]+|health)"
     r"|/l/[a-z0-9-]+(/go/([0-9a-f-]{36}|s-[a-z]+)|/img/[0-9a-f-]{36})?"
     r"|/r/[A-Za-z0-9]{4,16}"
-    r"|/f/[a-z0-9-]{1,42})$")
+    r"|/f/[a-z0-9-]{1,42}"
+    r"|/learn/[a-z0-9-]{1,80}/[a-z0-9-]{1,80})$")
 
 
 def _public_host() -> str:
@@ -175,6 +177,7 @@ for r in (auth.router, users.router, roles.router, organization.router, platform
 app.include_router(linkinbio.public)  # /l/<slug>: public link-in-bio pages (no sign-in)
 app.include_router(links_api.public)  # /r/<code>: tracked short links (no sign-in)
 app.include_router(follow_api.public)  # /f/<slug>: public "follow us" page (no sign-in)
+app.include_router(learn_api.public)  # /learn/<org>/<course>: public course pages (no sign-in)
 
 
 @app.post(f"{API_PREFIX}/internal/tick", include_in_schema=False)

@@ -149,7 +149,7 @@ async def preview(vid: uuid.UUID, body: PreviewIn, ctx: Context = Depends(requir
     cfg = await voice_clone.server(ctx.session)
     if cfg is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Connect the voice server first (Settings → Integrations → "
-                                                         "Custom voice server).")
+                                                         "Your computer's helper).")
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "preview.wav"
         try:

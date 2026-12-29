@@ -3,3 +3,14 @@ chatterbox-tts
 fastapi
 uvicorn
 soundfile
+# for running lesson code: data science lessons, charts, Excel / VBA through Excel
+pandas
+numpy
+matplotlib
+seaborn
+scikit-learn
+pywin32; sys_platform == "win32"
+# for AI / GenAI / RAG lessons
+openai
+sentence-transformers
+chromadb

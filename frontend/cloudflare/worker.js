@@ -9,7 +9,7 @@
 // cache for PUBLIC_CACHE_SECONDS: only the first visit of a day reaches the API. Only /api, /r, /l and /f run this
 // Worker at all (wrangler.jsonc run_worker_first); the app's files are served as static assets.
 
-const API_PREFIXES = ["/api/", "/r/", "/l/", "/f/"];
+const API_PREFIXES = ["/api/", "/r/", "/l/", "/f/", "/learn/"];
 
 const SECURITY_HEADERS = {
   "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
@@ -47,7 +47,7 @@ async function forward(request, env, url) {
   }
 }
 
-const CACHEABLE = /^\/(r|l|f)\/|^\/api\/v1\/media\/public\//;
+const CACHEABLE = /^\/(r|l|f|learn)\/|^\/api\/v1\/media\/public\//;
 const CACHE_STATUSES = new Set([200, 301, 302, 303, 307, 308]);
 
 async function forwardCached(request, env, url, ctx) {

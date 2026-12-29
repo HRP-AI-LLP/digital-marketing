@@ -11,6 +11,6 @@ export default defineConfig({
     port: webPort,
     strictPort: true,
     // /l/<name> is the public link-in-bio page, served by the API.
-    proxy: { "/api": `http://127.0.0.1:${apiPort}`, "/l/": `http://127.0.0.1:${apiPort}` },
+    proxy: { "/api": `http://127.0.0.1:${apiPort}`, "/l/": `http://127.0.0.1:${apiPort}`, "/learn/": `http://127.0.0.1:${apiPort}` },
   },
 });

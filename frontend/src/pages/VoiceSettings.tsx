@@ -35,7 +35,7 @@ export default function VoiceSettings() {
           {!d.server.connected && (
             <Alert tone="warn">
               The voice server isn't connected yet. On your computer, run <b>voice-server/start.bat</b> from the project, publish it
-              through your Cloudflare Tunnel like ComfyUI, then add it in <Link className="underline" to="/settings/integrations">Integrations → Custom voice server</Link>.
+              through your Cloudflare Tunnel like ComfyUI, then add it in <Link className="underline" to="/settings/integrations">Integrations → Your computer's helper</Link>.
               You can record and upload now; the voice is used once the server is connected.
             </Alert>
           )}

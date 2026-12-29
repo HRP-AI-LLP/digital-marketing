@@ -11,7 +11,7 @@
     "not_found_handling": "single-page-application",
     // Only these paths run the Worker; the app's own files are served straight from Cloudflare's assets (free,
     // no Worker request). Their headers come from public/_headers.
-    "run_worker_first": ["/api/*", "/r/*", "/l/*", "/f/*"]
+    "run_worker_first": ["/api/*", "/r/*", "/l/*", "/f/*", "/learn/*"]
   },
   "observability": { "enabled": true },
   // PUBLIC_CACHE_SECONDS: short links, link-in-bio and follow pages (and their images) are kept in Cloudflare's cache

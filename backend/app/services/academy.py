@@ -117,14 +117,20 @@ def account_fits(fmt: str, platform: str) -> bool:
 
 
 # ----------------------------------------------------------------------------- outline
+LESSON_KINDS = ("lesson", "project", "capstone")
+
+
 def lessons(course: Course) -> list[dict]:
-    """Flat list: [{"n", "module_no", "module", "title", "summary"}]."""
+    """Flat list: [{"n", "module_no", "module", "title", "summary", "kind", "module_end"}]."""
     out, n = [], 0
     for mi, m in enumerate((course.outline or {}).get("modules") or [], 1):
-        for les in m.get("lessons") or []:
+        items = m.get("lessons") or []
+        for li, les in enumerate(items):
             n += 1
             out.append({"n": n, "module_no": mi, "module": m.get("title") or f"Module {mi}",
-                        "title": les.get("title") or f"Lesson {n}", "summary": les.get("summary") or ""})
+                        "title": les.get("title") or f"Lesson {n}", "summary": les.get("summary") or "",
+                        "kind": les.get("kind") if les.get("kind") in LESSON_KINDS else "lesson",
+                        "module_end": li == len(items) - 1})
     return out
 
 
@@ -147,10 +153,63 @@ def clean_outline(raw) -> dict:
             if isinstance(x, str):
                 x = {"title": x}
             if isinstance(x, dict) and str(x.get("title") or "").strip():
-                les.append({"title": str(x["title"]).strip()[:160], "summary": str(x.get("summary") or "").strip()[:400]})
+                item = {"title": str(x["title"]).strip()[:160], "summary": str(x.get("summary") or "").strip()[:400]}
+                if x.get("kind") in ("project", "capstone"):
+                    item["kind"] = x["kind"]
+                les.append(item)
         if les and str(m.get("title") or "").strip():
             out.append({"title": str(m["title"]).strip()[:160], "lessons": les[:20]})
-    return {"modules": out[:25]}
+    result: dict = {"modules": out[:25]}
+    story = clean_story((raw.get("story") if isinstance(raw, dict) else None))
+    if story:
+        result["story"] = story
+    return result
+
+
+def clean_story(v) -> dict | None:
+    """The course's running example: one fictional Indian business every lesson, exercise and project uses."""
+    if not isinstance(v, dict) or not str(v.get("name") or "").strip():
+        return None
+    return {"name": str(v["name"]).strip()[:80], "business": str(v.get("business") or "").strip()[:300],
+            "characters": [str(c).strip()[:80] for c in (v.get("characters") or []) if str(c).strip()][:4],
+            "data": str(v.get("data") or "").strip()[:300]}
+
+
+STORY_SHAPE = ('"story": {"name": "<a fictional Indian business, e.g. Chai Point Express or Sharma Clinic>", '
+               '"business": "<what it does and the problem the course helps it solve, one sentence>", '
+               '"characters": ["<2-3 people with roles, e.g. Asha (owner)>"], '
+               '"data": "<the kind of data or systems it has that lessons can use>"}')
+
+
+def story_text(story: dict | None) -> str:
+    if not story:
+        return ""
+    people = ", ".join(story.get("characters") or [])
+    return (f"Running example for the whole course: {story['name']} — {story.get('business') or ''}"
+            + (f" People: {people}." if people else "") + (f" Its data / systems: {story['data']}." if story.get("data") else "")
+            + " Use it in examples, live code data, exercises and projects so every lesson builds on the last; "
+              "a fictional company, never a real one.")
+
+
+async def ensure_story(session: AsyncSession, course: Course) -> dict | None:
+    """Courses planned before running stories existed get one (one short AI call), saved on the outline."""
+    if (course.outline or {}).get("story"):
+        return course.outline["story"]
+    if not (course.outline or {}).get("modules"):
+        return None
+    prompt = (f"A free video course: \"{course.title}\" ({course.topic or course.title}). Invent one fictional Indian "
+              "business to use as the running example in every lesson, exercise and project of this course. "
+              "Reply with JSON: {" + STORY_SHAPE + "}")
+    try:
+        raw = await llm_router.complete_json(session, "plan", prompt, system="You are a curriculum designer. JSON only.",
+                                             temperature=0.6, max_tokens=600)
+    except Exception as e:  # noqa: BLE001
+        log.info("couldn't invent a running example: %s", e)
+        return None
+    story = clean_story(raw.get("story") if isinstance(raw, dict) and "story" in raw else raw)
+    if story:
+        course.outline = {**(course.outline or {}), "story": story}
+    return story
 
 
 async def generate_outline(session: AsyncSession, course: Course) -> dict:
@@ -162,10 +221,17 @@ async def generate_outline(session: AsyncSession, course: Course) -> dict:
         f"start level: {course.level}.\n"
         "Go from absolute zero to advanced, in a logical order where each lesson builds on the previous one. "
         "Each lesson teaches ONE idea that fits a 5-10 minute video. Include, where it fits the subject, a short history "
-        "or 'why this exists' lesson, hands-on lessons, common mistakes, a few mini projects, and a final recap.\n"
+        "or 'why this exists' lesson, hands-on lessons, common mistakes and a final recap.\n"
+        "Invent one fictional Indian business as the running example for the whole course (the story). Where the "
+        "subject is hands-on, end each module with a 'project' lesson that builds a real piece of that business's "
+        "solution with what the module taught, and end the course with a 'capstone' (2 to 4 lessons) that builds, "
+        "tests and (where it fits) deploys the complete project, something a learner can put on a resume. For "
+        "certification courses, follow the official exam's skill areas in order and make the last module exam "
+        "practice.\n"
         "Size: 6 to 14 modules, 4 to 10 lessons each (about 40 to 90 lessons in all).\n"
-        'Return JSON: {"modules": [{"title": "<module title>", "lessons": [{"title": "<lesson title, under 70 '
-        'characters>", "summary": "<one sentence: what the learner understands after it>"}]}]}'
+        'Return JSON: {' + STORY_SHAPE + ', "modules": [{"title": "<module title>", "lessons": [{"title": "<lesson '
+        'title, under 70 characters>", "summary": "<one sentence: what the learner understands after it>", '
+        '"kind": "<lesson | project | capstone>"}]}]}'
     )
     raw = await llm_router.complete_json(session, "plan", prompt,
                                          system="You are an expert teacher and curriculum designer. Reply with JSON only.",
@@ -217,10 +283,11 @@ async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats:
                     platform=acc.platform, status="planned", mode="manual", scheduled_at=None,
                     post_type=FORMATS[fmt]["post_type"], topic=info["title"], hashtags=[], media_ids=[], qa={},
                     meta={"course_id": str(course.id), "course_title": course.title, "lesson": info["n"],
-                          "lessons_total": len(all_lessons), "module": info["module"], "lesson_summary": info["summary"],
+                          "lessons_total": len(all_lessons), "module": info["module"], "lesson_summary": info["summary"], "course_topic": course.topic or "",
                           "lang": lang, "course_format": fmt, "post_type_fixed": True, "voice": LANGS[lang]["voice"],
                           "three_d": True, "next_title": all_lessons[n]["title"] if n < len(all_lessons) else None,
-                          "prev_title": all_lessons[n - 2]["title"] if n > 1 else None},
+                          "prev_title": all_lessons[n - 2]["title"] if n > 1 else None,
+                          "lesson_kind": info.get("kind") or "lesson", "module_end": bool(info.get("module_end"))},
                 )
                 session.add(post)
                 await session.flush()
@@ -249,6 +316,50 @@ def _hashtag(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", s.title())[:30]
 
 
+EXERCISE_SHAPE = (
+    '"exercise": {"task": "<the Your turn task, one or two sentences, using the running example>", '
+    '"hint": "<one short hint>", "expected": "<what a correct answer prints or looks like, short>", '
+    '"solution": "<the model answer explained in 2-4 sentences>", '
+    '"solution_live": <optional, for coding topics: the typed solution and its run, the same shape as "live" above>}'
+)
+
+
+def lesson_extras(m: dict, fmt: str) -> list[str]:
+    """Teaching extras every lesson gets: practice, projects, the interview / exam corner at module ends."""
+    out: list[str] = []
+    kind = m.get("lesson_kind") or "lesson"
+    cert = bool(re.search(r"certif|exam|associate|practitioner|AZ-|AWS|GCP|DP-\d|AI-\d", f"{m.get('course_title')} "
+                          f"{m.get('course_topic') or ''}", re.I))
+    if fmt == "lesson":
+        out.append("Before the outro add a slide of kind 'practice' (heading 'Your turn', bullets: the task, a hint, "
+                   "the expected result) and fill \"exercise\" with the same task plus its model solution. The "
+                   "solution is shown at the start of the next lesson, so do not reveal it in this one.")
+        if kind == "project":
+            out.append("This is a PROJECT lesson: build one real, working piece of the running example's solution "
+                       "step by step with what this module taught (kind 'project' slides and live code), test it, "
+                       "and end with what the learner should push to GitHub / add to their portfolio.")
+        elif kind == "capstone":
+            out.append("This is part of the CAPSTONE: build, test and, where it fits the subject, deploy the complete "
+                       "project for the running example. Show the folder structure, the key code with real runs, "
+                       "how to check it works and what to put in a resume line. Treat it as production work.")
+        if m.get("module_end"):
+            if cert:
+                out.append("This is the module's last lesson: before the recap add an 'Exam corner': 2 or 3 slides of "
+                           "kind 'exam', each a quiz in the style of the official exam (a scenario, four options, "
+                           "the answer and why the tempting option is wrong). Never copy real exam questions.")
+            else:
+                out.append("This is the module's last lesson: before the recap add an 'Interview corner': 2 or 3 slides "
+                           "of kind 'interview', each a quiz with a real interview question on this module (a "
+                           "scenario, four options, the answer and a one-line model answer in explain).")
+    else:
+        out.append("End with a one-line 'Your turn' task the viewer can try (in the caption, and as the last scene "
+                   "for videos); the answer comes in the next post.")
+    if m.get("solution"):
+        out.append(f"The previous lesson's 'Your turn' task was: {m['solution'].get('task')}. Its solution is "
+                   "shown automatically right after the title slide; mention it in one line in the caption.")
+    return out
+
+
 def system_prompt(post: Post, platform_label: str, max_chars: int, max_tags: int, title_chars: int | None) -> str:
     m = post.meta or {}
     lang = LANGS.get(m.get("lang") or "en", LANGS["en"])
@@ -270,6 +381,9 @@ def system_prompt(post: Post, platform_label: str, max_chars: int, max_tags: int
     ]
     if m.get("prev_title"):
         parts.append(f"Previous lesson (link back in one line): {m['prev_title']}")
+    if m.get("story"):
+        parts.append(story_text(m["story"]))
+    parts.extend(lesson_extras(m, fmt))
     shape = ['"text": "<caption: what this lesson teaches and why it matters, then the follow line>"',
              '"hashtags": ["NoHashSign", ...]']
     if title_chars:
@@ -278,20 +392,26 @@ def system_prompt(post: Post, platform_label: str, max_chars: int, max_tags: int
         shape.append(
             '"video_script": [{"caption": "<on-screen text, max 8 words>", "voiceover": "<spoken, 1-3 short sentences>", '
             '"query": "<2-4 words for the background visual: objects, screens, technology, never people>", '
-            '"code": {"language": "<e.g. python>", "text": "<optional: at most 6 short lines of real, runnable code>"}}] '
-            "(5 to 8 scenes, under 55 seconds of speech: a hook question, the idea with an analogy, a tiny example, "
-            "a one-line recap, 'follow for part " + str(n + 1) + "'; use code only where it helps)")
+            + LIVE_SHAPE + ' (optional: for a coding example, at most 3 short typed steps and a run; its steps\' "say" '
+            'replace the voiceover)}] '
+            "(5 to 8 scenes, under 55 seconds of speech: a hook question, the idea with an analogy, a tiny live example "
+            "for coding topics, a one-line recap, 'follow for part " + str(n + 1) + "')")
+        parts.append(LIVE_RULES)
     elif fmt == "lesson":
         shape.append(
-            '"lesson_script": [{"kind": "<title | explain | analogy | code | diagram | steps | quiz | recap | outro>", '
+            '"lesson_script": [{"kind": "<title | explain | analogy | live | diagram | steps | quiz | recap | outro>", '
             '"heading": "<slide heading, max 8 words>", "bullets": ["<max 4 points, max 8 words each>"], '
-            '"code": {"language": "...", "text": "<at most 14 lines of real code>"}, '
+            + LIVE_SHAPE + ' (for kind live; the steps\' "say" are the voiceover), '
             '"diagram": {"nodes": ["<2-6 short labels in order>"], "flow": "<row | cycle>"}, '
-            '"quiz": {"question": "...", "options": ["...", "...", "..."], "answer": <0-2>}, '
+            '"quiz": {"question": "...", "options": ["...", "...", "...", "..."], "answer": <0-3>, '
+            '"explain": "<why the answer is right and the most tempting wrong one is wrong, max 30 words>"}, '
             '"voiceover": "<what the teacher says on this slide: 40 to 90 words, natural and warm>"}] '
             f"({LESSON_SCENES[0]} to {LESSON_SCENES[1]} slides, 5 to 9 minutes of speech in all: start with a title "
             "slide and why it matters, explain step by step with analogies, show code or a diagram where it helps, "
-            "add a short quiz, recap, and an outro that names the next lesson). Only include the fields a slide uses.")
+            "add a short quiz, recap, a 'practice' slide, and an outro that names the next lesson). Only include the "
+            "fields a slide uses.")
+        shape.append(EXERCISE_SHAPE)
+        parts.append(LIVE_RULES)
     else:
         shape.append('"slides": [{"heading": "<max 8 words>", "body": "<max 30 words; a code line is fine>"}] '
                      "(6 to 9 slides: title, the idea, an analogy, an example, common mistake, recap, next lesson)")
@@ -304,6 +424,74 @@ def _code(v) -> dict | None:
     if isinstance(v, dict) and str(v.get("text") or "").strip():
         return {"language": str(v.get("language") or "text")[:20].lower(), "text": str(v["text"]).rstrip()[:1200]}
     return None
+
+
+def clean_live(v) -> dict | None:
+    """A live-coding block: code typed step by step in an IDE, explained, run (see media_templates/ide.py)."""
+    from app.services.media_templates.ide import IDES, default_ide, norm_lang
+
+    if not isinstance(v, dict) or not isinstance(v.get("steps"), list):
+        return None
+    steps = []
+    for s in v["steps"][:12]:
+        if not isinstance(s, dict):
+            continue
+        st: dict = {"say": str(s.get("say") or "").strip()[:320]}
+        if s.get("type"):
+            t = str(s["type"]).replace("\r", "")[:1500]
+            st["type"] = t if t.endswith("\n") else t + "\n"
+        hl = [int(x) for x in (s.get("highlight") or []) if str(x).strip().isdigit()][:6]
+        if hl:
+            st["highlight"] = hl
+            st["note"] = str(s.get("note") or "").strip()[:140]
+        if s.get("run"):
+            st["run"] = True
+        if st["say"] or len(st) > 1:
+            steps.append(st)
+    if not any(s.get("type") for s in steps):
+        return None
+    language = norm_lang(str(v.get("language") or "python"))
+    ide = str(v.get("ide") or "").lower()
+    return {"language": language, "ide": ide if ide in IDES else default_ide(language),
+            "file": str(v.get("file") or "").strip()[:40], "setup": str(v.get("setup") or "")[:1500], "steps": steps,
+            "command": str(v.get("command") or "")[:160],
+            "expected_output": str(v.get("expected_output") or "")[:2000], "expect_error": bool(v.get("expect_error"))}
+
+
+LIVE_SHAPE = ('"live": {"language": "<python | javascript | java | c | cpp | csharp | sql | pyspark | excel | vba | r | go>", '
+              '"ide": "<vscode | jupyter | databricks | excel | vba>", "file": "<file name, e.g. chai_bill.py>", '
+              '"setup": "<excel / vba only: cells filled before, one per line like A1: Month>", '
+              '"steps": [{"say": "<what the teacher says during this step, 1-2 sentences>", "type": "<code typed now, '
+              'a few lines>"}, {"say": "...", "highlight": [<line numbers>], "note": "<the key idea, max 12 words>"}, '
+              '{"say": "<e.g. Let\'s run it>", "run": true}], "command": "<for files and CLIs: the command shown in the '
+              'terminal, e.g. docker build -t shop . or terraform plan>", "expected_output": "<exactly what it prints>", '
+              '"expect_error": <true only for a mistake shown on purpose>}')
+LIVE_RULES = (
+    "Live coding: for programming, data, database, Excel, cloud and AI lessons, show every code example as a 'live' "
+    "block, never as a static picture of code. Teach like an expert who loves the subject: build the program step by "
+    "step (each 'type' adds a few lines), say WHY each line is there, point at the important line with a highlight "
+    "and a short note, run it, then read the output aloud and connect it to the idea. Once per lesson show a common "
+    "mistake on purpose (expect_error true), read the error message calmly and fix it in the next block. The code "
+    "must be real and complete as typed (it is actually run): no input(), no internet, no files it didn't create, "
+    "print the results. Excel: language excel, steps type cells like 'B5: =SUM(B2:B4)'. VBA: language vba with a "
+    "Sub Main() that writes its results into the sheet. Databricks or Spark: language pyspark, ide databricks (a "
+    "Spark session called spark already exists). Data science: jupyter, and show charts with plt.show(). "
+    "AI, GenAI, RAG and agent lessons call a real model on the teacher's machine, never a hard-coded key: "
+    "from openai import OpenAI; client = OpenAI(base_url=os.environ['LESSON_LLM_BASE_URL'], "
+    "api_key=os.environ['LESSON_LLM_API_KEY']); model=os.environ['LESSON_LLM_MODEL'] (and say why keys live in "
+    "environment variables). Embeddings: sentence-transformers 'all-MiniLM-L6-v2'; vector store: chromadb in memory; "
+    "ML: scikit-learn with its built-in datasets (load_iris, load_diabetes…), no downloads. "
+    "Files and commands that can't be run safely here are shown, not run: Dockerfile, YAML (Kubernetes, GitHub "
+    "Actions, Ansible), Terraform, Bicep, PowerShell, bash, kubectl and the aws / az / gcloud CLIs. Use language "
+    "dockerfile | yaml | terraform | githubactions | kubectl | awscli | azcli | gcloud | bash | powershell, put the "
+    "command in 'command' and realistic output in 'expected_output' (use clearly fake ids, accounts and IPs such "
+    "as 123456789012, 10.0.0.5, example.com). Security lessons teach defence and good practice: tools only against "
+    "your own lab or test sites made for it, always say that testing systems without written permission is "
+    "illegal, never teach attacking real targets. Certification courses (AWS, Azure, Google Cloud, Anthropic, "
+    "OpenAI and others): map each lesson to the exam's skills, add an 'exam tip' slide, compare look-alike services "
+    "in a diagram or steps slide, and end with 2 scenario quiz questions in the exam's style, each with 'explain'; "
+    "never claim a question is from the real exam. Keep it "
+    "joyful: a relatable Indian example, a little surprise or 'aha' in the output, and praise the learner.")
 
 
 def clean_lesson_script(raw) -> list[dict]:
@@ -319,6 +507,10 @@ def clean_lesson_script(raw) -> list[dict]:
                       "bullets": [str(b).strip()[:90] for b in (s.get("bullets") or []) if str(b).strip()][:5]}
         if c := _code(s.get("code")):
             item["code"] = c
+        if lv := clean_live(s.get("live")):
+            item["kind"], item["live"] = "live", lv
+            item["voiceover"] = " ".join(x["say"] for x in lv["steps"] if x.get("say"))[:2000] or vo[:1200]
+            item.pop("code", None)
         d = s.get("diagram")
         if isinstance(d, dict) and isinstance(d.get("nodes"), list):
             nodes = [str(x).strip()[:30] for x in d["nodes"] if str(x).strip()][:6]
@@ -332,7 +524,8 @@ def clean_lesson_script(raw) -> list[dict]:
                     ans = max(0, min(len(opts) - 1, int(q.get("answer") or 0)))
                 except (TypeError, ValueError):
                     ans = 0
-                item["quiz"] = {"question": str(q["question"])[:160], "options": opts, "answer": ans}
+                item["quiz"] = {"question": str(q["question"])[:220], "options": opts, "answer": ans,
+                                "explain": str(q.get("explain") or "").strip()[:220]}
         out.append(item)
     return out[:30]
 
@@ -363,6 +556,9 @@ async def write_draft(session: AsyncSession, post: Post, *, fix_issues: list[str
     if fix_issues and previous:
         return await fix_caption(session, post, previous, fix_issues)
     p = platform_of(post.platform)
+    course = await _course_of(session, post)
+    if course is not None:
+        await _attach_course_context(session, course, post)
     m = post.meta or {}
     fmt = m.get("course_format") or "short"
     system = system_prompt(post, "YouTube (long-form video)" if fmt == "lesson" else p.label, p.max_chars,
@@ -378,16 +574,98 @@ async def write_draft(session: AsyncSession, post: Post, *, fix_issues: list[str
         raw = raw[0]
     draft = normalize_draft(raw, post.platform, post.post_type)
     if fmt == "short" and isinstance(raw, dict):
-        codes = [_code(s.get("code")) if isinstance(s, dict) else None for s in raw.get("video_script") or []]
-        for s, c in zip(draft.get("video_script") or [], codes):
-            if c:
+        rows = [s for s in raw.get("video_script") or [] if isinstance(s, dict)]
+        for s, r in zip(draft.get("video_script") or [], rows):
+            if lv := clean_live(r.get("live")):
+                s["live"] = lv
+                s["voiceover"] = " ".join(x["say"] for x in lv["steps"] if x.get("say")) or s.get("voiceover", "")
+            elif c := _code(r.get("code")):
                 s["code"] = c
     if fmt == "lesson":
         script = clean_lesson_script(raw.get("lesson_script") if isinstance(raw, dict) else None)
         if len(script) < 6:
             raise AcademyError("The AI model didn't return a full lesson (too few slides). It will be retried.")
+        if (sol := m.get("solution")) and not any(s.get("kind") == "solution" for s in script):
+            script.insert(1 if script and script[0]["kind"] == "title" else 0, solution_slide(sol, m.get("lang") or "en"))
         draft["lesson_script"] = script
+    if course is not None and (ex := clean_exercise(raw.get("exercise") if isinstance(raw, dict) else None)):
+        save_exercise(course, int(m.get("lesson") or 0), m.get("lang") or "en", ex, fmt == "lesson")
+        draft["exercise"] = ex
+    elif course is not None and fmt == "lesson":
+        # no separate exercise came back: keep the practice slide's task so the next lesson can still open with it
+        prac = next((s for s in draft.get("lesson_script") or [] if s.get("kind") == "practice"), None)
+        if prac and prac.get("bullets"):
+            save_exercise(course, int(m.get("lesson") or 0), m.get("lang") or "en",
+                          {"task": prac["bullets"][0], "hint": "", "expected": "", "solution": ""}, False)
     return draft
+
+
+async def _course_of(session: AsyncSession, post: Post) -> Course | None:
+    cid = (post.meta or {}).get("course_id")
+    if not cid:
+        return None
+    try:
+        return await session.get(Course, uuid.UUID(str(cid)))
+    except (ValueError, TypeError):
+        return None
+
+
+async def _attach_course_context(session: AsyncSession, course: Course, post: Post) -> None:
+    """The running story and last lesson's exercise travel on the post's meta, so the writer (and the public
+    course page) see them."""
+    m = dict(post.meta or {})
+    story = await ensure_story(session, course)
+    if story:
+        m["story"] = story
+    n = int(m.get("lesson") or 0)
+    prev = ((course.settings or {}).get("exercises") or {}).get(str(n - 1)) or {}
+    sol = prev.get(m.get("lang") or "en") or next(iter(prev.values()), None) if prev else None
+    if sol and sol.get("task"):
+        m["solution"] = sol
+    else:
+        m.pop("solution", None)
+    post.meta = m
+
+
+def clean_exercise(v) -> dict | None:
+    if not isinstance(v, dict) or not str(v.get("task") or "").strip():
+        return None
+    ex = {k: str(v.get(k) or "").strip()[:lim] for k, lim in
+          (("task", 400), ("hint", 200), ("expected", 400), ("solution", 900))}
+    if lv := clean_live(v.get("solution_live")):
+        ex["solution_live"] = lv
+    return ex
+
+
+def save_exercise(course: Course, n: int, lang: str, ex: dict, authoritative: bool) -> None:
+    """course.settings["exercises"][n][lang]. A full lesson's exercise wins over one from a short or carousel."""
+    if n < 1:
+        return
+    settings = dict(course.settings or {})
+    allx = dict(settings.get("exercises") or {})
+    per = dict(allx.get(str(n)) or {})
+    if authoritative or lang not in per:
+        per[lang] = ex
+    allx[str(n)] = per
+    settings["exercises"] = allx
+    course.settings = settings
+
+
+SOLUTION_LEAD = {"en": "Before we start, here is the solution to last lesson's challenge. ",
+                 "hi": "शुरू करने से पहले, पिछले lesson के challenge का solution देखते हैं। "}
+
+
+def solution_slide(sol: dict, lang: str) -> dict:
+    """The deterministic slide that opens a lesson with the previous lesson's solution."""
+    lead = SOLUTION_LEAD.get(lang, SOLUTION_LEAD["en"])
+    slide: dict = {"kind": "solution", "heading": "Your turn: solved" if lang != "hi" else "आपकी बारी: हल",
+                   "bullets": [b for b in (sol.get("task"), sol.get("expected")) if b][:2],
+                   "voiceover": (lead + (sol.get("solution") or sol.get("task") or ""))[:1200]}
+    if lv := sol.get("solution_live"):
+        slide["kind"], slide["live"] = "live", {**lv, "steps": [{"say": lead.strip()}] + list(lv.get("steps") or [])}
+        slide["voiceover"] = " ".join(x["say"] for x in slide["live"]["steps"] if x.get("say"))[:2000]
+        slide["solution"] = True
+    return slide
 
 
 async def judge(session: AsyncSession, post: Post, draft: dict) -> tuple[float | None, list[str]]:
@@ -416,3 +694,136 @@ async def judge(session: AsyncSession, post: Post, draft: dict) -> tuple[float |
     except (TypeError, ValueError):
         score = None
     return score, [str(i)[:300] for i in (data.get("issues") or []) if isinstance(i, (str, int, float))][:8]
+
+
+# ============================================================================ YouTube chapters + course page links
+CHAPTER_MIN_S = 10.0
+CHAPTER_NAMES = {"en": {"title": "Intro", "solution": "Last lesson's challenge solved", "practice": "Your turn",
+                        "quiz": "Quick quiz", "recap": "Recap", "outro": "What's next", "interview": "Interview corner",
+                        "exam": "Exam corner"},
+                 "hi": {"title": "Intro", "solution": "पिछले challenge का हल", "practice": "अब आपकी बारी",
+                        "quiz": "Quick quiz", "recap": "Recap", "outro": "आगे क्या", "interview": "Interview corner",
+                        "exam": "Exam corner"}}
+
+
+def chapters(script: list[dict], starts: list[float], total: float, lang: str = "en") -> list[dict]:
+    """YouTube chapters from slide start times: first at 0:00, each at least 10 seconds, at least three (else none).
+    Neighbouring slides of the same kind (two quiz slides, say) merge into one chapter."""
+    names = CHAPTER_NAMES.get(lang, CHAPTER_NAMES["en"])
+    raw: list[dict] = []
+    for s, t in zip(script, starts):
+        kind = "solution" if s.get("solution") else s.get("kind")
+        label = names.get(kind) or str(s.get("heading") or "").strip() or names["title"]
+        if raw and (raw[-1]["kind"] == kind and kind in names):
+            continue
+        raw.append({"t": float(t), "label": label[:60], "kind": kind})
+    if not raw:
+        return []
+    raw[0]["t"] = 0.0
+    out: list[dict] = []
+    for i, c in enumerate(raw):
+        end = raw[i + 1]["t"] if i + 1 < len(raw) else total
+        if out and (c["t"] - out[-1]["t"] < CHAPTER_MIN_S):
+            continue  # the previous chapter would be too short: this slide joins it
+        if end - c["t"] < CHAPTER_MIN_S and i + 1 < len(raw) and out:
+            continue
+        out.append(c)
+    if out and total - out[-1]["t"] < CHAPTER_MIN_S and len(out) > 1:
+        out.pop()
+    out = [{"t": round(c["t"], 1), "label": c["label"]} for c in out]
+    return out if len(out) >= 3 else []
+
+
+def _stamp(sec: float) -> str:
+    s = int(sec)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+CHAPTER_HEAD = "Chapters"
+NOTES_HEAD = "Code, notes & quiz:"
+_BLOCK_RE = re.compile(r"\n*" + CHAPTER_HEAD + r"\n(?:\d+:\d{2}(?::\d{2})? .*(?:\n|$))+", re.M)
+_NOTES_RE = re.compile(r"\n*" + re.escape(NOTES_HEAD) + r" \S+[^\n]*\n?")
+
+
+def with_chapters(text: str | None, chs: list[dict], notes_url: str | None, max_chars: int = 5000) -> str:
+    """The YouTube description with one chapters block and one link to the lesson's code and notes (replacing any
+    earlier ones). Leaves the text alone when it would not fit."""
+    base = _NOTES_RE.sub("\n", _BLOCK_RE.sub("\n", text or "")).rstrip()
+    extra = ""
+    if notes_url:
+        extra += f"\n\n{NOTES_HEAD} {notes_url}"
+    if chs:
+        extra += f"\n\n{CHAPTER_HEAD}\n" + "\n".join(f"{_stamp(c['t'])} {c['label']}" for c in chs)
+    out = base + extra
+    return out if len(out) <= max_chars else (text or "")
+
+
+def course_slug(course: Course) -> str:
+    """Stable: set once from the title (plus a short id so two courses never clash)."""
+    s = (course.settings or {}).get("slug")
+    if s:
+        return s
+    base = re.sub(r"[^a-z0-9]+", "-", (course.title or "course").lower()).strip("-")[:50] or "course"
+    s = f"{base}-{str(course.id)[:6]}"
+    course.settings = {**(course.settings or {}), "slug": s}
+    return s
+
+
+def public_page_on(course: Course) -> bool:
+    return (course.settings or {}).get("public_page", True) is not False
+
+
+def course_url(org_slug: str, course: Course) -> str:
+    from app.services.linkinbio import public_base
+
+    return f"{public_base()}/learn/{org_slug}/{course_slug(course)}"
+
+
+# ============================================================================ monthly challenges (made by a button)
+CHALLENGE_SHAPE = ('{"title": "<short, catchy>", "task": "<the challenge: a realistic problem for the running example, '
+                   '3-5 sentences, clear inputs and what to produce>", "rules": ["<2-4 short rules or constraints>"], '
+                   '"levels": {"easy": "<a smaller version>", "hard": "<a stretch goal>"}, "solution": "<the model '
+                   'solution explained step by step, 4-8 sentences>", "solution_code": "<optional: the full solution '
+                   'code for coding topics>", "language": "<code language, if any>"}')
+
+
+async def make_challenge(session: AsyncSession, course: Course, month: str) -> dict:
+    """One challenge for this month, using what the course has taught so far and its running example. Saved in
+    course.settings["challenges"][month]; posts are made from it by the API (a challenge post, later a solution)."""
+    story = await ensure_story(session, course)
+    taught = [x["title"] for x in lessons(course) if str(x["n"]) in ((course.settings or {}).get("made") or {})]
+    upto = ", ".join(taught[-12:]) or ", ".join(x["title"] for x in lessons(course)[:6])
+    prompt = (f"Course: \"{course.title}\" ({course.topic or course.title}), level {course.level}. Lessons covered so far: "
+              f"{upto}.\n{story_text(story)}\nDesign this month's community challenge: one realistic problem a learner "
+              "can solve in an evening with only what was covered, fun and practical, solvable without paid tools. "
+              "Reply with JSON: " + CHALLENGE_SHAPE)
+    raw = await llm_router.complete_json(session, "plan", prompt, system="You are an expert teacher. JSON only.",
+                                         temperature=0.7, max_tokens=2500)
+    if not isinstance(raw, dict) or not str(raw.get("task") or "").strip():
+        raise AcademyError("The AI model didn't return a challenge. Try again.")
+    ch = {"month": month, "title": str(raw.get("title") or f"{course.title} challenge").strip()[:120],
+          "task": str(raw["task"]).strip()[:1500],
+          "rules": [str(r).strip()[:200] for r in (raw.get("rules") or []) if str(r).strip()][:4],
+          "levels": {k: str((raw.get("levels") or {}).get(k) or "").strip()[:300] for k in ("easy", "hard")},
+          "solution": str(raw.get("solution") or "").strip()[:2500],
+          "solution_code": str(raw.get("solution_code") or "").strip()[:4000],
+          "language": str(raw.get("language") or "").strip()[:30], "post_ids": [], "solution_post_ids": []}
+    settings = dict(course.settings or {})
+    settings["challenges"] = {**(settings.get("challenges") or {}), month: ch}
+    course.settings = settings
+    return ch
+
+
+def challenge_text(course: Course, ch: dict, *, solution: bool, url: str | None) -> str:
+    if solution:
+        body = (f"Solution: {ch['title']}\n\nThe challenge: {ch['task']}\n\nHow to solve it:\n{ch['solution']}"
+                + (f"\n\n{ch['solution_code']}" if ch.get("solution_code") else ""))
+    else:
+        rules = "\n".join(f"• {r}" for r in ch.get("rules") or [])
+        lv = ch.get("levels") or {}
+        body = (f"Monthly challenge: {ch['title']}\n\n{ch['task']}"
+                + (f"\n\nRules:\n{rules}" if rules else "")
+                + (f"\n\nEasier version: {lv['easy']}" if lv.get("easy") else "")
+                + (f"\nStretch goal: {lv['hard']}" if lv.get("hard") else "")
+                + "\n\nPost your solution in the comments. The solution comes at the end of the month.")
+    return body + (f"\n\nCourse page: {url}" if url else "") + f"\n\nFree course by HRP AI: {course.title}"

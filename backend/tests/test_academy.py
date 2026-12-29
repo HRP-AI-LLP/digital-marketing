@@ -82,7 +82,9 @@ def test_outline_cleaning_and_lessons():
     assert [m["title"] for m in out["modules"]] == ["Getting started", "Basics"]
     c = Course(title="Python", outline=out)
     items = academy.lessons(c)
-    assert len(items) == 5 and items[4] == {"n": 5, "module_no": 2, "module": "Basics", "title": "If and else", "summary": ""}
+    assert len(items) == 5 and items[4] == {"n": 5, "module_no": 2, "module": "Basics", "title": "If and else", "summary": "",
+                                            "kind": "lesson", "module_end": True}
+    assert items[0]["module_end"] is False and items[1]["module_end"] is True
     assert academy.lesson(c, 6) is None
     assert academy.clean_outline({"modules": [{"title": "", "lessons": ["x"]}, {"title": "A", "lessons": []}]}) == {"modules": []}
 
