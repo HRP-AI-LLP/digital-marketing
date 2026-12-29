@@ -40,6 +40,7 @@ from app.core.config import get_settings
 from app.core.crypto import decrypt_json
 from app.core.signing import media_url
 from app.models import BrandProfile, MediaAsset, Organization, Post, ProviderConfig
+from app.services.jobs import WaitForNetwork
 from app.services import media_render as render
 from app.services.media_templates import (
     TEMPLATES,
@@ -1204,6 +1205,8 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
         if voice_on and any(s["voiceover"] for s in script):
             try:  # one natural take for the whole script, cut per scene
                 clips = await tts.synthesize_lines(session, [s["voiceover"] or "" for s in script], tmp, voice=voice)
+            except WaitForNetwork:
+                raise  # the custom voice's computer is off: the post waits for it
             except Exception as e:  # noqa: BLE001
                 voice_note = f"Voice-over unavailable: {str(e)[:200]}"
                 log.info(voice_note)
@@ -1390,6 +1393,8 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
         try:
             clips = await tts.synthesize_lines(session, [str(s.get("voiceover") or s.get("heading") or "") for s in script],
                                                tmp, voice=meta.get("voice") or None)
+        except WaitForNetwork:
+            raise  # the custom voice's computer is off: the post waits for it
         except Exception as e:  # noqa: BLE001
             voice_note = f"Voice-over unavailable: {str(e)[:200]}"
             log.info(voice_note)

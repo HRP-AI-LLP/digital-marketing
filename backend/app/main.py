@@ -40,6 +40,7 @@ from app.api import products as products_api  # noqa: E402
 from app.api import offerings as offerings_api  # noqa: E402
 from app.api import privacy as privacy_api  # noqa: E402
 from app.api import launches as launches_api  # noqa: E402
+from app.api import voices as voices_api  # noqa: E402
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.modules import load_all
@@ -168,7 +169,7 @@ for r in (auth.router, users.router, roles.router, organization.router, platform
           connections_api.router,
           collab_api.inbox_router, collab_api.content_router,
           bulk_import_api.router, experiments_api.router, experiments_api.analytics_router,
-          security_api.router, backups_api.router, preferences_api.router, academy_api.router, products_api.router, offerings_api.router, privacy_api.router, launches_api.router,
+          security_api.router, backups_api.router, preferences_api.router, academy_api.router, products_api.router, offerings_api.router, privacy_api.router, launches_api.router, voices_api.router,
           ):
     app.include_router(r, prefix=API_PREFIX)
 app.include_router(linkinbio.public)  # /l/<slug>: public link-in-bio pages (no sign-in)

@@ -84,6 +84,7 @@ from app.models.experiments import TENANT_TABLES_EXPERIMENTS, Experiment, Experi
 from app.models.academy import TENANT_TABLES_ACADEMY, Course  # noqa: E402,F401
 from app.models.privacy import TENANT_TABLES_PRIVACY, BreachIncident, PrivacyRequest, PrivacySettings  # noqa: E402,F401
 from app.models.launches import TENANT_TABLES_LAUNCHES, Launch, ReviewInvite  # noqa: E402,F401
+from app.models.voice import TENANT_TABLES_VOICE, VoiceProfile  # noqa: E402,F401
 
 from app.core import field_crypto as _field_crypto  # noqa: E402
 

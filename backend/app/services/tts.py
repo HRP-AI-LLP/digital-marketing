@@ -54,7 +54,9 @@ class TtsResult:
 
 
 async def _tts_configs(session: AsyncSession) -> list[ProviderConfig]:
-    q = select(ProviderConfig).where(ProviderConfig.kind == "tts", ProviderConfig.enabled.is_(True)).order_by(ProviderConfig.created_at)
+    q = (select(ProviderConfig).where(ProviderConfig.kind == "tts", ProviderConfig.enabled.is_(True),
+                                      ProviderConfig.provider != "voice_clone")  # used through _custom_voice
+         .order_by(ProviderConfig.created_at))
     return list((await session.scalars(q)).all())
 
 
@@ -198,6 +200,9 @@ async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice:
     text = speakable(text)
     if not text:
         raise TtsError("There's no voice-over text.")
+    custom = await _custom_voice(session, text, out_path, voice)
+    if custom is not None:
+        return custom
     steps = await tts_chain(session, voice, provider)
     with_cfg = [(c, v, p) for c, p, v in steps if c is not None]
     ordered, _ = await health.order_chain(session, with_cfg)
@@ -235,6 +240,48 @@ async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice:
             await health.record_success(cfg, v)
         return TtsResult(out_path, duration, prov, v, words or _estimate_words(text, duration))
     raise TtsError("All voice-over services failed. " + " | ".join(errors))
+
+
+async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice: str | None) -> "TtsResult | None":
+    """The default custom voice (a real person's, cloned with consent) speaks every voice-over. None when there is
+    no such voice, its voice server isn't set up, or the computer is off and the voice is set to fall back."""
+    from app.services import voice_clone
+    from app.services.media_render import probe, run_ffmpeg
+
+    if voice == "standard":  # explicitly the standard voices
+        return None
+    prof = await voice_clone.default_profile(session)
+    cfg = await voice_clone.server(session) if prof else None
+    if prof is None or cfg is None:
+        return None
+    from app.core.db import release
+
+    await release(session)
+    t0 = time.perf_counter()
+    wav = out_path.with_suffix(".custom.wav")
+    try:
+        await voice_clone.speak(cfg, prof, text, wav)
+        await run_ffmpeg(["-i", str(wav), "-c:a", "libmp3lame", "-q:a", "2", str(out_path)])
+        info = await probe(out_path)
+        duration = float(info.get("duration") or 0) or len(text) / 14
+    except voice_clone.VoiceOffline as e:
+        await _usage(session, cfg, "voice_clone", prof.name, ok=False, error=str(e)[:500],
+                     latency=int((time.perf_counter() - t0) * 1000))
+        if prof.when_offline == "wait":
+            from app.services.jobs import WaitForNetwork
+
+            raise WaitForNetwork(900, f"Waiting for the voice server on your computer ({prof.name})") from e
+        log.info("custom voice offline, using the standard voice: %s", e)
+        return None
+    except Exception as e:  # noqa: BLE001
+        await _usage(session, cfg, "voice_clone", prof.name, ok=False, error=str(e)[:500],
+                     latency=int((time.perf_counter() - t0) * 1000))
+        raise TtsError(f"{prof.name}: {str(e)[:300]}") from e
+    finally:
+        wav.unlink(missing_ok=True)
+    await _usage(session, cfg, "voice_clone", prof.name, ok=True, units=int(round(duration)),
+                 latency=int((time.perf_counter() - t0) * 1000))
+    return TtsResult(out_path, duration, "voice_clone", prof.name, _estimate_words(text, duration))
 
 
 async def _usage(session, cfg: ProviderConfig | None, provider: str, voice: str, *, ok: bool, units: int = 0,
@@ -323,6 +370,16 @@ async def _test_openai_tts(cfg: ProviderConfig) -> str:
         if r.status_code >= 400:
             raise TtsError(f"{r.status_code} {r.text[:200]}")
     return f"Connected. Voice-overs will use {(cfg.settings or {}).get('default_model') or 'gpt-4o-mini-tts'}."
+
+
+@tester("voice_clone")
+async def _test_voice_clone(cfg: ProviderConfig) -> str:
+    from app.services import voice_clone
+
+    h = await voice_clone.health(cfg)
+    voices = h.get("voices") or []
+    return (f"Connected to the voice server: {h.get('model', 'unknown model')} on {h.get('device', 'unknown device')}. "
+            f"It has {len(voices)} voice{'s' if len(voices) != 1 else ''} loaded. Make the voice in Settings → Voice.")
 
 
 @tester("kokoro_tts")

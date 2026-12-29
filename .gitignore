@@ -20,3 +20,6 @@ backend/.pytest_cache/
 # local Worker secrets (wrangler dev)
 frontend/.dev.vars
 frontend/.wrangler/
+# voice server on your computer: its environment and the voices it was sent (personal data)
+voice-server/.venv/
+voice-server/voices/

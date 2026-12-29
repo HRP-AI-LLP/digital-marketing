@@ -1,0 +1,161 @@
+"""HRP Digital Marketing Studio: custom voice server (runs on your own computer's GPU).
+
+Speaks any text in a cloned voice with Chatterbox Multilingual (Resemble AI, MIT licence: free for commercial use,
+English and Hindi among 23 languages). The studio sends the voice's reference clip once (PUT /voices/{id}) and then
+asks for voice-overs (POST /tts). Nothing leaves your computer except the audio it returns to the studio.
+
+Run it with start.bat. It listens on http://127.0.0.1:8765. Publish it through your Cloudflare Tunnel (protected by
+Cloudflare Access) so the cloud studio can reach it, the same way as ComfyUI.
+
+Only clone voices of people who have agreed to it. The studio records each speaker's consent.
+"""
+from __future__ import annotations
+
+import io
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+HOST = os.environ.get("VOICE_SERVER_HOST", "127.0.0.1")
+PORT = int(os.environ.get("VOICE_SERVER_PORT", "8765"))
+VOICES = Path(os.environ.get("VOICE_DIR", Path(__file__).with_name("voices")))
+FAKE = os.environ.get("VOICE_SERVER_FAKE") == "1"  # tests: a tone instead of the model
+MAX_CHUNK = 260  # characters per generation: longer text is spoken sentence by sentence
+LANGS = {"en", "hi"}
+VOICES.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="HRP custom voice server")
+_lock = threading.Lock()  # one generation at a time on the GPU
+_model = None
+_device = "cpu"
+
+
+def model():
+    global _model, _device
+    if _model is None:
+        import torch
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+        _device = "cuda" if torch.cuda.is_available() else "cpu"
+        _model = ChatterboxMultilingualTTS.from_pretrained(device=_device)
+    return _model
+
+
+def device_name() -> str:
+    if FAKE:
+        return "test mode"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return f"cuda:0 {torch.cuda.get_device_name(0)}"
+    except Exception:  # noqa: BLE001
+        pass
+    return "CPU (slow: no NVIDIA GPU found)"
+
+
+def _vpath(voice_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", voice_id or ""):
+        raise HTTPException(400, "Bad voice id.")
+    return VOICES / f"{voice_id}.wav"
+
+
+def chunks(text: str) -> list[str]:
+    """Sentences (English or Hindi full stops), packed into pieces of at most MAX_CHUNK characters."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।…])\s+", text.strip()) if p.strip()]
+    out: list[str] = []
+    for p in parts:
+        while len(p) > MAX_CHUNK:  # a very long sentence: break at a comma or space
+            cut = max(p.rfind(",", 0, MAX_CHUNK), p.rfind(" ", 0, MAX_CHUNK))
+            cut = cut if cut > 40 else MAX_CHUNK
+            out.append(p[:cut + 1].strip())
+            p = p[cut + 1:].strip()
+        if out and len(out[-1]) + len(p) + 1 <= MAX_CHUNK:
+            out[-1] = f"{out[-1]} {p}"
+        elif p:
+            out.append(p)
+    return out
+
+
+def speak(text: str, ref: Path, language: str, exaggeration: float, cfg_weight: float) -> bytes:
+    import numpy as np
+    import soundfile as sf
+
+    pieces = chunks(text)
+    if FAKE:
+        sr = 24000
+        audio = np.concatenate([np.sin(2 * np.pi * 220 * np.arange(int(sr * 0.08 * len(p))) / sr) * 0.2 for p in pieces])
+    else:
+        m = model()
+        sr = m.sr
+        gap = np.zeros(int(sr * 0.22), dtype=np.float32)
+        parts = []
+        with _lock:
+            for p in pieces:
+                wav = m.generate(p, language_id=language, audio_prompt_path=str(ref),
+                                 exaggeration=exaggeration, cfg_weight=cfg_weight)
+                parts += [wav.squeeze(0).detach().cpu().numpy().astype(np.float32), gap]
+        audio = np.concatenate(parts[:-1]) if parts else np.zeros(sr // 2, dtype=np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, audio, sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "model": "test tone" if FAKE else "Chatterbox Multilingual", "device": device_name(),
+            "voices": sorted(p.stem for p in VOICES.glob("*.wav"))}
+
+
+@app.put("/voices/{voice_id}")
+async def put_voice(voice_id: str, request: Request):
+    data = await request.body()
+    if not data.startswith(b"RIFF") or len(data) > 30 * 1024 * 1024:
+        raise HTTPException(400, "Send a WAV file of at most 30 MB.")
+    _vpath(voice_id).write_bytes(data)
+    return {"saved": voice_id}
+
+
+@app.delete("/voices/{voice_id}")
+def delete_voice(voice_id: str):
+    _vpath(voice_id).unlink(missing_ok=True)
+    return {"deleted": voice_id}
+
+
+class TtsIn(BaseModel):
+    voice_id: str
+    text: str = Field(min_length=1, max_length=20000)
+    language: str = "en"
+    exaggeration: float = Field(0.5, ge=0.0, le=2.0)  # 0.5 natural; higher is more expressive
+    cfg_weight: float = Field(0.5, ge=0.0, le=1.0)  # lower for a fast speaker's pacing
+
+
+@app.post("/tts")
+async def tts(body: TtsIn):
+    ref = _vpath(body.voice_id)
+    if not ref.exists():
+        raise HTTPException(404, "unknown voice")
+    lang = body.language if body.language in LANGS else "en"
+    t0 = time.time()
+    try:
+        wav = await run_in_threadpool(speak, body.text, ref, lang, body.exaggeration, body.cfg_weight)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"Couldn't speak this text: {e}") from e
+    return Response(wav, media_type="audio/wav", headers={"X-Seconds": f"{time.time() - t0:.1f}"})
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    if not FAKE:
+        print("Loading Chatterbox Multilingual (the first start downloads about 2 GB)...")
+        model()
+        print(f"Ready on {device_name()}.")
+    uvicorn.run(app, host=HOST, port=PORT)

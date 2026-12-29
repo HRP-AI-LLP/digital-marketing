@@ -985,3 +985,47 @@ def media_mod_size():
     from app.services import media as media_mod
 
     return media_mod._cloud_size((1080, 1920))
+
+
+async def test_reviewer_notes_are_fixed_automatically(client, fake, monkeypatch):
+    """The reviewer's notes (and any failing check) go back to the writer until it's clean: here two rounds."""
+    notes = [["Weak hook", "No example"], ["Still vague"], []]
+    scores = [6.0, 7.0, 8.5]
+
+    async def qa(session, task, prompt, **kw):
+        if task == "qa":
+            fake.calls.append((task, prompt, kw.get("system")))
+            return {"score": scores.pop(0), "issues": notes.pop(0)}
+        return await FakeLLM.complete_json(fake, session, task, prompt, **kw)
+
+    monkeypatch.setattr(llm_router, "complete_json", qa)
+    o = await new_org(client)
+    acc = await mk_account(o["id"])
+    p = await mk_post(o["id"], acc, mode="full_auto")
+    res = await generate(o["id"], p.id)
+    post = await get_post(o["id"], p.id)
+    assert res["status"] == "scheduled", post.qa
+    rounds = post.qa["improvements"]
+    assert [r["round"] for r in rounds] == [1, 2] and all(r["kept"] for r in rounds)
+    assert rounds[0]["notes"] == ["Weak hook", "No example"] and rounds[1]["score_after"] == 8.5
+    assert post.qa["issues"] == [] and post.qa["score"] == 8.5
+    fix_prompts = [c[1] for c in fake.calls if c[0] == "write" and "fix these problems" in c[1]]
+    assert len(fix_prompts) == 2 and "Weak hook" in fix_prompts[0] and "Still vague" in fix_prompts[1]
+
+
+async def test_notes_left_after_three_rounds_need_a_person(client, fake, monkeypatch):
+    async def qa(session, task, prompt, **kw):
+        if task == "qa":
+            fake.calls.append((task, prompt, kw.get("system")))
+            return {"score": 8.0, "issues": ["Could use a stronger call to action"]}
+        return await FakeLLM.complete_json(fake, session, task, prompt, **kw)
+
+    monkeypatch.setattr(llm_router, "complete_json", qa)
+    o = await new_org(client)
+    acc = await mk_account(o["id"])
+    p = await mk_post(o["id"], acc, mode="full_auto")
+    res = await generate(o["id"], p.id)
+    post = await get_post(o["id"], p.id)
+    assert len(post.qa["improvements"]) == 3 and fake.count("qa") == 4
+    assert res["status"] == "in_review"
+    assert "still open after 3 automatic improvements" in (post.meta.get("hold_reason") or str(post.meta))

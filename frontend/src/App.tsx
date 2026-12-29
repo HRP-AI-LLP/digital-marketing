@@ -4,6 +4,7 @@ import Layout from "./components/Layout";
 import Activity from "./pages/Activity";
 import Privacy from "./pages/Privacy";
 import Launches from "./pages/Launches";
+import VoiceSettings from "./pages/VoiceSettings";
 import PrivacyNotice from "./pages/PrivacyNotice";
 import Tasks from "./pages/Tasks";
 import ChangePassword from "./pages/ChangePassword";
@@ -75,6 +76,7 @@ export default function App() {
         <Route path="tasks" element={<Guard perm="content.view"><Tasks /></Guard>} />
         <Route path="platform/organizations" element={<Guard platform><PlatformOrganizations /></Guard>} />
         <Route path="settings/integrations" element={<Guard perm="integration.view"><Integrations /></Guard>} />
+        <Route path="settings/voice" element={<Guard perm="integration.view"><VoiceSettings /></Guard>} />
         <Route path="settings/connections" element={<Guard perm="connections.view"><Connections /></Guard>} />
         <Route path="settings/ai-usage" element={<Guard perm="integration.view"><AiUsage /></Guard>} />
         <Route path="settings/notifications" element={<NotificationSettings />} />

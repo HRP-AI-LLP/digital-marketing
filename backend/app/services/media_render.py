@@ -516,6 +516,9 @@ def parse_probe(text: str) -> dict:
                 info["width"], info["height"] = info["height"], info["width"]
         elif "Stream #" in line and "Audio:" in line:
             info["has_audio"] = True
+            sr = re.search(r"(\d{4,6}) Hz", line)
+            if sr and not info.get("sample_rate"):
+                info["sample_rate"] = int(sr.group(1))
     return info
 
 

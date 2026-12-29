@@ -1,0 +1,5 @@
+# Installed by start.bat (PyTorch with CUDA first, from pytorch.org)
+chatterbox-tts
+fastapi
+uvicorn
+soundfile

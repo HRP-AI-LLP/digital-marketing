@@ -43,7 +43,8 @@ export type Activity = { id: string; action: string; note: string | null; actor:
 export type Metric = { fetched_at: string; impressions: number; reach: number; likes: number; comments: number; shares: number; clicks: number; saves: number; video_views: number };
 export type PostDetail = PostSummary & {
   link_url: string | null; first_comment: string | null; media_ids: string[];
-  qa: { checks?: QaCheck[]; score?: number | null; issues?: string[]; passed?: boolean; rewritten?: boolean; edited?: boolean; similarity_method?: string };
+  qa: { checks?: QaCheck[]; score?: number | null; issues?: string[]; passed?: boolean; rewritten?: boolean; edited?: boolean; similarity_method?: string;
+    improvements?: { round: number; notes: string[]; score_before?: number | null; score_after?: number | null; notes_after?: number; kept?: boolean; why_not_kept?: string; error?: string }[] };
   rejection_reason: string | null; approved_at: string | null; external_id: string | null; attempts: number;
   created_at: string; updated_at: string; caption: string; max_hashtags: number; title_chars: number;
   brief: { image_brief?: string | null; alt_text?: string | null; angle?: string | null; brief?: string | null; slides?: { heading: string; body: string }[] | null; video_script?: { caption: string; voiceover: string }[] | null };
@@ -272,7 +273,24 @@ export function QaPanel({ post }: { post: PostDetail }) {
         </div>
       )}
       {post.warnings.length > 0 && <Warnings items={post.warnings} />}
-      {post.qa.rewritten && <p className="text-xs text-muted">The AI rewrote the first draft once to fix problems.</p>}
+      {(post.qa.improvements ?? []).length > 0 ? (
+        <div>
+          <div className="text-sm font-medium">Improved automatically</div>
+          <ul className="mt-1 space-y-0.5 text-xs text-muted">
+            {post.qa.improvements!.map((r) => (
+              <li key={r.round}>
+                Round {r.round}: fixed for {r.notes.length} note{r.notes.length !== 1 ? "s" : ""}
+                {r.score_after != null && <> · score {r.score_before ?? "–"} → {r.score_after}</>}
+                {r.notes_after != null && <> · {r.notes_after} left</>}
+                {r.kept === false && <> · not kept ({r.why_not_kept ?? r.error ?? "failed"})</>}
+              </li>
+            ))}
+          </ul>
+          {(post.qa.improvements!.length >= 3 && ((post.qa.issues ?? []).length > 0 || checks.some((c) => !c.ok))) && (
+            <p className="mt-1 text-xs text-amber-800">Still not right after 3 rounds: held for you to review.</p>
+          )}
+        </div>
+      ) : post.qa.rewritten && <p className="text-xs text-muted">The AI rewrote the first draft once to fix problems.</p>}
       {post.qa.edited && <p className="text-xs text-muted">Checks were re-run after the last edit.</p>}
     </div>
   );

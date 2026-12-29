@@ -6,7 +6,7 @@ import { Network,
   CalendarDays, CheckCheck, ChevronsUpDown, FileText, Gauge, History, Image, KeyRound,
   LineChart, LogOut, Menu, Plug, Coins, Radar, Settings, ShieldCheck, Bell, Users as UsersIcon, X, Globe2, ListChecks, Cpu,
   Palette, Clock, Share2, FileDown, Inbox as InboxIcon, Lightbulb, Megaphone, Bot, Ear, ScanSearch, KeySquare, Link2, MousePointerClick, Webhook,
-  DatabaseBackup, Lock, UserPlus, GraduationCap, Boxes, Briefcase, ShieldHalf, FileLock2, Rocket } from "lucide-react";
+  DatabaseBackup, Lock, UserPlus, GraduationCap, Boxes, Briefcase, ShieldHalf, FileLock2, Rocket, Mic } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import NotificationBell from "./NotificationBell";
 import InboxBadge from "./InboxBadge";
@@ -63,6 +63,7 @@ export const NAV: Group[] = [
       { to: "/settings/schedules", label: "Posting schedules", icon: Clock, perm: "schedule.view" },
       { to: "/settings/accounts", label: "Social accounts", icon: Share2, perm: "integration.view" },
       { to: "/settings/integrations", label: "Integrations", icon: Plug, perm: "integration.view" },
+      { to: "/settings/voice", label: "Voice", icon: Mic, perm: "integration.view" },
       { to: "/settings/connections", label: "Connections", icon: Webhook, perm: "connections.view" },
       { to: "/settings/ai-usage", label: "AI usage and costs", icon: Coins, perm: "integration.view" },
       { to: "/settings/notifications", label: "Notifications", icon: Bell },

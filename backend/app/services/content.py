@@ -882,6 +882,43 @@ async def judge(session: AsyncSession, post: Post, brand: BrandProfile, draft: d
     return score, issues
 
 
+IMPROVE_ROUNDS = 3  # automatic rewrites from the reviewer's notes; notes left after the last one need a person
+
+
+async def improve_from_notes(session: AsyncSession, post: Post, brand: BrandProfile, cfg: GenSettings, draft: dict,
+                             checks: list[dict], score: float | None, issues: list[str]
+                             ) -> tuple[dict, list[dict], float | None, list[str], list[dict]]:
+    """While the reviewer has notes or a quality check fails, rewrite the draft to fix them, run the checks and review
+    it again, up to
+    IMPROVE_ROUNDS times. A rewrite is kept unless it breaks a hard check the draft passed or scores clearly worse.
+    Returns the best draft with its checks, score and remaining notes, plus a record of each round."""
+    def todo(chk: list[dict], notes: list[str]) -> list[str]:
+        # the reviewer's notes plus every quality check that still fails (hard or soft)
+        return [_issue_text(c, post.platform) for c in chk if not c.get("ok")] + list(notes)
+
+    rounds: list[dict] = []
+    while todo(checks, issues) and len(rounds) < IMPROVE_ROUNDS:
+        fix = todo(checks, issues)
+        entry: dict = {"round": len(rounds) + 1, "notes": fix, "score_before": score}
+        rounds.append(entry)
+        try:
+            new = await write_draft(session, post, brand, cfg, fix_issues=fix, previous=draft)
+            new, new_checks, _ = await quality_pass(session, post, brand, cfg, new)
+        except (ValueError, llm_router.AllProvidersFailed, llm_router.NoProviderError) as e:
+            log.info("improvement round %d for post %s failed: %s", entry["round"], post.id, e)
+            entry.update(kept=False, error=str(e)[:200])
+            break
+        new_score, new_issues = await judge(session, post, brand, new)
+        broke = len(hard_failures(new_checks)) > len(hard_failures(checks))
+        worse = score is not None and new_score is not None and new_score < score - 1
+        entry.update(score_after=new_score, notes_after=len(todo(new_checks, new_issues)), kept=not (broke or worse))
+        if broke or worse:
+            entry["why_not_kept"] = "it broke a quality check" if broke else "the reviewer scored it lower"
+            continue  # try again from the better draft with the same notes
+        draft, checks, score, issues = new, new_checks, new_score, new_issues
+    return draft, checks, score, issues, rounds
+
+
 # ------------------------------------------------------------------ 4. uniqueness
 def shingles(text: str, n: int = 3) -> set[str]:
     words = re.findall(r"\w+", (text or "").lower())
@@ -1123,11 +1160,16 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
     draft, checks, rewritten, sim = best
 
     score, issues = await judge(session, post, brand, draft)
+    # The reviewer's notes go back to the writer: up to IMPROVE_ROUNDS rewrites, each checked and reviewed again.
+    draft, checks, score, issues, improvements = await improve_from_notes(session, post, brand, cfg, draft, checks,
+                                                                          score, issues)
+    if improvements and any(r["kept"] for r in improvements):
+        sim = await check_similarity(session, post, draft)
     hard_ok = not hard_failures(checks)
     post.qa = {
         "checks": [{k: c[k] for k in ("name", "ok", "detail", "hard")} for c in checks],
-        "score": score, "issues": issues, "passed": hard_ok, "rewritten": rewritten,
-        "similarity_method": sim.method, "checked_at": now.isoformat(),
+        "score": score, "issues": issues, "passed": hard_ok, "rewritten": rewritten or bool(improvements),
+        "improvements": improvements, "similarity_method": sim.method, "checked_at": now.isoformat(),
     }
     post.text = draft["text"]
     post.hashtags = draft.get("hashtags") or []
@@ -1152,6 +1194,11 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
             add_warning(post, f"Sent anyway: it is {round(sim.score * 100)}% similar to an earlier post")
         else:
             hold.append(f"it is {round(sim.score * 100)}% similar to an earlier post")
+    if (issues or any(not c.get("ok") for c in checks)) and len(improvements) >= IMPROVE_ROUNDS:
+        # it rewrote itself IMPROVE_ROUNDS times and the reviewer still has notes: a person decides
+        left = len(issues) + sum(1 for c in checks if not c.get("ok"))
+        hold.append(f"{left} reviewer note{'s' if left != 1 else ''} or check{'s' if left != 1 else ''} still open after "
+                    f"{IMPROVE_ROUNDS} automatic improvements")
     if score is not None and score < AUTO_MIN_SCORE:
         if lenient:
             add_warning(post, f"Sent anyway: the reviewer model scored it {score:g}/10")
