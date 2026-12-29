@@ -3,6 +3,8 @@ course voice choice, noise cancellation filters, and the YouTube course playlist
 
 import uuid
 
+import pytest
+
 from sqlalchemy import select
 
 from app.core.db import SessionLocal, set_tenant
@@ -163,3 +165,32 @@ async def test_before_after_and_as_in_video(client, tmp_path):
 
     info = await probe(tmp_path / "out-True.m4a")
     assert float(info.get("duration") or 0) > 5
+
+
+async def test_reference_is_natural_speech_and_old_voices_upgrade(client, tmp_path):
+    from app.core import storage
+    from app.services.media_render import probe
+    from tests.test_voice import _speechlike
+
+    o = await new_org(client)
+    v = (await client.post("/voices", headers=o["h"], json={"speaker_name": "Priya", "consent": True})).json()
+    for k, secs in enumerate((25, 30)):
+        data = _speechlike(tmp_path / f"t{k}.wav", secs)
+        await client.post(f"/voices/{v['id']}/recordings", headers=o["h"], files={"file": (f"t{k}.wav", data, "audio/wav")})
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        prof = await s.get(VoiceProfile, uuid.UUID(v["id"]))
+        assert prof.status == "ready" and prof.analysis["ref_version"] == voice_clone.REF_VERSION
+        ref = tmp_path / "ref.wav"
+        ref.write_bytes(voice_clone.load(prof.reference_path, "reference"))
+        # both recordings whole, pauses kept (the old clip was 26 s with the pauses cut out)
+        assert float((await probe(ref))["duration"]) == pytest.approx(55, abs=1.5)
+        old = prof.reference_path
+        prof.analysis = {**prof.analysis, "ref_version": 1}
+        await s.commit()
+    await client.get("/voices", headers=o["h"])
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        prof = await s.get(VoiceProfile, uuid.UUID(v["id"]))
+        assert prof.analysis["ref_version"] == voice_clone.REF_VERSION and prof.reference_path != old
+    assert not storage.abs_path(old).exists()

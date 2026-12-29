@@ -15,6 +15,19 @@ English and Hindi). Only clone the voice of someone who has agreed to it: the st
 Leave the window open (or add it to Windows startup) so posts made at the daily run time get the voice. The voices
 the studio sends are kept in the `voices` folder here.
 
+## How the voice is made to sound like her
+
+The studio sends her best recordings as she spoke them (up to about 2½ minutes). The helper then picks, with a speech
+recogniser (faster-whisper, on the CPU), her clearest 7–10 second stretch of English and of Hindi (`voices/<id>/`,
+see `refs.py`; the consent paragraph is skipped). Every sentence is spoken from the clip in its own language, so
+English stays in her English accent and Hindi in her Hindi. `GET /health` shows which sentences were picked.
+The first time, the recogniser downloads its model (about 500 MB).
+
+## Optional: IndicF5 for Hindi
+
+For a Hindi voice closer to an Indian speaker, set up AI4Bharat's IndicF5 once (free, MIT licence): see
+`indicf5/README.md`. start.bat then starts it too, and in Settings → Voice you can choose it per voice and compare.
+
 ## Live code for Academy lessons
 
 The same helper runs the code in Academy lessons (`POST /run`) so lesson videos show real output, errors and charts.

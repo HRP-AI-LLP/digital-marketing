@@ -3,6 +3,8 @@ chatterbox-tts
 fastapi
 uvicorn
 soundfile
+# picks her clearest English and Hindi sentences for the voice (speech recogniser, runs on the CPU)
+faster-whisper
 # for running lesson code: data science lessons, charts, Excel / VBA through Excel
 pandas
 numpy

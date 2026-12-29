@@ -316,6 +316,12 @@ def _hashtag(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", s.title())[:30]
 
 
+SPOKEN_STYLE = (
+    "Voice-overs: write them to be spoken with feeling, like a real person: vary the energy with what you say (an "
+    "exclamation for a win or a surprise, a real question to the viewer, a calm line for an explanation, a firm one for a "
+    'warning), use short interjections where natural ("Wow!", "अरे वाह!", "Hmm,"), and punctuate for how it should '
+    "sound: the voice follows your ! ? and full stops.")
+
 EXERCISE_SHAPE = (
     '"exercise": {"task": "<the Your turn task, one or two sentences, using the running example>", '
     '"hint": "<one short hint>", "expected": "<what a correct answer prints or looks like, short>", '
@@ -326,7 +332,7 @@ EXERCISE_SHAPE = (
 
 def lesson_extras(m: dict, fmt: str) -> list[str]:
     """Teaching extras every lesson gets: practice, projects, the interview / exam corner at module ends."""
-    out: list[str] = []
+    out: list[str] = [SPOKEN_STYLE] if fmt != "carousel" else []
     kind = m.get("lesson_kind") or "lesson"
     cert = bool(re.search(r"certif|exam|associate|practitioner|AZ-|AWS|GCP|DP-\d|AI-\d", f"{m.get('course_title')} "
                           f"{m.get('course_topic') or ''}", re.I))

@@ -16,6 +16,7 @@ Only clone voices of people who have agreed to it. The studio records each speak
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import threading
@@ -27,6 +28,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+import prosody
+import refs
 import runner
 
 HOST = os.environ.get("VOICE_SERVER_HOST", "127.0.0.1")
@@ -74,7 +77,8 @@ def _vpath(voice_id: str) -> Path:
 
 
 def chunks(text: str) -> list[str]:
-    """Sentences (English or Hindi full stops), packed into pieces of at most MAX_CHUNK characters."""
+    """Sentences (English or Hindi full stops), packed into pieces of at most MAX_CHUNK characters. A piece never
+    mixes an English sentence with a Hindi one, so each is spoken from the clip in its own language."""
     parts = [p.strip() for p in re.split(r"(?<=[.!?।…])\s+", text.strip()) if p.strip()]
     out: list[str] = []
     for p in parts:
@@ -83,14 +87,62 @@ def chunks(text: str) -> list[str]:
             cut = cut if cut > 40 else MAX_CHUNK
             out.append(p[:cut + 1].strip())
             p = p[cut + 1:].strip()
-        if out and len(out[-1]) + len(p) + 1 <= MAX_CHUNK:
+        if (out and len(out[-1]) + len(p) + 1 <= MAX_CHUNK and refs.lang_of_text(out[-1]) == refs.lang_of_text(p)
+                and prosody.mood(out[-1].rsplit(". ", 1)[-1]) == prosody.mood(p) == "normal"):
+            # only plain sentences are joined: a lively, curious or serious one gets its own delivery
             out[-1] = f"{out[-1]} {p}"
         elif p:
             out.append(p)
     return out
 
 
-def speak(text: str, ref: Path, language: str, exaggeration: float, cfg_weight: float) -> bytes:
+def ref_dir(voice_id: str) -> Path:
+    return VOICES / voice_id
+
+
+def ensure_refs(voice_id: str, script: list[str] | None = None) -> Path:
+    """The per-language clips for a voice, made from its recordings the first time."""
+    d = ref_dir(voice_id)
+    if not (d / "refs.json").exists():
+        refs.build(_vpath(voice_id), d, script)
+    return d
+
+
+INDICF5 = os.environ.get("INDICF5_URL", "http://127.0.0.1:8766")
+
+
+def indicf5_ok() -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{INDICF5}/health", timeout=2) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def indicf5_speak(text: str, ref: Path, ref_text: str):
+    """Hindi from IndicF5 (its own helper on port 8766) as float32 audio at 24 kHz, or None if it isn't running."""
+    import urllib.request
+
+    import numpy as np
+    import soundfile as sf
+
+    req = urllib.request.Request(f"{INDICF5}/speak", method="POST", headers={"Content-Type": "application/json"},
+                                 data=json.dumps({"text": text, "ref_audio": str(ref.resolve()),
+                                                  "ref_text": ref_text}).encode())
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            audio, sr = sf.read(io.BytesIO(r.read()), dtype="float32")
+    except Exception as e:  # noqa: BLE001
+        print(f"IndicF5 unavailable, using Chatterbox: {e}")
+        return None
+    return audio if sr == 24000 else np.interp(np.linspace(0, len(audio), int(len(audio) * 24000 / sr)),
+                                               np.arange(len(audio)), audio).astype(np.float32)
+
+
+def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight: float,
+          engine: str = "chatterbox") -> bytes:
     import numpy as np
     import soundfile as sf
 
@@ -101,12 +153,27 @@ def speak(text: str, ref: Path, language: str, exaggeration: float, cfg_weight: 
     else:
         m = model()
         sr = m.sr
-        gap = np.zeros(int(sr * 0.22), dtype=np.float32)
         parts = []
         with _lock:
             for p in pieces:
-                wav = m.generate(p, language_id=language, audio_prompt_path=str(ref),
-                                 exaggeration=exaggeration, cfg_weight=cfg_weight)
+                lang = refs.lang_of_text(p) if language in LANGS else "en"
+                ref, same = refs.pick(rdir, lang)
+                ex, cw, pause = prosody.params(prosody.mood(p), exaggeration, cfg_weight)
+                gap = np.zeros(int(sr * pause), dtype=np.float32)
+                hi_txt = rdir / "ref_hi.txt"
+                # IndicF5 speaks the Hindi sentences (all Devanagari: it can't read Latin letters); the rest stay here
+                if (engine == "indicf5" and lang == "hi" and same and not re.search(r"[A-Za-z]", p)
+                        and hi_txt.exists() and hi_txt.read_text(encoding="utf-8").strip()):
+                    audio = indicf5_speak(p, ref, hi_txt.read_text(encoding="utf-8").strip())
+                    if audio is not None:
+                        if sr != 24000:
+                            audio = np.interp(np.linspace(0, len(audio), int(len(audio) * sr / 24000)),
+                                              np.arange(len(audio)), audio).astype(np.float32)
+                        parts += [audio.astype(np.float32), gap]
+                        continue
+                # a clip in the other language would pull the accent over: then the text guides, not the clip
+                wav = m.generate(p, language_id=lang, audio_prompt_path=str(ref),
+                                 exaggeration=ex, cfg_weight=cw if same else 0.0)
                 parts += [wav.squeeze(0).detach().cpu().numpy().astype(np.float32), gap]
         audio = np.concatenate(parts[:-1]) if parts else np.zeros(sr // 2, dtype=np.float32)
     buf = io.BytesIO()
@@ -116,8 +183,13 @@ def speak(text: str, ref: Path, language: str, exaggeration: float, cfg_weight: 
 
 @app.get("/health")
 def health():
+    clips = {}
+    for p in VOICES.glob("*.wav"):
+        info = ref_dir(p.stem) / "refs.json"
+        clips[p.stem] = json.loads(info.read_text(encoding="utf-8")) if info.exists() else None
     return {"ok": True, "model": "test tone" if FAKE else "Chatterbox Multilingual", "device": device_name(),
-            "voices": sorted(p.stem for p in VOICES.glob("*.wav")), "runner": runner.available(), "ai": runner.ai_info()}
+            "voices": sorted(clips), "clips": clips, "engines": {"chatterbox": True, "indicf5": indicf5_ok()},
+            "runner": runner.available(), "ai": runner.ai_info()}
 
 
 class RunIn(BaseModel):
@@ -144,12 +216,27 @@ async def put_voice(voice_id: str, request: Request):
     if not data.startswith(b"RIFF") or len(data) > 30 * 1024 * 1024:
         raise HTTPException(400, "Send a WAV file of at most 30 MB.")
     _vpath(voice_id).write_bytes(data)
-    return {"saved": voice_id}
+    d = ref_dir(voice_id)
+    (d / "refs.json").unlink(missing_ok=True)
+    script = None
+    if request.headers.get("x-script"):
+        import base64
+
+        try:
+            script = json.loads(base64.b64decode(request.headers["x-script"]).decode())
+        except ValueError:
+            script = None
+    info = await run_in_threadpool(ensure_refs, voice_id, script)
+    return {"saved": voice_id, "clips": json.loads((d / "refs.json").read_text(encoding="utf-8"))
+            if (d / "refs.json").exists() else info}
 
 
 @app.delete("/voices/{voice_id}")
 def delete_voice(voice_id: str):
+    import shutil
+
     _vpath(voice_id).unlink(missing_ok=True)
+    shutil.rmtree(ref_dir(voice_id), ignore_errors=True)
     return {"deleted": voice_id}
 
 
@@ -159,17 +246,18 @@ class TtsIn(BaseModel):
     language: str = "en"
     exaggeration: float = Field(0.5, ge=0.0, le=2.0)  # 0.5 natural; higher is more expressive
     cfg_weight: float = Field(0.5, ge=0.0, le=1.0)  # lower for a fast speaker's pacing
+    engine: str = "chatterbox"  # chatterbox | indicf5 (Hindi sentences from IndicF5)
 
 
 @app.post("/tts")
 async def tts(body: TtsIn):
-    ref = _vpath(body.voice_id)
-    if not ref.exists():
+    if not _vpath(body.voice_id).exists():
         raise HTTPException(404, "unknown voice")
     lang = body.language if body.language in LANGS else "en"
     t0 = time.time()
     try:
-        wav = await run_in_threadpool(speak, body.text, ref, lang, body.exaggeration, body.cfg_weight)
+        rdir = await run_in_threadpool(ensure_refs, body.voice_id)
+        wav = await run_in_threadpool(speak, body.text, rdir, lang, body.exaggeration, body.cfg_weight, body.engine)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Couldn't speak this text: {e}") from e
     return Response(wav, media_type="audio/wav", headers={"X-Seconds": f"{time.time() - t0:.1f}"})

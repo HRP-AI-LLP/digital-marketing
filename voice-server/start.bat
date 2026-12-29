@@ -15,5 +15,9 @@ if not exist .venv (
   echo Checking for updates to the helper's packages...
   pip install -q -r requirements.txt
 )
+if exist indicf5\.venv (
+  echo Starting IndicF5 ^(Hindi^) in its own window...
+  start "IndicF5 helper" /min cmd /c indicf5\start.bat
+)
 python server.py
 pause

@@ -33,13 +33,36 @@ async def _company(ctx: Context) -> str:
 @router.get("")
 async def overview(speaker: str | None = None, ctx: Context = Depends(require("integration.view"))):
     profs = (await ctx.session.scalars(select(VoiceProfile).order_by(VoiceProfile.created_at))).all()
+    outdated = [p for p in profs if p.samples and (p.analysis or {}).get("ref_version") != voice_clone.REF_VERSION]
+    for p in outdated:  # voices made the old way: rebuilt once from the same recordings (the improved method)
+        try:
+            await voice_clone.rebuild(p)
+        except Exception as e:  # noqa: BLE001
+            voice_clone.log.warning("couldn't rebuild %s: %s", p.id, e)
+    if outdated:
+        await ctx.session.commit()
     srv = await voice_clone.server(ctx.session)
     # the script carries {speaker} where the name goes: the page fills it in as you type (no reload per keystroke)
     name = speaker or "{speaker}"
     org = await ctx.session.get(Organization, ctx.org_id) if ctx.org_id else None
     accounts = (await ctx.session.scalars(select(SocialAccount).order_by(SocialAccount.platform))).all()
     by_account = ((org.publishing or {}).get("voices") or {}) if org is not None else {}
-    return {"voices": [voice_clone.public(p) for p in profs], "script": voice_clone.script(name, await _company(ctx)),
+    eleven = await voice_clone.elevenlabs_cfg(ctx.session)
+    indic = None
+    if srv is not None:
+        try:
+            indic = (await voice_clone.health(srv, timeout=4)).get("engines", {}).get("indicf5")
+        except voice_clone.VoiceError:
+            indic = None
+    engines = [{"id": k, **v, "available": (eleven is not None) if k == "elevenlabs" else (srv is not None)
+                and (k != "indicf5" or bool(indic)),
+                "status": ("Add the ElevenLabs API key in Integrations" if k == "elevenlabs" and eleven is None else
+                           "Connect the voice server" if k != "elevenlabs" and srv is None else
+                           "Not set up on your computer yet: run voice-server\\indicf5\\setup.bat"
+                           if k == "indicf5" and not indic else "Ready")}
+               for k, v in voice_clone.ENGINES.items()]
+    return {"voices": [voice_clone.public(p) for p in profs], "engines": engines,
+            "script": voice_clone.script(name, await _company(ctx)),
             "accounts": [{"id": str(a.id), "platform": a.platform, "name": a.name,
                           "voice": by_account.get(str(a.id)) or "default"}
                          for a in accounts if a.platform not in ("google", "meta", "linkedin")],
@@ -119,6 +142,11 @@ async def delete_recording(vid: uuid.UUID, sid: str, ctx: Context = Depends(requ
 
 class VoiceUpdate(BaseModel):
     name: str | None = Field(None, max_length=120)
+    engine: Literal["chatterbox", "indicf5", "elevenlabs"] | None = None
+    exaggeration: float | None = Field(None, ge=0.2, le=1.2)  # Chatterbox: expressiveness
+    cfg_weight: float | None = Field(None, ge=0.0, le=1.0)  # Chatterbox: pace / adherence
+    similarity: float | None = Field(None, ge=0.0, le=1.0)  # ElevenLabs: similarity boost
+    stability: float | None = Field(None, ge=0.0, le=1.0)  # ElevenLabs
     is_default: bool | None = None
     when_offline: Literal["wait", "standard"] | None = None
     enabled: bool | None = None
@@ -129,6 +157,14 @@ async def update_voice(vid: uuid.UUID, body: VoiceUpdate, ctx: Context = Depends
     prof = await _get(ctx, vid)
     if body.name:
         prof.name = body.name.strip()
+    if body.engine and body.engine != prof.engine:
+        prof.engine = body.engine
+        audit.record(ctx.session, action="voice.engine", organization_id=ctx.org_id, actor=ctx.user, entity_type="voice",
+                     entity_id=prof.id, summary=f"{prof.name} now uses {voice_clone.ENGINES[body.engine]['label']}", ip=ctx.ip)
+    tune = {k: v for k, v in (("exaggeration", body.exaggeration), ("cfg_weight", body.cfg_weight),
+                              ("similarity", body.similarity), ("stability", body.stability)) if v is not None}
+    if tune:
+        prof.engine_settings = {**(prof.engine_settings or {}), **tune}
     if body.when_offline:
         prof.when_offline = body.when_offline
     if body.enabled is not None:
@@ -153,22 +189,20 @@ async def update_voice(vid: uuid.UUID, body: VoiceUpdate, ctx: Context = Depends
 class PreviewIn(BaseModel):
     text: str = Field(min_length=1, max_length=600)
     as_video: bool = False  # mixed and encoded the way a video plays it (soft music under the voice)
+    engine: Literal["chatterbox", "indicf5", "elevenlabs"] | None = None  # compare models; default: the voice's
 
 
 @router.post("/{vid}/preview")
 async def preview(vid: uuid.UUID, body: PreviewIn, ctx: Context = Depends(require("integration.manage"))):
     """Hear the voice say a line (straight from the voice server)."""
     prof = await _get(ctx, vid)
-    cfg = await voice_clone.server(ctx.session)
-    if cfg is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Connect the voice server first (Settings → Integrations → "
-                                                         "Your computer's helper).")
     from app.services.tts import speakable
 
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "preview.wav"
         try:
-            await voice_clone.speak(cfg, prof, speakable(body.text) if body.as_video else body.text, out)
+            await voice_clone.speak_with(ctx.session, prof, speakable(body.text) if body.as_video else body.text, out,
+                                         engine=body.engine)
         except voice_clone.VoiceError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
         if body.as_video:
@@ -186,6 +220,7 @@ async def delete_voice(vid: uuid.UUID, ctx: Context = Depends(require("integrati
     """Deletes the voice and every recording of it (also what to do when the speaker withdraws consent)."""
     prof = await _get(ctx, vid)
     voice_clone.delete_files(prof)
+    await voice_clone.eleven_delete(await voice_clone.elevenlabs_cfg(ctx.session), prof)
     audit.record(ctx.session, action="voice.deleted", organization_id=ctx.org_id, actor=ctx.user, entity_type="voice",
                  entity_id=prof.id, summary=f"Deleted {prof.name} and its recordings", ip=ctx.ip)
     await ctx.session.delete(prof)

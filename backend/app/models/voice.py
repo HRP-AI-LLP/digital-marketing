@@ -22,6 +22,9 @@ class VoiceProfile(IdMixin, TenantMixin, TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="recording")  # recording | ready | disabled
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)  # used for every voice-over
     when_offline: Mapped[str] = mapped_column(String(20), default="wait")  # wait | standard
+    # chatterbox (free, your computer) | indicf5 (free, your computer; Hindi) | elevenlabs (paid, cloud)
+    engine: Mapped[str] = mapped_column(String(20), default="chatterbox")
+    engine_settings: Mapped[dict] = mapped_column(JSON, default=dict)  # e.g. ElevenLabs voice id, expressiveness
     consent_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
     consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     consent_text: Mapped[str | None] = mapped_column(Text)

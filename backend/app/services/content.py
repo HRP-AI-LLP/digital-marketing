@@ -645,7 +645,8 @@ def build_system_prompt(brand: BrandProfile, platform: str, post_type: str, cfg:
                      '"bullets": ["<max 6 words each>"], "left"/"right" (myth vs fact), "date"/"time"/"place" (events), "cta"}')
     if post_type in SCRIPT_TYPES:
         shape.append('"video_script": [{"caption": "<on-screen text>", "voiceover": "<spoken line: natural, conversational, '
-                     'like a person talking to a friend; short sentences, contractions, no lists or symbols>", '
+                     'like a person talking to a friend, with feeling: excitement, a real question, calm or firm as the '
+                     'line needs, shown by ! ? and full stops; short sentences, contractions, no lists or symbols>", '
                      '"query": "<2-4 words for the footage of this scene' + query_rule
                      + '>"}]  (4 to 8 scenes, under 45 seconds total)')
     parts.append("Reply with ONLY a JSON object: {" + ", ".join(shape) + "}")

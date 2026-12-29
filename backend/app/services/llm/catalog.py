@@ -248,6 +248,13 @@ CATALOG: list[ProviderSpec] = [
                       "DeepInfra's hosted Kokoro (low cost, trial credits)",
       docs="https://github.com/remsky/Kokoro-FastAPI", examples=("hexgrad/Kokoro-82M", "kokoro"),
       fields=(("api_key", "API key (DeepInfra key; leave empty for your own Kokoro-FastAPI server)", True),)),
+    P("elevenlabs", "tts", "ElevenLabs (cloned voices, paid)", "elevenlabs", "https://api.elevenlabs.io/v1",
+      free="Paid: billed per character by ElevenLabs. Voice cloning needs the Starter plan or higher",
+      docs="https://elevenlabs.io/app/settings/api-keys",
+      setup=("Create an API key at elevenlabs.io → Settings → API keys (allow Text to Speech and Voices).",
+             "Paste it here and press Test: it shows your plan, characters left and whether voice cloning is included.",
+             "Then in Settings → Voice choose ElevenLabs as a voice's model. Her recordings are sent to ElevenLabs once "
+             "to make the clone; it is deleted there when you delete the voice.")),
     P("voice_clone", "tts", "Your computer's helper: custom voice and live code runs", "voice_clone", "http://127.0.0.1:8765", key=False,
       local=True, free="Free: open-source Chatterbox Multilingual (MIT licence, English and Hindi) on your computer's GPU",
       docs="https://huggingface.co/ResembleAI/chatterbox",

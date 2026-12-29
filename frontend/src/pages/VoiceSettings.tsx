@@ -10,12 +10,14 @@ type Analysis = { seconds: number; speech_seconds: number; mean_db: number | nul
   source_rate: number | null; score: number; tips: string[] };
 type Sample = { id: string; name: string; seconds: number; speech_seconds: number; analysis: Analysis; added_at: string;
   has_before?: boolean; cleaned?: boolean };
+type Engine = { id: "chatterbox" | "indicf5" | "elevenlabs"; label: string; note: string; where: string; available: boolean; status: string };
 type Voice = { id: string; name: string; speaker_name: string; status: "recording" | "ready" | "disabled"; is_default: boolean;
+  engine: Engine["id"]; engine_settings: Record<string, number | string>;
   when_offline: "wait" | "standard"; consent_at: string | null; samples: Sample[]; ready: boolean;
   analysis: { speech_seconds?: number; quality?: number; recordings?: number; tips?: string[] } };
 type Section = { title: string; text: string; consent?: boolean };
 type Data = { voices: Voice[]; script: Section[]; tips: string[]; server: { connected: boolean; name: string | null };
-  min_seconds: number; good_seconds: number; accounts: { id: string; platform: string; name: string; voice: string }[] };
+  min_seconds: number; good_seconds: number; engines: Engine[]; accounts: { id: string; platform: string; name: string; voice: string }[] };
 
 const KEY = ["voices"];
 
@@ -219,8 +221,9 @@ function VoiceCard({ v, d, canEdit }: { v: Voice; d: Data; canEdit: boolean }) {
 
       {v.ready && (
         <Card>
-          <h2 className="mb-1 font-semibold">3. Try it and switch it on</h2>
-          <TryIt v={v} connected={d.server.connected} />
+          <h2 className="mb-1 font-semibold">3. Choose the voice model, try it and switch it on</h2>
+          <ModelPicker v={v} engines={d.engines} canEdit={canEdit} onSave={(json) => save.mutate(json)} />
+          <TryIt v={v} engines={d.engines} />
           {canEdit && (
             <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-line pt-4">
               {v.is_default
@@ -339,32 +342,79 @@ function PlayButton({ label, path }: { label: string; path: string }) {
   );
 }
 
-function TryIt({ v, connected }: { v: Voice; connected: boolean }) {
+function ModelPicker({ v, engines, canEdit, onSave }: { v: Voice; engines: Engine[]; canEdit: boolean; onSave: (j: Record<string, unknown>) => void }) {
+  const cur = engines.find((e) => e.id === v.engine) ?? engines[0];
+  const es = v.engine_settings ?? {};
+  const slider = (key: string, label: string, hint: string, def: number, min = 0, max = 1) => (
+    <label className="block text-sm">
+      <span className="flex justify-between"><span>{label}</span><span className="text-muted">{Number(es[key] ?? def).toFixed(2)}</span></span>
+      <input type="range" min={min} max={max} step={0.05} defaultValue={Number(es[key] ?? def)} disabled={!canEdit} className="w-full"
+        onMouseUp={(e) => onSave({ [key]: Number((e.target as HTMLInputElement).value) })}
+        onTouchEnd={(e) => onSave({ [key]: Number((e.target as HTMLInputElement).value) })}
+        onKeyUp={(e) => onSave({ [key]: Number((e.target as HTMLInputElement).value) })} />
+      <span className="text-xs text-muted">{hint}</span>
+    </label>
+  );
+  return (
+    <div className="mb-4 space-y-3 rounded-xl border border-line p-3">
+      <Field label="Voice model">
+        <Select className="w-full" value={v.engine} disabled={!canEdit} onChange={(e) => onSave({ engine: e.target.value })}>
+          {engines.map((e) => <option key={e.id} value={e.id}>{e.label}{e.available ? "" : ` (${e.status})`}</option>)}
+        </Select>
+      </Field>
+      {cur && <p className="text-xs text-muted">{cur.note}{!cur.available && <> <b>{cur.status}.</b></>}</p>}
+      {cur?.id === "indicf5" && !cur.available && (
+        <p className="text-xs text-muted">Set-up steps: voice-server/indicf5/README.md in the project (Hugging Face account, then setup.bat).</p>
+      )}
+      <div className="grid gap-3 md:grid-cols-2">
+        {v.engine === "elevenlabs" ? (
+          <>
+            {slider("similarity", "Similarity to her voice", "Higher sounds more like her; too high can copy room noise.", 0.9)}
+            {slider("stability", "Stability", "Lower is more expressive and varied; higher is steadier.", 0.45)}
+          </>
+        ) : (
+          <>
+            {slider("exaggeration", "Expressiveness", "0.5 is natural; higher is livelier (and a little faster).", 0.5, 0.2, 1.2)}
+            {slider("cfg_weight", "Pace and clarity", "Lower is slower and more relaxed; 0.5 is the default.", 0.5)}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TryIt({ v, engines }: { v: Voice; engines: Engine[] }) {
   const [text, setText] = useState("नमस्ते दोस्तों! आज हम Python में variables सीखेंगे। Let's get started!");
-  const [plain, setPlain] = useState<string | null>(null);
-  const [video, setVideo] = useState<string | null>(null);
-  useEffect(() => () => { if (plain) URL.revokeObjectURL(plain); }, [plain]);
-  useEffect(() => () => { if (video) URL.revokeObjectURL(video); }, [video]);
+  const [clips, setClips] = useState<Record<string, string>>({});
+  useEffect(() => () => { Object.values(clips).forEach((u) => URL.revokeObjectURL(u)); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const go = useMutation({
-    mutationFn: (asVideo: boolean) => apiFile(`/voices/${v.id}/preview`, { text, as_video: asVideo }).then((r) => ({ ...r, asVideo })),
-    onSuccess: ({ blob, asVideo }) => { const u = URL.createObjectURL(blob); if (asVideo) setVideo(u); else setPlain(u); },
+    mutationFn: (k: string) => apiFile(`/voices/${v.id}/preview`, k === "video" ? { text, as_video: true } : { text, engine: k })
+      .then((r) => ({ ...r, k })),
+    onSuccess: ({ blob, k }) => setClips((c) => { if (c[k]) URL.revokeObjectURL(c[k]); return { ...c, [k]: URL.createObjectURL(blob) }; }),
   });
+  const ready = engines.filter((e) => e.available);
+  const label = (k: string) => k === "video" ? `As in a video (${engines.find((e) => e.id === v.engine)?.label.split(" (")[0] ?? ""})`
+    : engines.find((e) => e.id === k)?.label.split(" (")[0] ?? k;
   return (
     <div className="space-y-2">
-      <p className="text-sm text-muted">Type anything in English or Hindi and hear it in {v.speaker_name}'s voice: on its own, or the way it sounds in a video (same voice-over processing, soft music under the voice, the video's audio format).</p>
+      <p className="text-sm text-muted">Type anything in English or Hindi and hear it in {v.speaker_name}'s voice. Compare the models on the same line, and hear how it sounds in a video (same voice-over processing, soft music under the voice).</p>
       <Textarea rows={2} maxLength={600} value={text} onChange={(e) => setText(e.target.value)} />
       {go.error && <Alert>{(go.error as Error).message}</Alert>}
-      <div className="flex flex-wrap items-center gap-3">
-        <Button variant="secondary" onClick={() => go.mutate(false)} disabled={!connected || go.isPending || !text.trim()}>
-          <Volume2 size={15} /> {go.isPending && go.variables === false ? "Speaking… (first time can take a minute)" : "Hear the voice"}
+      <div className="flex flex-wrap items-center gap-2">
+        {ready.map((e) => (
+          <Button key={e.id} variant="secondary" onClick={() => go.mutate(e.id)} disabled={go.isPending || !text.trim()}>
+            <Volume2 size={15} /> {go.isPending && go.variables === e.id ? "Speaking…" : `Hear: ${label(e.id)}`}
+          </Button>
+        ))}
+        <Button variant="secondary" onClick={() => go.mutate("video")} disabled={go.isPending || !text.trim() || !engines.find((e) => e.id === v.engine)?.available}>
+          <Volume2 size={15} /> {go.isPending && go.variables === "video" ? "Making the video sound…" : "Hear it as in a video"}
         </Button>
-        <Button variant="secondary" onClick={() => go.mutate(true)} disabled={!connected || go.isPending || !text.trim()}>
-          <Volume2 size={15} /> {go.isPending && go.variables === true ? "Making the video sound…" : "Hear it as in a video"}
-        </Button>
-        {!connected && <span className="text-xs text-muted">Connect the voice server first.</span>}
+        {ready.length === 0 && <span className="text-xs text-muted">Connect the voice server or add ElevenLabs first.</span>}
       </div>
-      {plain && <div className="flex items-center gap-2 text-xs text-muted"><span className="w-24">Voice only</span><audio src={plain} controls className="h-9" /></div>}
-      {video && <div className="flex items-center gap-2 text-xs text-muted"><span className="w-24">As in a video</span><audio src={video} controls autoPlay className="h-9" /></div>}
+      {go.isPending && <p className="text-xs text-muted">The first time with a model can take a minute or two.</p>}
+      {Object.entries(clips).map(([k, u]) => (
+        <div key={k} className="flex flex-wrap items-center gap-2 text-xs text-muted"><span className="w-56">{label(k)}</span><audio src={u} controls className="h-9" /></div>
+      ))}
     </div>
   );
 }

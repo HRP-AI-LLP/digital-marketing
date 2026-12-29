@@ -34,8 +34,11 @@ log = logging.getLogger(__name__)
 SCRIPT_VERSION = 1
 MIN_SPEECH_S = 30.0  # enough to make the voice
 GOOD_SPEECH_S = 120.0  # what we recommend: the whole script
-REFERENCE_S = 18.0  # length of the clip the voice is cloned from
-REFERENCE_SKIP_S = 6.0  # skip the start (the consent statement is often read more stiffly)
+REFERENCE_S = 18.0  # (old method) length of the clip the voice was cloned from
+REFERENCE_SKIP_S = 6.0  # (old method) skipped start
+REF_VERSION = 2  # 2: natural speech sent whole; the voice server picks per-language clips from it
+SOURCE_MAX_S = 150.0  # at most this much of her best recordings goes to the voice server
+QUIET_ROOM_DB = -50.0  # background this low: her recording is used as recorded (no noise cancellation)
 MAX_UPLOAD = 60 * 1024 * 1024
 SAMPLE_RATE = 24000
 
@@ -248,18 +251,35 @@ async def rebuild(prof: VoiceProfile) -> None:
     quality = best["analysis"].get("score", 0) if best else 0
     prof.analysis = {"speech_seconds": speech, "quality": quality, "recordings": len(samples), "tips": tips,
                      "script_version": SCRIPT_VERSION}
+    prof.analysis["ref_version"] = REF_VERSION
     old_ref = prof.reference_path
     if best and speech >= MIN_SPEECH_S:
+        # The voice server picks her clearest English and Hindi sentences from this (see voice-server/refs.py), so it
+        # gets her natural speech: the best recordings as she spoke them, pauses and dynamics kept, only an even level.
+        ranked = sorted(samples, key=lambda s: (-s["analysis"].get("score", 0), -float(s.get("speech_seconds") or 0)))
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "best.wav"
-            src.write_bytes(load(best["path"], "sample"))
+            parts, total = [], 0.0
+            for k, smp in enumerate(ranked):
+                if total >= SOURCE_MAX_S:
+                    break
+                quiet = (smp["analysis"].get("noise_db") or 0) <= QUIET_ROOM_DB
+                use_raw = bool(smp.get("raw_path")) and quiet  # a quiet room: as recorded sounds most like her
+                src = Path(tmp) / f"s{k}.wav"
+                src.write_bytes(load(smp["raw_path"] if use_raw else smp["path"], "sample"))
+                gain = -20.0 - float(smp["analysis"].get("mean_db") or -20.0)
+                part = Path(tmp) / f"p{k}.wav"
+                length = min(float(smp.get("seconds") or SOURCE_MAX_S), SOURCE_MAX_S - total)
+                await _to_wav(src, part, f"volume={max(-12.0, min(gain, 18.0)):.1f}dB,alimiter=limit=0.89",
+                              length=length, clean=("cleaned" not in smp and not use_raw))
+                parts.append(part)
+                total += length
             ref = Path(tmp) / "ref.wav"
-            start = REFERENCE_SKIP_S if float(best.get("seconds") or 0) > REFERENCE_SKIP_S + REFERENCE_S else 0
-            # trimmed of long pauses and evened out, so the clone gets a steady, clean sample of her voice
-            await _to_wav(src, ref, "silenceremove=start_periods=1:start_threshold=-40dB:stop_periods=-1:"
-                                    "stop_duration=0.6:stop_threshold=-40dB,loudnorm=I=-18:TP=-2:LRA=9",
-                          start=start, length=REFERENCE_S + 8,
-                          clean="cleaned" not in best)  # recordings saved before noise cancellation get it now
+            if len(parts) == 1:
+                ref = parts[0]
+            else:
+                lst = Path(tmp) / "list.txt"
+                lst.write_text("".join(f"file '{p_}'\n" for p_ in parts))
+                await _ffmpeg_text(["-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(ref)])
             data = ref.read_bytes()
         prof.reference_path = _store(prof.organization_id, data, "reference")
         prof.reference_hash = hashlib.sha256(data).hexdigest()
@@ -383,20 +403,68 @@ def _reachable(cfg: ProviderConfig) -> None:
         raise VoiceError(why)
 
 
-async def speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Path) -> None:
+ENGINES = {
+    "chatterbox": {"label": "Chatterbox (free, on your computer)", "where": "computer",
+                   "note": "English and Hindi. Open source (MIT), runs on your computer's GPU."},
+    "indicf5": {"label": "IndicF5 for Hindi (free, on your computer)", "where": "computer",
+                "note": "AI4Bharat's Indian-language model (MIT) speaks the Hindi sentences, usually closest to an "
+                        "Indian speaker; English sentences stay with Chatterbox. Needs the one-time IndicF5 set-up."},
+    "elevenlabs": {"label": "ElevenLabs (paid, cloud)", "where": "cloud",
+                   "note": "Instant voice cloning from her recordings, English and Hindi (Multilingual v2). Needs an "
+                           "ElevenLabs API key with a plan that allows voice cloning; charged per character."},
+}
+
+
+async def elevenlabs_cfg(session: AsyncSession) -> ProviderConfig | None:
+    return await session.scalar(select(ProviderConfig).where(ProviderConfig.provider == "elevenlabs",
+                                                             ProviderConfig.enabled.is_(True)))
+
+
+async def engine_config(session: AsyncSession, prof: VoiceProfile, engine: str | None = None) -> ProviderConfig | None:
+    """The connection a voice's model needs: ElevenLabs, or the voice server on your computer."""
+    return await (elevenlabs_cfg(session) if (engine or prof.engine) == "elevenlabs" else server(session))
+
+
+async def speak_with(session: AsyncSession, prof: VoiceProfile, text: str, out_wav: Path,
+                     engine: str | None = None) -> ProviderConfig:
+    """Text → WAV in the voice, with its model (or `engine`, to compare models). Returns the connection used."""
+    engine = engine or prof.engine or "chatterbox"
+    cfg = await engine_config(session, prof, engine)
+    if cfg is None:
+        raise VoiceError("Add your ElevenLabs API key in Settings → Integrations first." if engine == "elevenlabs"
+                         else "Connect the voice server first (Settings → Integrations → Your computer's helper).")
+    if engine == "elevenlabs":
+        await eleven_speak(cfg, prof, text, out_wav)
+    else:
+        await speak(cfg, prof, text, out_wav, engine=engine)
+    return cfg
+
+
+def _script_header(prof: VoiceProfile) -> str:
+    """What she read (minus the consent paragraph), so the helper can give the model the exact words of each clip."""
+    import base64
+    import json
+
+    lines = [s["text"] for s in script(prof.speaker_name, "the studio") if not s.get("consent")]
+    return base64.b64encode(json.dumps(lines, ensure_ascii=False).encode()).decode()
+
+
+async def speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Path, engine: str = "chatterbox") -> None:
     """Text → WAV in the custom voice, from the voice server. Uploads the reference clip the first time."""
     if not prof.reference_path:
         raise VoiceError(f"{prof.name} isn't ready: it needs more recordings.")
     _reachable(cfg)
     vid = voice_id(prof)
-    body = {"voice_id": vid, "text": text, "language": language_of(text)}
-    timeout = httpx.Timeout(60 + len(text) * 0.6, connect=15)
+    es = prof.engine_settings or {}
+    body = {"voice_id": vid, "text": text, "language": language_of(text), "engine": engine,
+            "exaggeration": float(es.get("exaggeration", 0.5)), "cfg_weight": float(es.get("cfg_weight", 0.5))}
+    timeout = httpx.Timeout(max(600.0, 60 + len(text) * 0.6), connect=15)  # first upload: clips are picked
     try:
         async with httpx.AsyncClient(timeout=timeout, headers=_headers(cfg)) as c:
             r = await c.post(f"{_base(cfg)}/tts", json=body)
             if r.status_code == 404:  # the server doesn't have this voice yet (or it changed): send the clip
                 up = await c.put(f"{_base(cfg)}/voices/{vid}", content=load(prof.reference_path, "reference"),
-                                 headers={"Content-Type": "audio/wav"})
+                                 headers={"Content-Type": "audio/wav", "X-Script": _script_header(prof)})
                 if up.status_code >= 400:
                     raise VoiceError(f"The voice server refused the voice sample: {up.status_code} {up.text[:200]}")
                 r = await c.post(f"{_base(cfg)}/tts", json=body)
@@ -413,10 +481,152 @@ async def speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Pat
     out_wav.write_bytes(r.content)
 
 
-async def health(cfg: ProviderConfig) -> dict:
+# ---------------------------------------------------------------------------------------------- ElevenLabs
+ELEVEN_MODEL = "eleven_multilingual_v2"
+
+
+def _eleven(cfg: ProviderConfig) -> tuple[str, dict]:
+    from app.services.llm import keys as _keys
+
+    key = _keys.secrets_of(cfg).get("api_key")
+    if not key:
+        raise VoiceError("Add your ElevenLabs API key in Settings → Integrations → ElevenLabs.")
+    return (cfg.base_url or "https://api.elevenlabs.io/v1").rstrip("/"), {"xi-api-key": key}
+
+
+def _eleven_error(r: httpx.Response, what: str) -> VoiceError:
+    try:
+        d = r.json().get("detail")
+        msg = d.get("message") if isinstance(d, dict) else str(d)
+    except ValueError:
+        msg = r.text[:200]
+    low = (msg or "").lower()
+    if r.status_code == 401:
+        return VoiceError("ElevenLabs refused the API key. Check it in Settings → Integrations → ElevenLabs.")
+    if "instant voice cloning" in low or "can_not_use_instant_voice_cloning" in low or "subscription" in low:
+        return VoiceError("Your ElevenLabs plan doesn't include voice cloning. Upgrade the plan (Starter or higher) "
+                          "or choose another voice model.")
+    if "quota" in low or r.status_code == 429:
+        return VoiceError(f"ElevenLabs: the plan's characters or rate limit are used up ({msg[:160]}).")
+    return VoiceError(f"ElevenLabs {what}: {r.status_code} {msg[:200]}")
+
+
+async def _eleven_save(prof: VoiceProfile, settings: dict) -> None:
+    """Saved at once in its own transaction, so a voice is never cloned twice (each uses a slot on the plan)."""
+    from app.core.db import SessionLocal, set_tenant
+
+    prof.engine_settings = settings
+    async with SessionLocal() as s:
+        set_tenant(s, prof.organization_id)
+        row = await s.get(VoiceProfile, prof.id)
+        if row is not None:
+            row.engine_settings = settings
+            await s.commit()
+
+
+async def eleven_voice(cfg: ProviderConfig, prof: VoiceProfile) -> str:
+    """The voice's ElevenLabs voice id, cloned from her best recordings the first time (and again when they change)."""
+    es = dict(prof.engine_settings or {})
+    if es.get("eleven_voice_id") and es.get("eleven_ref") == prof.reference_hash:
+        return es["eleven_voice_id"]
+    if not prof.reference_path:
+        raise VoiceError(f"{prof.name} isn't ready: it needs more recordings.")
+    base, h = _eleven(cfg)
+    files = []
+    ranked = sorted(prof.samples or [], key=lambda s: (-s["analysis"].get("score", 0), -float(s.get("speech_seconds") or 0)))
+    with tempfile.TemporaryDirectory() as tmp:
+        for k, smp in enumerate(ranked[:4]):
+            quiet = (smp["analysis"].get("noise_db") or 0) <= QUIET_ROOM_DB
+            src = Path(tmp) / f"s{k}.wav"
+            src.write_bytes(load(smp["raw_path"] if smp.get("raw_path") and quiet else smp["path"], "sample"))
+            mp3 = Path(tmp) / f"s{k}.mp3"
+            await _ffmpeg_text(["-y", "-i", str(src), "-t", "180", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k", str(mp3)])
+            files.append(("files", (f"{prof.speaker_name}-{k + 1}.mp3", mp3.read_bytes(), "audio/mpeg")))
+    data = {"name": f"{prof.name} (HRP studio)"[:100], "remove_background_noise": "false",
+            "description": f"{prof.speaker_name}'s voice, cloned with her recorded consent."}
+    async with httpx.AsyncClient(timeout=180) as c:
+        r = await c.post(f"{base}/voices/add", headers=h, data=data, files=files)
+        if r.status_code >= 400:
+            raise _eleven_error(r, "voice cloning")
+        new_id = r.json().get("voice_id")
+        if not new_id:
+            raise VoiceError("ElevenLabs didn't return a voice id.")
+        if es.get("eleven_voice_id"):  # the recordings changed: the old clone goes
+            try:
+                await c.delete(f"{base}/voices/{es['eleven_voice_id']}", headers=h)
+            except httpx.HTTPError:
+                pass
+    es.update(eleven_voice_id=new_id, eleven_ref=prof.reference_hash)
+    await _eleven_save(prof, es)
+    return new_id
+
+
+async def eleven_speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Path) -> None:
+    """Spoken group by group of sentences, each with the delivery its mood needs (livelier for excitement, steadier
+    for a warning), with the neighbouring text passed along so the flow stays natural."""
+    from app.services import voice_mood
+
+    base, h = _eleven(cfg)
+    vid = await eleven_voice(cfg, prof)
+    es = prof.engine_settings or {}
+    parts = voice_mood.groups(text) or [("normal", text)]
+    pieces: list[Path] = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60 + len(text) * 0.2, connect=15)) as c:
+            for k, (m, chunk) in enumerate(parts):
+                stab, style = voice_mood.ELEVEN.get(m, (None, None))
+                body = {"text": chunk, "model_id": es.get("eleven_model") or ELEVEN_MODEL,
+                        "voice_settings": {"stability": float(stab if stab is not None else es.get("stability", 0.45)),
+                                           "similarity_boost": float(es.get("similarity", 0.9)),
+                                           "style": float(style if style is not None else es.get("style", 0.0)),
+                                           "use_speaker_boost": True}}
+                if k:
+                    body["previous_text"] = parts[k - 1][1][-300:]
+                if k + 1 < len(parts):
+                    body["next_text"] = parts[k + 1][1][:300]
+                r = await c.post(f"{base}/text-to-speech/{vid}", params={"output_format": "mp3_44100_128"}, json=body,
+                                 headers=h)
+                if r.status_code == 404:  # the clone was deleted on ElevenLabs: make it again once
+                    await _eleven_save(prof, {k_: v for k_, v in es.items() if k_ not in ("eleven_voice_id", "eleven_ref")})
+                    return await eleven_speak(cfg, prof, text, out_wav)
+                if r.status_code >= 400:
+                    raise _eleven_error(r, "voice-over")
+                mp3 = out_wav.with_suffix(f".el{k}.mp3")
+                mp3.write_bytes(r.content)
+                pieces.append(mp3)
+    except httpx.HTTPError as e:
+        raise VoiceError(f"ElevenLabs can't be reached right now ({type(e).__name__}).") from e
+    try:
+        if len(pieces) == 1:
+            await _ffmpeg_text(["-y", "-i", str(pieces[0]), "-ac", "1", "-ar", str(SAMPLE_RATE), "-sample_fmt", "s16",
+                                str(out_wav)])
+        else:
+            lst = out_wav.with_suffix(".list.txt")
+            lst.write_text("".join(f"file '{p}'\n" for p in pieces))
+            await _ffmpeg_text(["-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-ac", "1", "-ar", str(SAMPLE_RATE),
+                                "-sample_fmt", "s16", str(out_wav)])
+            lst.unlink(missing_ok=True)
+    finally:
+        for p in pieces:
+            p.unlink(missing_ok=True)
+
+
+async def eleven_delete(cfg: ProviderConfig | None, prof: VoiceProfile) -> None:
+    vid = (prof.engine_settings or {}).get("eleven_voice_id")
+    if not vid or cfg is None:
+        return
+    try:
+        base, h = _eleven(cfg)
+        async with httpx.AsyncClient(timeout=30) as c:
+            await c.delete(f"{base}/voices/{vid}", headers=h)
+    except (VoiceError, httpx.HTTPError) as e:
+        log.info("couldn't delete the ElevenLabs voice: %s", e)
+
+
+async def health(cfg: ProviderConfig, timeout: float = 15) -> dict:
     _reachable(cfg)
     try:
-        async with httpx.AsyncClient(timeout=15, headers=_headers(cfg)) as c:
+        async with httpx.AsyncClient(timeout=timeout, headers=_headers(cfg)) as c:
             r = await c.get(f"{_base(cfg)}/health")
     except httpx.HTTPError as e:
         raise VoiceOffline(f"The voice server at {_base(cfg)} can't be reached ({type(e).__name__}).") from e
@@ -431,7 +641,8 @@ async def health(cfg: ProviderConfig) -> dict:
 def public(prof: VoiceProfile) -> dict:
     return {
         "id": str(prof.id), "name": prof.name, "speaker_name": prof.speaker_name, "status": prof.status,
-        "is_default": prof.is_default, "when_offline": prof.when_offline,
+        "is_default": prof.is_default, "when_offline": prof.when_offline, "engine": prof.engine or "chatterbox",
+        "engine_settings": {k: v for k, v in (prof.engine_settings or {}).items() if k not in ("eleven_ref",)},
         "consent_at": prof.consent_at.isoformat() if prof.consent_at else None,
         "samples": [{**{k: s.get(k) for k in ("id", "name", "seconds", "speech_seconds", "analysis", "added_at")},
                      "has_before": bool(s.get("raw_path")), "cleaned": bool(s.get("cleaned"))}

@@ -55,7 +55,7 @@ class TtsResult:
 
 async def _tts_configs(session: AsyncSession) -> list[ProviderConfig]:
     q = (select(ProviderConfig).where(ProviderConfig.kind == "tts", ProviderConfig.enabled.is_(True),
-                                      ProviderConfig.provider != "voice_clone")  # used through _custom_voice
+                                      ProviderConfig.provider.notin_(("voice_clone", "elevenlabs")))  # custom voices
          .order_by(ProviderConfig.created_at))
     return list((await session.scalars(q)).all())
 
@@ -254,7 +254,7 @@ async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice:
     if voice == "standard" or custom == "standard":  # explicitly the standard voices
         return None
     prof = custom if custom is not None and not isinstance(custom, str) else await voice_clone.default_profile(session)
-    cfg = await voice_clone.server(session) if prof else None
+    cfg = await voice_clone.engine_config(session, prof) if prof else None
     if prof is None or cfg is None:
         return None
     from app.core.db import release
@@ -263,7 +263,7 @@ async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice:
     t0 = time.perf_counter()
     wav = out_path.with_suffix(".custom.wav")
     try:
-        await voice_clone.speak(cfg, prof, text, wav)
+        await voice_clone.speak_with(session, prof, text, wav)
         await run_ffmpeg(["-i", str(wav), "-c:a", "libmp3lame", "-q:a", "2", str(out_path)])
         info = await probe(out_path)
         duration = float(info.get("duration") or 0) or len(text) / 14
@@ -284,7 +284,8 @@ async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice:
         wav.unlink(missing_ok=True)
     await _usage(session, cfg, "voice_clone", prof.name, ok=True, units=int(round(duration)),
                  latency=int((time.perf_counter() - t0) * 1000))
-    return TtsResult(out_path, duration, "voice_clone", prof.name, _estimate_words(text, duration))
+    provider = "elevenlabs" if prof.engine == "elevenlabs" else "voice_clone"
+    return TtsResult(out_path, duration, provider, prof.name, _estimate_words(text, duration))
 
 
 async def _usage(session, cfg: ProviderConfig | None, provider: str, voice: str, *, ok: bool, units: int = 0,
@@ -393,6 +394,23 @@ async def _test_voice_clone(cfg: ProviderConfig) -> str:
     return (f"Connected to the voice server: {h.get('model', 'unknown model')} on {h.get('device', 'unknown device')}. "
             f"It has {len(voices)} voice{'s' if len(voices) != 1 else ''} loaded. Make the voice in Settings → Voice."
             + code)
+
+
+@tester("elevenlabs")
+async def _test_elevenlabs(cfg: ProviderConfig) -> str:
+    from app.services import voice_clone
+
+    base, h = voice_clone._eleven(cfg)
+    async with http_client(20) as http:
+        r = await http.get(f"{base}/user/subscription", headers=h)
+    if r.status_code >= 400:
+        raise TtsError(str(voice_clone._eleven_error(r, "check")))
+    d = r.json()
+    used, limit = d.get("character_count") or 0, d.get("character_limit") or 0
+    clone = d.get("can_use_instant_voice_cloning")
+    return (f"Connected: {str(d.get('tier') or 'plan').title()} plan, {used:,} of {limit:,} characters used this month. "
+            + ("Voice cloning is included: choose ElevenLabs as the voice model in Settings → Voice."
+               if clone else "This plan doesn't include voice cloning (Starter or higher does)."))
 
 
 @tester("kokoro_tts")
