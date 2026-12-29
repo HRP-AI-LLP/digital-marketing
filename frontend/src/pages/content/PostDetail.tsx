@@ -148,6 +148,8 @@ export default function PostDetail() {
       if (d.text !== base.text) json.text = d.text;
       if (d.title !== base.title) json.title = d.title;
       if (d.tags !== base.tags) json.hashtags = parseTags(d.tags);
+      const live = p?.status === "published";  // a published YouTube video: only these three go to YouTube
+      if (live) return api<Post>(`/content/posts/${id}`, { method: "PATCH", json });
       if (d.link_url !== base.link_url) json.link_url = d.link_url;
       if (d.first_comment !== base.first_comment) json.first_comment = d.first_comment;
       if (d.when !== base.when) json.scheduled_at = fromLocalInput(d.when);
@@ -179,6 +181,8 @@ export default function PostDetail() {
   const writing = p.status === "planned" || p.status === "generating";
   const locked = writing || p.status === "published" || p.status === "publishing";
   const canEdit = can("content.create") && !locked;
+  // a published YouTube video: title, description and hashtags can still be changed (they're sent to YouTube)
+  const liveEdit = can("content.create") && p.status === "published" && p.platform === "youtube" && !!p.external_id;
   const mediaLocked = ["scheduled", "approved"].includes(p.status);
   const tags = parseTags(d.tags);
   const count = caption(d.text, tags).length;
@@ -269,13 +273,14 @@ export default function PostDetail() {
 
       <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
         <div className="space-y-5">
-          <Section title="Post" action={canEdit && (
+          <Section title="Post" action={(canEdit || liveEdit) && (
             <div className="flex items-center gap-2">
               {dirty && <Button variant="ghost" onClick={() => setD(toDraft(p, tz))}>Discard</Button>}
-              <Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>{save.isPending ? "Saving…" : "Save changes"}</Button>
+              <Button onClick={() => save.mutate()} disabled={!dirty || save.isPending}>{save.isPending ? "Saving…" : liveEdit ? "Save to YouTube" : "Save changes"}</Button>
             </div>
           )}>
-            <fieldset disabled={!canEdit} className="space-y-4">
+            <fieldset disabled={!canEdit && !liveEdit} className="space-y-4">
+              {liveEdit && <p className="text-xs text-muted">This video is live on YouTube. Changes to the title, description and hashtags are sent to YouTube when you save.</p>}
               {p.title_chars > 0 && (
                 <Field label="Title">
                   <Input value={d.title} onChange={(e) => setD({ ...d, title: e.target.value })} />
@@ -293,16 +298,16 @@ export default function PostDetail() {
                 <Input value={d.tags} onChange={(e) => setD({ ...d, tags: e.target.value })} placeholder="#HRTech #AI" />
               </Field>
               <div className="grid gap-4 md:grid-cols-2">
-                <Field label="Link"><Input type="url" value={d.link_url} onChange={(e) => setD({ ...d, link_url: e.target.value })} placeholder="https://" /></Field>
+                <Field label="Link"><Input type="url" disabled={liveEdit} value={d.link_url} onChange={(e) => setD({ ...d, link_url: e.target.value })} placeholder="https://" /></Field>
                 <div>
                   <Field label={`Scheduled time (${tzLabel(tz)})`}>
-                    <Input type="datetime-local" value={d.when} onChange={(e) => setD({ ...d, when: e.target.value })} />
+                    <Input type="datetime-local" disabled={liveEdit} value={d.when} onChange={(e) => setD({ ...d, when: e.target.value })} />
                   </Field>
                   {canEdit && <BestTimeSuggest accountId={p.social_account_id} onPick={(v) => setD({ ...d, when: v })} />}
                 </div>
               </div>
               <Field label="First comment (optional)" hint="Posted as the first comment where the platform allows it.">
-                <Textarea rows={2} value={d.first_comment} onChange={(e) => setD({ ...d, first_comment: e.target.value })} />
+                <Textarea rows={2} disabled={liveEdit} value={d.first_comment} onChange={(e) => setD({ ...d, first_comment: e.target.value })} />
               </Field>
             </fieldset>
             {(p.media.length > 0 || canEdit) && (

@@ -1111,6 +1111,8 @@ async def compose(body: ComposeIn, ctx: Context = Depends(require("content.creat
 @router.patch("/posts/{pid}")
 async def update_post(pid: uuid.UUID, body: PostPatch, ctx: Context = Depends(require("content.create"))):
     p = await _post(ctx, pid)
+    if p.status == "published" and p.platform == "youtube" and p.external_id:
+        return await _update_published_youtube(ctx, p, body)
     if p.status in ("published", "publishing"):
         raise _bad("Published posts can't be edited here. Edit it on the platform instead.", 409)
     if p.status in ("planned", "generating"):
@@ -1176,6 +1178,36 @@ async def update_post(pid: uuid.UUID, body: PostPatch, ctx: Context = Depends(re
     svc.add_activity(ctx.session, p, "edited", "Changed " + ", ".join(changed), user=ctx.user)
     audit.record(ctx.session, action="post.edited", organization_id=ctx.org_id, actor=ctx.user, entity_type="post",
                  entity_id=p.id, summary="Edited a post: " + ", ".join(changed), ip=ctx.ip)
+    await ctx.session.commit()
+    return await _out_one(ctx, p)
+
+
+async def _update_published_youtube(ctx: Context, p: Post, body: PostPatch):
+    """A published YouTube video: its title, description and tags can still change, and go straight to YouTube."""
+    from app.services.social import google
+    from app.services.social.common import PublishError
+
+    data = body.model_dump(exclude_unset=True)
+    other = [k for k in data if k not in ("text", "title", "hashtags")]
+    if other:
+        raise _bad("For a published YouTube video only the title, description and hashtags can be changed.", 409)
+    before = (p.text, p.title, list(p.hashtags or []))
+    if "text" in data:
+        p.text = (data["text"] or "").strip()
+    if "title" in data:
+        p.title = (data["title"] or "").strip() or None
+    if data.get("hashtags") is not None:
+        p.hashtags = _clean_tags(data["hashtags"])
+    if (p.text, p.title, list(p.hashtags or [])) == before:
+        return await _out_one(ctx, p)
+    try:
+        await google.update_youtube_details(ctx.session, p)
+    except PublishError as e:
+        await ctx.session.rollback()
+        raise _bad(str(e), 502 if getattr(e, "retryable", False) else 400) from None
+    svc.add_activity(ctx.session, p, "edited", "Updated the title / description on YouTube", user=ctx.user)
+    audit.record(ctx.session, action="post.edited", organization_id=ctx.org_id, actor=ctx.user, entity_type="post",
+                 entity_id=p.id, summary="Updated a published YouTube video's details", ip=ctx.ip)
     await ctx.session.commit()
     return await _out_one(ctx, p)
 

@@ -7,7 +7,7 @@ worker's polling loop (see app/modules/notifications.py).
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from email.message import EmailMessage
 from html import escape
 from zoneinfo import ZoneInfo
@@ -131,6 +131,8 @@ async def notify_users(
                 await send_email(smtp, p.target, title, body or "", link)
             elif ch == "telegram" and tg:
                 await send_telegram(tg, p.target, title, body or "", link, actions)
+        except SMTPSendError as e:
+            log.warning("email notification to a user failed: %s", e)
         except Exception:  # noqa: BLE001
             log.exception("notification via %s failed", ch)
 
@@ -204,10 +206,61 @@ HRP AI Digital Marketing Studio</div>
         msg.add_attachment(data, maintype=maintype, subtype=subtype or "octet-stream", filename=name)
     port = int(sec.get("port") or 587)
     mode = smtp_security(sec)
-    await aiosmtplib.send(
-        msg, hostname=(sec.get("host") or "").strip(), port=port, username=sec.get("username") or None,
-        password=sec.get("password") or None, start_tls=mode == "starttls", use_tls=mode == "ssl", timeout=30,
-    )
+    host = (sec.get("host") or "").strip()
+    try:
+        await aiosmtplib.send(
+            msg, hostname=host, port=port, username=sec.get("username") or None,
+            password=sec.get("password") or None, start_tls=mode == "starttls", use_tls=mode == "ssl", timeout=30,
+        )
+    except Exception as e:
+        reason = explain_smtp_error(e, host, port, mode)
+        log.warning("email via %s:%s (%s) failed: %s", host, port, mode, reason)
+        await _record_sender(cfg, False, f"The last email failed: {reason}")
+        raise SMTPSendError(reason) from e
+    if cfg.last_test_ok is False and (cfg.last_test_message or "").startswith("The last email failed"):
+        await _record_sender(cfg, True, "Emails are going out again.")
+
+
+class SMTPSendError(Exception):
+    """An email couldn't be sent; the message says why in plain words (also shown in Settings → Integrations)."""
+
+
+def explain_smtp_error(e: Exception, host: str, port: int, mode: str) -> str:
+    """Turn an SMTP failure into what to do about it."""
+    raw = str(e) or type(e).__name__
+    low = raw.lower()
+    if isinstance(e, aiosmtplib.SMTPServerDisconnected) or "eof" in low or "unexpectedly closed" in low:
+        return ("the mail server hung up while signing in. With GoDaddy this usually means the mailbox password is "
+                "wrong or SMTP sign-in is off for the mailbox: re-type it in Settings → Integrations → Email.")
+    if isinstance(e, aiosmtplib.SMTPAuthenticationError) or "535" in raw or "authentication" in low:
+        return ("the mail server refused the username or password. Check them in Settings → Integrations → Email "
+                "(for GoDaddy / Microsoft 365, SMTP sign-in must be allowed for the mailbox).")
+    if isinstance(e, (aiosmtplib.SMTPConnectTimeoutError, TimeoutError)) or "timed out" in low or "timeout" in low:
+        return (f"couldn't reach {host}:{port} in time. Check the host and port (465 = SSL, 587 = STARTTLS); some "
+                "providers block cloud servers, so try the other port.")
+    if "wrong version number" in low or "ssl" in low and "record" in low:
+        return f"the port and security don't match ({port} with {mode}). Use 465 with SSL, or 587 with STARTTLS."
+    if "relay" in low or "550" in raw or "553" in raw or "554" in raw:
+        return ("the mail server refused to send for this address (" + raw[:160] + "). The From address usually has "
+                "to be the mailbox you sign in with.")
+    if "connect" in low or "refused" in low or "name or service" in low or "getaddrinfo" in low:
+        return f"couldn't connect to {host}:{port} ({raw[:120]}). Check the host name and port."
+    return raw[:240]
+
+
+async def _record_sender(cfg: ProviderConfig, ok: bool, message: str) -> None:
+    """Show the outcome of real sends on the sender's card in Settings → Integrations (best effort)."""
+    try:
+        async with SessionLocal() as s:
+            set_tenant(s, cfg.organization_id)
+            row = await s.get(ProviderConfig, cfg.id)
+            if row is None:
+                return
+            row.last_test_ok, row.last_test_at, row.last_test_message = ok, datetime.now(UTC), message[:1000]
+            await s.commit()
+        cfg.last_test_ok, cfg.last_test_message = ok, message[:1000]
+    except Exception as e:  # noqa: BLE001
+        log.debug("couldn't record the email result: %s", e)
 
 
 async def telegram_api(cfg: ProviderConfig, method: str, payload: dict) -> dict:

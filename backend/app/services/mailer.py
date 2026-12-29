@@ -30,6 +30,8 @@ class MailError(ValueError):
 def explain(e: Exception) -> str:
     """Turn SMTP errors into something actionable."""
     text = str(e) or type(e).__name__
+    if type(e).__name__ == "SMTPSendError":  # already explained by notify.send_email
+        return text[:1].upper() + text[1:]
     if "EOF" in text or type(e).__name__ == "SMTPServerDisconnected":
         return ("The mail server hung up while signing in. With GoDaddy this means the mailbox password is wrong: "
                 "re-type it in Settings → Integrations → Email (SMTP) → Edit.")

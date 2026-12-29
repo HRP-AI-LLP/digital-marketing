@@ -254,6 +254,39 @@ async def _publish_youtube(session, post: Post, account: SocialAccount, media: l
     return vid, (f"https://www.youtube.com/watch?v={vid}" if long_form else f"https://www.youtube.com/shorts/{vid}")
 
 
+async def update_youtube_details(session, post: Post) -> None:
+    """Push an edited title, description and tags to an already published YouTube video (videos.update).
+    Needs the youtube.force-ssl permission (turned on with "Reply to comments" when connecting Google)."""
+    if not post.external_id:
+        raise PublishError("This video has no YouTube id, so it can't be updated.")
+    tok = await _token(session)
+    pm = post.meta or {}
+    long_form = pm.get("course_format") == "lesson"
+    title = (post.title or post.topic or (post.text or "").split("\n")[0] or "Short").strip()
+    if not long_form and post.post_type in ("video", "animation") and "#shorts" not in title.lower():
+        title = title[: 100 - len(" #Shorts")].rstrip() + " #Shorts"
+    async with net.client() as c:
+        cur = ok_json(await c.get(f"{YOUTUBE_API}/videos", params={"part": "snippet", "id": post.external_id},
+                                  headers=_bearer(tok)), "YouTube video")
+        items = cur.get("items") or []
+        if not items:
+            raise PublishError("YouTube can't find this video any more (deleted or private to another channel).")
+        snippet = dict(items[0].get("snippet") or {})
+        snippet.update({"title": title.replace("<", "").replace(">", "")[:100],
+                        "description": common.compose_text(post, link=True).replace("<", "").replace(">", "")[:5000],
+                        "tags": [str(h).lstrip("#") for h in (post.hashtags or [])][:15]})
+        snippet = {k: snippet[k] for k in ("title", "description", "tags", "categoryId", "defaultLanguage",
+                                            "defaultAudioLanguage") if snippet.get(k)}
+        snippet.setdefault("categoryId", "27" if pm.get("course_id") else "22")
+        r = await c.put(f"{YOUTUBE_API}/videos", params={"part": "snippet"},
+                        json={"id": post.external_id, "snippet": snippet}, headers=_bearer(tok))
+        if r.status_code == 403 and "insufficient" in r.text.lower():
+            raise PublishError("Updating a published video needs one more YouTube permission. In Settings → Social "
+                               "accounts, reconnect Google with “Reply to YouTube comments” turned on, then save again.",
+                               reconnect=True)
+        common.raise_for(r, "YouTube update")
+
+
 # ------------------------------------------------------------------ dispatch
 async def publish(session, post: Post, account: SocialAccount, media: list[MediaAsset]) -> tuple[str | None, str | None]:
     if account.platform == "gbp":
