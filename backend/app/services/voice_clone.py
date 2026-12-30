@@ -36,8 +36,8 @@ MIN_SPEECH_S = 30.0  # enough to make the voice
 GOOD_SPEECH_S = 120.0  # what we recommend: the whole script
 REFERENCE_S = 18.0  # (old method) length of the clip the voice was cloned from
 REFERENCE_SKIP_S = 6.0  # (old method) skipped start
-REF_VERSION = 2  # 2: natural speech sent whole; the voice server picks per-language clips from it
-SOURCE_MAX_S = 150.0  # at most this much of her best recordings goes to the voice server
+REF_VERSION = 3  # 3: all her recordings sent (up to 5 min) so both her English and Hindi reach the voice server
+SOURCE_MAX_S = 300.0  # at most this much of her recordings goes to the voice server (English and Hindi)
 QUIET_ROOM_DB = -50.0  # background this low: her recording is used as recorded (no noise cancellation)
 MAX_UPLOAD = 60 * 1024 * 1024
 SAMPLE_RATE = 24000
@@ -427,8 +427,14 @@ async def engine_config(session: AsyncSession, prof: VoiceProfile, engine: str |
 
 async def speak_with(session: AsyncSession, prof: VoiceProfile, text: str, out_wav: Path,
                      engine: str | None = None) -> ProviderConfig:
-    """Text → WAV in the voice, with its model (or `engine`, to compare models). Returns the connection used."""
+    """Text → WAV in the voice, with its model (or `engine`, to compare models). Returns the connection used.
+    A voice whose model was never chosen on its page follows Task routing → Voice-over (its first custom-voice step)."""
+    eleven_model = None
+    if engine is None and not (prof.engine_settings or {}).get("engine_chosen"):
+        engine, eleven_model = await route_engine(session)
     engine = engine or prof.engine or "chatterbox"
+    if eleven_model and engine == "elevenlabs":
+        prof.engine_settings = {**(prof.engine_settings or {}), "eleven_model": eleven_model}
     cfg = await engine_config(session, prof, engine)
     if cfg is None:
         raise VoiceError("Add your ElevenLabs API key in Settings → Integrations first." if engine == "elevenlabs"
@@ -438,6 +444,26 @@ async def speak_with(session: AsyncSession, prof: VoiceProfile, text: str, out_w
     else:
         await speak(cfg, prof, text, out_wav, engine=engine)
     return cfg
+
+
+async def route_engine(session: AsyncSession) -> tuple[str | None, str | None]:
+    """The voice model Task routing → Voice-over names: (engine, ElevenLabs model) from its first custom-voice step."""
+    from app.models import TaskRoute
+
+    route = await session.scalar(select(TaskRoute).where(TaskRoute.task == "tts"))
+    for st in (route.chain if route else []) or []:
+        try:
+            cfg = await session.get(ProviderConfig, uuid.UUID(str(st.get("provider_id"))))
+        except (ValueError, TypeError):
+            continue
+        if cfg is None or not cfg.enabled:
+            continue
+        model = str(st.get("model") or "").strip()
+        if cfg.provider == "voice_clone":
+            return (model if model in ("chatterbox", "indicf5") else None), None
+        if cfg.provider == "elevenlabs":
+            return "elevenlabs", (model or None)
+    return None, None
 
 
 def _script_header(prof: VoiceProfile) -> str:
@@ -479,6 +505,24 @@ async def speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Pat
     if not r.content or r.content[:4] != b"RIFF":
         raise VoiceError("The voice server didn't return audio. Is the address right?")
     out_wav.write_bytes(r.content)
+
+
+async def make_preview(session: AsyncSession, prof: VoiceProfile, text: str, as_video: bool = False,
+                       engine: str | None = None) -> tuple[bytes, str]:
+    """A line in the voice: (audio bytes, media type). as_video: processed the way a video plays it."""
+    from app.services.tts import speakable
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "preview.wav"
+        await speak_with(session, prof, speakable(text) if as_video else text, out, engine=engine)
+        if not as_video:
+            return out.read_bytes(), "audio/wav"
+        from app.services.media import music_files
+
+        files = music_files()
+        m4a = Path(tmp) / "in-video.m4a"
+        await as_in_video(out, m4a, files[0] if files else None)
+        return m4a.read_bytes(), "audio/mp4"
 
 
 # ---------------------------------------------------------------------------------------------- ElevenLabs

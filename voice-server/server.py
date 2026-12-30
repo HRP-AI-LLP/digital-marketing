@@ -103,7 +103,8 @@ def ref_dir(voice_id: str) -> Path:
 def ensure_refs(voice_id: str, script: list[str] | None = None) -> Path:
     """The per-language clips for a voice, made from its recordings the first time."""
     d = ref_dir(voice_id)
-    if not (d / "refs.json").exists():
+    info = d / "refs.json"
+    if not info.exists() or json.loads(info.read_text(encoding="utf-8")).get("version") != refs.VERSION:
         refs.build(_vpath(voice_id), d, script)
     return d
 

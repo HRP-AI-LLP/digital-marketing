@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 
@@ -157,6 +158,8 @@ async def update_voice(vid: uuid.UUID, body: VoiceUpdate, ctx: Context = Depends
     prof = await _get(ctx, vid)
     if body.name:
         prof.name = body.name.strip()
+    if body.engine:
+        prof.engine_settings = {**(prof.engine_settings or {}), "engine_chosen": True}
     if body.engine and body.engine != prof.engine:
         prof.engine = body.engine
         audit.record(ctx.session, action="voice.engine", organization_id=ctx.org_id, actor=ctx.user, entity_type="voice",
@@ -190,29 +193,50 @@ class PreviewIn(BaseModel):
     text: str = Field(min_length=1, max_length=600)
     as_video: bool = False  # mixed and encoded the way a video plays it (soft music under the voice)
     engine: Literal["chatterbox", "indicf5", "elevenlabs"] | None = None  # compare models; default: the voice's
+    background: bool = False  # make it as a background task and return {"job_id"}
 
 
 @router.post("/{vid}/preview")
 async def preview(vid: uuid.UUID, body: PreviewIn, ctx: Context = Depends(require("integration.manage"))):
-    """Hear the voice say a line (straight from the voice server)."""
+    """Hear the voice say a line. background=true (what the page uses): made as a background task, because the
+    first line after a change can take minutes (the computer picks her clips and loads the model) and the web's
+    proxy cuts requests off after 100 seconds; then poll GET /voices/previews/{job_id}."""
     prof = await _get(ctx, vid)
-    from app.services.tts import speakable
+    if body.background:
+        from app.services.jobs import enqueue
 
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "preview.wav"
-        try:
-            await voice_clone.speak_with(ctx.session, prof, speakable(body.text) if body.as_video else body.text, out,
-                                         engine=body.engine)
-        except voice_clone.VoiceError as e:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
-        if body.as_video:
-            from app.services.media import music_files
+        job = await enqueue(ctx.session, "voice.preview", ctx.org_id,
+                            {"voice_id": str(prof.id), "text": body.text, "as_video": body.as_video,
+                             "engine": body.engine}, max_attempts=1, created_by=ctx.user.id)
+        await ctx.session.commit()
+        return {"job_id": str(job.id)}
+    try:
+        data, media_type = await voice_clone.make_preview(ctx.session, prof, body.text, body.as_video, body.engine)
+    except voice_clone.VoiceError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
+    return Response(data, media_type=media_type, headers={"Cache-Control": "no-store"})
 
-            files = music_files()
-            m4a = Path(tmp) / "in-video.m4a"
-            await voice_clone.as_in_video(out, m4a, files[0] if files else None)
-            return Response(m4a.read_bytes(), media_type="audio/mp4", headers={"Cache-Control": "no-store"})
-        return Response(out.read_bytes(), media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+@router.get("/previews/{job_id}")
+async def preview_result(job_id: uuid.UUID, ctx: Context = Depends(require("integration.manage"))):
+    """202 with the progress while it's being made; the audio once it's ready (then the stored copy is deleted)."""
+    from app.core import storage
+    from app.models import Job
+
+    job = await ctx.session.get(Job, job_id)
+    if job is None or job.organization_id != ctx.org_id or job.kind != "voice.preview":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Preview not found.")
+    if job.status in ("queued", "running"):
+        return JSONResponse({"status": job.status, "progress": job.progress}, status_code=202)
+    if job.status != "done" or not (job.result or {}).get("path"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, job.error or "The preview couldn't be made.")
+    rel = job.result["path"]
+    try:
+        data = voice_clone.load(rel, "preview")
+    except FileNotFoundError:
+        raise HTTPException(status.HTTP_410_GONE, "This preview was already played. Make it again.") from None
+    storage.delete(rel)
+    return Response(data, media_type=job.result.get("media_type") or "audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/{vid}")

@@ -173,3 +173,37 @@ async def test_elevenlabs_speaks_each_mood_its_own_way(client, tmp_path, monkeyp
         assert res.provider == "elevenlabs" and res.duration > 5  # three pieces joined
     assert [round(x["voice_settings"]["stability"], 2) for x in sent] == [0.45, 0.3, 0.6]
     assert sent[1]["previous_text"].startswith("Let me") and sent[1]["next_text"].startswith("Careful")
+
+
+async def test_preview_in_the_background(client, tmp_path, monkeypatch):
+    import app.modules.voices  # noqa: F401
+    from app.services.jobs import run_inline
+
+    o = await new_org(client)
+    vid = await _ready_voice(o["id"], tmp_path)
+
+    def handler(req):
+        if req.method == "PUT":
+            return httpx.Response(200, json={"saved": True})
+        return httpx.Response(200, content=_tone(tmp_path / "p.wav"))
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(voice_clone.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    r = await client.post(f"/voices/{vid}/preview", headers=o["h"], json={"text": "Hello!", "background": True})
+    jid = r.json()["job_id"]
+    r = await client.get(f"/voices/previews/{jid}", headers=o["h"])
+    assert r.status_code == 202 and r.json()["status"] == "queued"
+    result = await run_inline("voice.preview", o["id"], {"voice_id": str(vid), "text": "Hello!", "as_video": False,
+                                                         "engine": None})
+    async with SessionLocal() as s:
+        from app.models import Job
+
+        set_tenant(s, o["id"])
+        job = await s.get(Job, uuid.UUID(jid))
+        job.status, job.result = "done", result
+        await s.commit()
+    r = await client.get(f"/voices/previews/{jid}", headers=o["h"])
+    assert r.status_code == 200 and r.content[:4] == b"RIFF"
+    assert (await client.get(f"/voices/previews/{jid}", headers=o["h"])).status_code == 410  # played once, then deleted
+    other = await new_org(client)
+    assert (await client.get(f"/voices/previews/{jid}", headers=other["h"])).status_code == 404

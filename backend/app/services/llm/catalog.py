@@ -238,6 +238,22 @@ CATALOG: list[ProviderSpec] = [
     # ---------------------------------------------------------------- video generation (optional, paid)
     P("replicate_video", "video", "Replicate (video models)", "replicate", "https://api.replicate.com/v1", free="Paid",
       examples=("minimax/video-01",)),
+    P("comfyui_video", "video", "ComfyUI video (local: Wan 2.1 / 2.2)", "comfyui", "http://127.0.0.1:8188", key=False,
+      local=True, free="Free, runs on your computer's GPU (a few minutes per clip)",
+      docs="https://docs.comfy.org/tutorials/video/wan/wan-video",
+      examples=("wan2.1_t2v_1.3B_fp16.safetensors", "wan2.2_ti2v_5B_fp16.safetensors"),
+      fields=(("workflow_json", "Workflow (optional: leave empty to use the built-in Wan workflow)", False),
+              ("access_client_id", "Cloudflare Access client ID (for a tunnel protected by Access)", False),
+              ("access_client_secret", "Cloudflare Access client secret", True)),
+      setup=("Uses the same ComfyUI as your images: put its https tunnel address (e.g. https://comfy.hrpai.in) and the "
+             "same Cloudflare Access client ID and secret here.",
+             "Download a Wan video model into ComfyUI (ComfyUI → Workflow → Browse templates → Video → Wan 2.1 "
+             "text to video downloads them), or by hand: wan2.1_t2v_1.3B_fp16.safetensors → models/diffusion_models, "
+             "umt5_xxl_fp8_e4m3fn_scaled.safetensors → models/text_encoders, wan_2.1_vae.safetensors → models/vae. "
+             "The 1.3B model fits an 8 GB GPU; Wan 2.2 TI2V 5B (with wan2.2_vae) looks better but is slower.",
+             "Press Test: it shows the model it found. Choose it in Task routing → AI video clips.",
+             "Clips are made only for videos with 'AI video clips' on, at most three per video, while your computer "
+             "and ComfyUI are on. Paste your own API-format workflow to use another model (put {{prompt}} in it).")),
 
     # ---------------------------------------------------------------- voice-over
     P("edge_tts", "tts", "Microsoft Edge voices", "edge_tts", key=False, free="Free",
@@ -249,6 +265,7 @@ CATALOG: list[ProviderSpec] = [
       docs="https://github.com/remsky/Kokoro-FastAPI", examples=("hexgrad/Kokoro-82M", "kokoro"),
       fields=(("api_key", "API key (DeepInfra key; leave empty for your own Kokoro-FastAPI server)", True),)),
     P("elevenlabs", "tts", "ElevenLabs (cloned voices, paid)", "elevenlabs", "https://api.elevenlabs.io/v1",
+      examples=("eleven_multilingual_v2", "eleven_v3", "eleven_turbo_v2_5", "eleven_flash_v2_5"),
       free="Paid: billed per character by ElevenLabs. Voice cloning needs the Starter plan or higher",
       docs="https://elevenlabs.io/app/settings/api-keys",
       setup=("Create an API key at elevenlabs.io → Settings → API keys (allow Text to Speech and Voices).",
@@ -256,6 +273,7 @@ CATALOG: list[ProviderSpec] = [
              "Then in Settings → Voice choose ElevenLabs as a voice's model. Her recordings are sent to ElevenLabs once "
              "to make the clone; it is deleted there when you delete the voice.")),
     P("voice_clone", "tts", "Your computer's helper: custom voice and live code runs", "voice_clone", "http://127.0.0.1:8765", key=False,
+      examples=("chatterbox", "indicf5"),
       local=True, free="Free: open-source Chatterbox Multilingual (MIT licence, English and Hindi) on your computer's GPU",
       docs="https://huggingface.co/ResembleAI/chatterbox",
       fields=(("access_client_id", "Cloudflare Access client ID (for a tunnel protected by Access)", False),

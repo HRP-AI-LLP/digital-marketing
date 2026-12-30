@@ -1310,7 +1310,7 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
                 try:
                     vis = await video.replicate_generate(session, f"{query}. Cinematic, no text.", tmp / f"ai_{i:02d}.mp4",
                                                          aspect_ratio="9:16" if h > w else "16:9")
-                    vkind, src = "video", "ai:replicate"
+                    vkind, src = "video", "ai:video"
                     ai_clip_budget -= 1
                 except Exception as e:  # noqa: BLE001
                     log.info("AI clip failed: %s", e)

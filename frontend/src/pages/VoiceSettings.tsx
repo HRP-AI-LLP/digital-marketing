@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Mic, Pause, Play, Square, Trash2, Upload, Volume2 } from "lucide-react";
-import { api, apiBlob, apiFile } from "../api/client";
+import { api, apiBlob } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, Field, Input, PageHeader, Select, Spinner, Textarea } from "../components/ui";
 
@@ -363,6 +363,7 @@ function ModelPicker({ v, engines, canEdit, onSave }: { v: Voice; engines: Engin
         </Select>
       </Field>
       {cur && <p className="text-xs text-muted">{cur.note}{!cur.available && <> <b>{cur.status}.</b></>}</p>}
+      {!v.engine_settings?.engine_chosen && <p className="text-xs text-muted">Not chosen here yet: this voice follows Settings → Integrations → Task routing → Voice-over (its first custom-voice step and model name). Choosing a model above fixes it for this voice.</p>}
       {cur?.id === "indicf5" && !cur.available && (
         <p className="text-xs text-muted">Set-up steps: voice-server/indicf5/README.md in the project (Hugging Face account, then setup.bat).</p>
       )}
@@ -387,9 +388,23 @@ function TryIt({ v, engines }: { v: Voice; engines: Engine[] }) {
   const [text, setText] = useState("नमस्ते दोस्तों! आज हम Python में variables सीखेंगे। Let's get started!");
   const [clips, setClips] = useState<Record<string, string>>({});
   useEffect(() => () => { Object.values(clips).forEach((u) => URL.revokeObjectURL(u)); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [progress, setProgress] = useState("");
   const go = useMutation({
-    mutationFn: (k: string) => apiFile(`/voices/${v.id}/preview`, k === "video" ? { text, as_video: true } : { text, engine: k })
-      .then((r) => ({ ...r, k })),
+    // made in the background and fetched when ready: the first line can take minutes, longer than a web request may run
+    mutationFn: async (k: string) => {
+      const { job_id } = await api<{ job_id: string }>(`/voices/${v.id}/preview`, { method: "POST",
+        json: { text, background: true, ...(k === "video" ? { as_video: true } : { engine: k }) } });
+      setProgress("Waiting for your computer…");
+      for (let i = 0; i < 400; i++) {
+        await new Promise((r) => setTimeout(r, i < 5 ? 1500 : 3000));
+        const blob = await apiBlob(`/voices/previews/${job_id}`);
+        if (!blob.type.includes("json")) { setProgress(""); return { blob, k }; }
+        const st = JSON.parse(await blob.text()) as { status: string; progress: string | null };
+        setProgress(st.progress || (st.status === "queued" ? "Queued…" : "Speaking…"));
+      }
+      throw new Error("The preview is taking too long. Is the computer awake and the voice server running?");
+    },
+    onError: () => setProgress(""),
     onSuccess: ({ blob, k }) => setClips((c) => { if (c[k]) URL.revokeObjectURL(c[k]); return { ...c, [k]: URL.createObjectURL(blob) }; }),
   });
   const ready = engines.filter((e) => e.available);
@@ -411,7 +426,7 @@ function TryIt({ v, engines }: { v: Voice; engines: Engine[] }) {
         </Button>
         {ready.length === 0 && <span className="text-xs text-muted">Connect the voice server or add ElevenLabs first.</span>}
       </div>
-      {go.isPending && <p className="text-xs text-muted">The first time with a model can take a minute or two.</p>}
+      {go.isPending && <p className="text-xs text-muted">{progress || "The first time with a model can take a few minutes."}</p>}
       {Object.entries(clips).map(([k, u]) => (
         <div key={k} className="flex flex-wrap items-center gap-2 text-xs text-muted"><span className="w-56">{label(k)}</span><audio src={u} controls className="h-9" /></div>
       ))}

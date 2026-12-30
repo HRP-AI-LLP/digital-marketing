@@ -281,6 +281,11 @@ async def _discover_raw(cfg: ProviderConfig) -> list[tuple[str, dict]] | None:
         return None
     if cfg.kind == "video" and style == "replicate":
         return await _replicate_video(cfg)
+    if cfg.kind == "video" and style == "comfyui":
+        from app.services.video import comfy_video_models
+
+        names = [n for n, _ in await _comfyui(cfg)]
+        return [(n, {"type": "video"}) for n in comfy_video_models(names)] or None
     return None
 
 

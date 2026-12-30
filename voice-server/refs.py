@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+VERSION = 2  # clips made by an older version are made again
 TARGET_S = (7.0, 10.5)  # Chatterbox uses up to 10 s of the clip
 MAX_GAP_S = 0.8
 PAD_S = 0.12
@@ -43,20 +44,44 @@ def lang_of_text(text: str) -> str:
     return "hi" if deva and deva >= latin * 0.4 else "en"
 
 
-def _segments(src: Path) -> list[dict]:
-    model = _recogniser()
+def _spoken_lang(model, audio16, start: float, end: float, text: str) -> str:
+    """Hindi or English from the sound itself (the recogniser sometimes writes Hindi speech in English letters, so
+    the text alone can't tell). Hindi and Urdu sound the same: both count as Hindi."""
+    piece = audio16[int(start * 16000):int(end * 16000)]
     try:
-        segs, _ = model.transcribe(str(src), multilingual=True, vad_filter=True, beam_size=1)
+        _, _, probs = model.detect_language(audio=piece)
+        p = dict(probs or [])
+        return "hi" if p.get("hi", 0) + p.get("ur", 0) > p.get("en", 0) else "en"
+    except Exception:  # noqa: BLE001 - older faster-whisper: go by the letters
+        return lang_of_text(text)
+
+
+def _segments(src: Path) -> list[dict]:
+    from faster_whisper.audio import decode_audio  # noqa: PLC0415
+
+    model = _recogniser()
+    audio16 = decode_audio(str(src), sampling_rate=16000)
+    try:
+        segs, _ = model.transcribe(audio16, multilingual=True, vad_filter=True, beam_size=1)
     except TypeError:  # older faster-whisper without multilingual
-        segs, _ = model.transcribe(str(src), vad_filter=True, beam_size=1)
+        segs, _ = model.transcribe(audio16, vad_filter=True, beam_size=1)
     out = []
     for s in segs:
         text = (s.text or "").strip()
         if not text:
             continue
-        out.append({"start": float(s.start), "end": float(s.end), "text": text, "lang": lang_of_text(text),
+        out.append({"start": float(s.start), "end": float(s.end), "text": text,
+                    "lang": _spoken_lang(model, audio16, float(s.start), float(s.end), text),
                     "logprob": float(getattr(s, "avg_logprob", -1.0)), "nospeech": float(getattr(s, "no_speech_prob", 0.0))})
     return out
+
+
+def _hindi_words(src_audio16, start: float, end: float) -> str:
+    """The clip's words written in Hindi (Devanagari), for IndicF5."""
+    model = _recogniser()
+    piece = src_audio16[int(start * 16000):int(end * 16000)]
+    segs, _ = model.transcribe(piece, language="hi", beam_size=5)
+    return " ".join((s.text or "").strip() for s in segs).strip()
 
 
 def _windows(segs: list[dict]) -> list[dict]:
@@ -146,10 +171,17 @@ def build(src: Path, out_dir: Path, script: list[str] | None = None) -> dict:
         a = max(0, int((w["start"] - PAD_S) * sr))
         b = min(len(audio), int((w["end"] + PAD_S) * sr))
         sf.write(str(out_dir / f"ref_{lang}.wav"), _level(audio[a:b]), sr, subtype="PCM_16")
+        if lang == "hi" and not re.search(r"[\u0900-\u097F]", w["text"] or ""):
+            try:  # heard in English letters: write it down again in Hindi
+                from faster_whisper.audio import decode_audio  # noqa: PLC0415
+
+                w["text"] = _hindi_words(decode_audio(str(src), sampling_rate=16000), w["start"], w["end"]) or w["text"]
+            except Exception:  # noqa: BLE001
+                pass
         if script and w["text"]:
             w["text"] = align(w["text"], script)
         (out_dir / f"ref_{lang}.txt").write_text(w["text"], encoding="utf-8")
-    info = {"method": method, "clips": {k: {"start": round(v["start"], 2), "end": round(v["end"], 2), "text": v["text"]}
+    info = {"version": VERSION, "method": method, "clips": {k: {"start": round(v["start"], 2), "end": round(v["end"], 2), "text": v["text"]}
                                         for k, v in picked.items()}}
     (out_dir / "refs.json").write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
     return info

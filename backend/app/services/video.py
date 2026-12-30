@@ -259,10 +259,18 @@ async def fit_clip(src: Path, out: Path, width: int, height: int, max_seconds: f
 
 
 # ----------------------------------------------------------------------------- AI video (optional, paid)
+def _usable(c: ProviderConfig) -> bool:
+    """A video integration that can work: a local one (ComfyUI) needs its address, a cloud one its key."""
+    spec = BY_ID.get(c.provider)
+    if spec and spec.style == "comfyui":
+        return bool(c.base_url or spec.base_url)
+    return bool(decrypt_json(c.secrets_enc).get("api_key"))
+
+
 async def video_provider(session: AsyncSession) -> ProviderConfig | None:
     q = select(ProviderConfig).where(ProviderConfig.kind == "video", ProviderConfig.enabled.is_(True)).order_by(ProviderConfig.created_at)
     for c in (await session.scalars(q)).all():
-        if decrypt_json(c.secrets_enc).get("api_key"):
+        if _usable(c):
             return c
     return None
 
@@ -274,7 +282,7 @@ async def video_chain(session: AsyncSession) -> list[tuple[ProviderConfig, str]]
     from app.models import TaskRoute
 
     q = select(ProviderConfig).where(ProviderConfig.kind == "video", ProviderConfig.enabled.is_(True)).order_by(ProviderConfig.created_at)
-    cfgs = [c for c in (await session.scalars(q)).all() if decrypt_json(c.secrets_enc).get("api_key")]
+    cfgs = [c for c in (await session.scalars(q)).all() if _usable(c)]
     by_id = {c.id: c for c in cfgs}
     chain: list[tuple[ProviderConfig, str]] = []
     route = await session.scalar(select(TaskRoute).where(TaskRoute.task == "video"))
@@ -308,8 +316,10 @@ async def replicate_generate(session: AsyncSession, prompt: str, out: Path, *, a
             errors.append(f"{cfg.name}: monthly budget reached")
             continue
         try:
-            result = await _replicate_one(session, cfg, model, prompt, out, aspect_ratio=aspect_ratio,
-                                          timeout_s=timeout_s, poll_s=poll_s)
+            spec = BY_ID.get(cfg.provider)
+            one = _comfy_one if spec and spec.style == "comfyui" else _replicate_one
+            result = await one(session, cfg, model, prompt, out, aspect_ratio=aspect_ratio,
+                               timeout_s=timeout_s, poll_s=poll_s)
         except Exception as e:  # noqa: BLE001
             v = await health.record_failure(cfg, model, e)
             errors.append(f"{cfg.name} ({model}): {(v.reason + '. ') if v.reason else ''}{str(e)[:200]}")
@@ -368,7 +378,163 @@ async def _replicate_one(session: AsyncSession, cfg: ProviderConfig, model: str,
                              latency_ms=int((time.perf_counter() - t0) * 1000)))
 
 
+# ----------------------------------------------------------------------------- AI video on your computer (ComfyUI)
+VIDEO_HINTS = ("wan", "ltx", "hunyuan", "mochi", "cosmos")
+
+
+def comfy_video_models(unets: list[str]) -> list[str]:
+    """Video models among ComfyUI's diffusion models, the ones the built-in workflow supports first."""
+    vids = [u for u in unets if any(h in u.lower() for h in VIDEO_HINTS)]
+    return sorted(vids, key=lambda u: (not ("wan" in u.lower() and ("t2v" in u.lower() or "ti2v" in u.lower())), u))
+
+
+def comfy_video_workflow(opts: dict[str, list[str]], model: str | None, prompt: str, negative: str, portrait: bool,
+                         seed: int) -> dict:
+    """Ready-made text-to-video workflows (ComfyUI's own templates), so nothing has to be pasted:
+    - Wan 2.2 TI2V 5B (wan2.2_ti2v_5B…, with wan2.2_vae): 1280x704, 5 s at 24 fps;
+    - Wan 2.1 T2V 1.3B or 14B (wan2.1_t2v…, with wan_2.1_vae): 832x480, about 3 s at 16 fps, fits an 8 GB GPU.
+    Both use the umt5_xxl text encoder. Saved as WebM."""
+    unets, clips, vaes = opts.get("UNETLoader") or [], opts.get("CLIPLoader") or [], opts.get("VAELoader") or []
+    vids = comfy_video_models(unets)
+    pick = model if model in unets else (vids[0] if vids else None)
+    if not pick or "wan" not in pick.lower():
+        raise VideoError("ComfyUI has no Wan video model yet. Download wan2.1_t2v_1.3B_fp16.safetensors (or "
+                         "wan2.2_ti2v_5B_fp16.safetensors) into ComfyUI/models/diffusion_models, or paste your own video "
+                         "workflow (Workflow → Export (API)) in the integration.")
+    clip = next((c for c in clips if "umt5" in c.lower()), None)
+    v22 = "2.2" in pick or "2_2" in pick or "ti2v" in pick.lower()
+    vae = next((v for v in vaes if ("2.2" in v or "2_2" in v) == v22 and "wan" in v.lower()), None)
+    if not clip or not vae:
+        raise VideoError("ComfyUI: Wan needs the text encoder umt5_xxl_fp8_e4m3fn_scaled.safetensors (models/"
+                         f"text_encoders) and the VAE {'wan2.2_vae' if v22 else 'wan_2.1_vae'}.safetensors (models/vae).")
+    w, h = (1280, 704) if v22 else (832, 480)
+    if portrait:
+        w, h = h, w
+    neg = negative or ("blurry, low quality, distorted, deformed, text, watermark, subtitles, static, worst quality, "
+                       "extra fingers, messy background")
+    wf = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": pick, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "wan", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
+        "4": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8.0}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": neg}},
+        "8": {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["5", 0], "negative": ["6", 0],
+                                                 "latent_image": ["7", 0], "seed": seed, "steps": 20 if v22 else 30,
+                                                 "cfg": 5.0 if v22 else 6.0, "sampler_name": "uni_pc",
+                                                 "scheduler": "simple", "denoise": 1.0}},
+        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
+        "10": {"class_type": "SaveWEBM", "inputs": {"images": ["9", 0], "filename_prefix": "hrp-studio-video",
+                                                    "codec": "vp9", "fps": 24.0 if v22 else 16.0, "crf": 24.0}},
+    }
+    wf["7"] = ({"class_type": "Wan22ImageToVideoLatent", "inputs": {"vae": ["3", 0], "width": w, "height": h,
+                                                                   "length": 121, "batch_size": 1}} if v22 else
+               {"class_type": "EmptyHunyuanLatentVideo", "inputs": {"width": w, "height": h, "length": 49,
+                                                                    "batch_size": 1}})
+    return wf
+
+
+async def _comfy_one(session: AsyncSession, cfg: ProviderConfig, model: str, prompt: str, out: Path, *,
+                     aspect_ratio: str, timeout_s: float, poll_s: float) -> Path:
+    """A clip from ComfyUI on your computer (free; one at a time on the GPU, shared with image generation)."""
+    import json as _json
+    import random
+    import uuid as _uuid
+
+    from app.services.image_gen import LOCAL_GPU_LOCK, _comfy_options, _comfy_reachable, comfy_workflow
+    from app.services.llm.discovery import access_headers
+
+    spec = BY_ID.get(cfg.provider)
+    base = (cfg.base_url or (spec.base_url if spec else "")).rstrip("/")
+    try:
+        _comfy_reachable(base)
+    except Exception as e:  # noqa: BLE001
+        raise VideoError(str(e)) from e
+    raw = _keys.secrets_of(cfg).get("workflow_json") or (cfg.settings or {}).get("workflow_json") or ""
+    portrait = aspect_ratio == "9:16"
+    seed = random.randint(1, 2**31)
+    t0 = time.perf_counter()
+    ok, err = False, None
+    try:
+        async with LOCAL_GPU_LOCK, http_client(60, headers=access_headers(cfg)) as http:
+            if raw.strip():
+                wf = comfy_workflow(raw, prompt, "", 480 if portrait else 832, 832 if portrait else 480, seed)
+            else:
+                wf = comfy_video_workflow(await _comfy_options(http, base), model or (cfg.settings or {}).get("default_model"),
+                                          prompt, "", portrait, seed)
+            r = await http.post(f"{base}/prompt", json={"prompt": wf, "client_id": _uuid.uuid4().hex})
+            if r.status_code >= 400:
+                raise VideoError(f"{cfg.name}: {r.status_code} {r.text[:300]}")
+            pid = r.json().get("prompt_id")
+            deadline = time.monotonic() + float((cfg.settings or {}).get("timeout_s") or timeout_s)
+            while time.monotonic() < deadline:
+                await asyncio.sleep(max(poll_s, 3))
+                hr = await http.get(f"{base}/history/{pid}")
+                entry = (hr.json() or {}).get(pid) if hr.is_success else None
+                if not entry:
+                    continue
+                st = entry.get("status") or {}
+                if st.get("status_str") == "error":
+                    raise VideoError(f"{cfg.name}: the workflow failed ({_json.dumps(st.get('messages'))[:300]})")
+                for node_out in (entry.get("outputs") or {}).values():
+                    for f in (node_out.get("videos") or node_out.get("gifs") or node_out.get("images") or []):
+                        name = str(f.get("filename") or "")
+                        if not name.lower().endswith((".webm", ".mp4", ".gif", ".webp", ".mov")):
+                            continue
+                        vr = await http.get(f"{base}/view", params={"filename": name, "subfolder": f.get("subfolder", ""),
+                                                                    "type": f.get("type", "output")})
+                        if vr.status_code >= 400:
+                            raise VideoError(f"{cfg.name}: couldn't download the clip ({vr.status_code})")
+                        raw_clip = out.with_suffix(Path(name).suffix)
+                        raw_clip.write_bytes(vr.content)
+                        if raw_clip.suffix.lower() == ".webp":
+                            raise VideoError(f"{cfg.name}: the workflow saves animated WebP, which can't be converted: "
+                                             "use SaveWEBM or Video Combine (mp4) in it.")
+                        await run_ffmpeg(["-i", str(raw_clip), "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                                          "-movflags", "+faststart", str(out)])
+                        ok = True
+                        return out
+                if st.get("completed"):
+                    raise VideoError(f"{cfg.name}: the workflow finished without a video (add SaveWEBM or Video Combine).")
+            raise VideoError(f"{cfg.name}: timed out waiting for the clip (is the computer awake?)")
+    except VideoError as e:
+        err = str(e)[:1000]
+        raise
+    except Exception as e:  # noqa: BLE001
+        err = str(e)[:1000]
+        raise VideoError(f"{cfg.name}: {e}") from e
+    finally:
+        session.add(LlmUsage(organization_id=cfg.organization_id, provider_id=cfg.id, provider=cfg.provider,
+                             model=model or "-", task="video", kind="video", units=1 if ok else 0, cost_usd=0, ok=ok,
+                             error=err, latency_ms=int((time.perf_counter() - t0) * 1000)))
+
+
 from app.api.integrations import tester  # noqa: E402
+
+
+@tester("comfyui_video")
+async def _test_comfyui_video(cfg: ProviderConfig) -> str:
+    from app.services.image_gen import _comfy_options, _comfy_reachable
+    from app.services.llm.discovery import access_headers
+
+    spec = BY_ID.get(cfg.provider)
+    base = (cfg.base_url or (spec.base_url if spec else "")).rstrip("/")
+    try:
+        _comfy_reachable(base)
+    except Exception as e:  # noqa: BLE001
+        raise VideoError(str(e)) from e
+    async with http_client(15, headers=access_headers(cfg)) as http:
+        r = await http.get(f"{base}/system_stats")
+        if r.status_code >= 400:
+            raise VideoError(f"{r.status_code} {r.text[:200]}")
+        dev = ((r.json().get("devices") or [{}])[0]).get("name", "unknown device")
+        raw = _keys.secrets_of(cfg).get("workflow_json") or ""
+        if raw.strip():
+            return f"Connected to ComfyUI on {dev}. AI clips use your pasted workflow (free, on your computer)."
+        wf = comfy_video_workflow(await _comfy_options(http, base), (cfg.settings or {}).get("default_model"), "test", "",
+                                  True, 1)
+    return (f"Connected to ComfyUI on {dev}. AI clips use {wf['1']['inputs']['unet_name']} (free, on your computer; "
+            "a few minutes per clip). Turn on 'AI video clips' for a video to use it.")
 
 
 @tester("replicate")
