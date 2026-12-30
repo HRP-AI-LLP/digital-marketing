@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from typing import Literal
 from email.parser import BytesParser
 from urllib.parse import urlencode
 from email.policy import HTTP
@@ -443,6 +444,39 @@ async def three_d(body: ThreeDIn, ctx: Context = Depends(require("media.manage")
                         {"kind": "3d", "scene": body.scene.removeprefix("scene3d_"), "output": body.output, "fields": fields,
                          "size": f"{w}x{h}", "model_asset_id": str(body.model_asset_id) if body.model_asset_id else None,
                          "seconds": body.seconds},
+                        created_by=ctx.user.id, max_attempts=1)
+    await ctx.session.commit()
+    return {"job_id": job.id}
+
+
+class Model3DIn(BaseModel):
+    asset_id: uuid.UUID | None = None  # an image in the library
+    object: str | None = Field(None, max_length=160)  # or a description: drawn first, then made 3D
+    remove_background: bool = True
+    engine: Literal["sf3d", "triposr", "hunyuan3d"] | None = None  # default: the best one running
+
+
+@router.get("/model3d/engines")
+async def model3d_engines(ctx: Context = Depends(require("content.view"))):
+    """The 3D models (TripoSR, Stable Fast 3D, Hunyuan3D) and which are running on the computer now."""
+    from app.services import model3d_gen
+
+    run = await model3d_gen.running(ctx.session)
+    return {"engines": [{"id": k, **v, "running": k in run} for k, v in model3d_gen.ENGINES.items()]}
+
+
+@router.post("/model3d", status_code=202)
+async def make_model3d(body: Model3DIn, ctx: Context = Depends(require("media.manage"))):
+    """A 3D model (.glb) from an image or a short description, made by TripoSR on your computer (background task)."""
+    if not body.asset_id and not (body.object or "").strip():
+        raise _bad("Choose an image or describe the object.")
+    if body.asset_id:
+        a = await _asset(ctx, body.asset_id)
+        if a.kind != "image":
+            raise _bad("Choose an image (PNG or JPG) to make into 3D.")
+    job = await enqueue(ctx.session, "media.model3d", ctx.org_id,
+                        {"asset_id": str(body.asset_id) if body.asset_id else None, "object": (body.object or "").strip(),
+                         "remove_background": body.remove_background, "engine": body.engine},
                         created_by=ctx.user.id, max_attempts=1)
     await ctx.session.commit()
     return {"job_id": job.id}

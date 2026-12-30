@@ -221,7 +221,12 @@ SC.model=async function(){
   base(30);
   const loader=new T.GLTFLoader(); loader.setMeshoptDecoder(T.MeshoptDecoder);
   const gltf=await new Promise((res,rej)=>loader.load(CFG.model,res,undefined,e=>rej(new Error('model failed to load: '+(e&&e.message||e)))));
-  const root=gltf.scene; const box=new T.Box3().setFromObject(root); const size=box.getSize(new T.Vector3()), ctr=box.getCenter(new T.Vector3());
+  const root=gltf.scene;
+  // a shape without colours (e.g. Hunyuan3D on an 8 GB GPU): a glossy material in the brand colour
+  root.traverse(o=>{ if(o.isMesh){ const m=o.material; const plain=m && !m.map && !m.vertexColors && !(o.geometry&&o.geometry.attributes.color)
+    && m.color && m.color.r>.7 && m.color.g>.7 && m.color.b>.7;
+    if(plain){ o.material=new T.MeshPhysicalMaterial({color:col(C.primary_light),metalness:.25,roughness:.32,clearcoat:.8}); } } });
+  const box=new T.Box3().setFromObject(root); const size=box.getSize(new T.Vector3()), ctr=box.getCenter(new T.Vector3());
   const k=2.6/Math.max(size.x,size.y,size.z||1); root.scale.setScalar(k); root.position.sub(ctr.multiplyScalar(k));
   const pivot=new T.Group(); pivot.add(root); scene.add(pivot);
   const h=size.y*k;

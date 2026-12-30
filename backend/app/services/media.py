@@ -1489,6 +1489,28 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
             c2 = {**ctx, "index": i, "over_3d": bg3d is not None}
             if c:
                 voice_clips.append((c.path, t + 0.35))
+            if kind == "model3d" and s.get("object"):
+                try:
+                    from app.services import model3d_gen
+
+                    if not await model3d_gen.available(session):
+                        raise model3d_gen.Model3DError("TripoSR isn't running on the computer")
+                    m3d = await model3d_gen.model_from_text(session, post.organization_id, s["object"])
+                    bullets = " · ".join(s.get("bullets") or [])
+                    clip = await render_3d_clip("scene3d_model", {"eyebrow": lesson_tpl.label_of(s, lang), "headline":
+                                                                  s.get("heading") or s["object"], "body": bullets},
+                                                w, h, style, tmp / f"m3d_{i:02d}.mp4", seconds=d + video.XFADE + .1,
+                                                loop=True, session=session, model_asset_id=m3d.id, fps=LESSON_FPS,
+                                                quality=.6)
+                    scenes.append(video.Scene(duration=d, visual=clip, visual_kind="video", zoom="none",
+                                              transition="smoothleft" if i % 3 == 0 else "fade"))
+                    t += d
+                    continue
+                except WaitForNetwork:
+                    raise
+                except Exception as e:  # noqa: BLE001 - shown as a normal slide instead
+                    log.info("3D model slide failed, showing it as a slide: %s", e)
+                    live_notes.append(f"A 3D model slide was shown flat: {str(e)[:160]}")
             if kind == "live" and isinstance(s.get("live"), dict):
                 try:
                     clip = await _live_clip(session, post, meta, s["live"], w, h, d + video.XFADE + .1, style,

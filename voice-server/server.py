@@ -110,6 +110,21 @@ def ensure_refs(voice_id: str, script: list[str] | None = None) -> Path:
 
 
 INDICF5 = os.environ.get("INDICF5_URL", "http://127.0.0.1:8766")
+TRIPOSR = os.environ.get("TRIPOSR_URL", "http://127.0.0.1:8767")
+# 3D models, each its own helper in its own folder: name -> (address, folder)
+MODELS_3D = {"sf3d": (os.environ.get("SF3D_URL", "http://127.0.0.1:8768"), "sf3d"),
+             "triposr": (TRIPOSR, "tripo3d"),
+             "hunyuan3d": (os.environ.get("HUNYUAN3D_URL", "http://127.0.0.1:8769"), "hunyuan3d")}
+
+
+def helper_ok(base: str) -> bool:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def indicf5_ok() -> bool:
@@ -189,7 +204,9 @@ def health():
         info = ref_dir(p.stem) / "refs.json"
         clips[p.stem] = json.loads(info.read_text(encoding="utf-8")) if info.exists() else None
     return {"ok": True, "model": "test tone" if FAKE else "Chatterbox Multilingual", "device": device_name(),
-            "voices": sorted(clips), "clips": clips, "engines": {"chatterbox": True, "indicf5": indicf5_ok()},
+            "voices": sorted(clips), "clips": clips,
+            "engines": {"chatterbox": True, "indicf5": indicf5_ok(),
+                        **{k: helper_ok(base) for k, (base, _) in MODELS_3D.items()}},
             "runner": runner.available(), "ai": runner.ai_info()}
 
 
@@ -209,6 +226,35 @@ async def run(body: RunIn):
         raise HTTPException(501, str(e)) from e
     except runner.Refused as e:
         raise HTTPException(400, str(e)) from e
+
+
+@app.post("/3d")
+async def to_3d(request: Request, remove_background: bool = True, engine: str = ""):
+    """An image → a 3D model (.glb) from Stable Fast 3D, TripoSR or Hunyuan3D (each its own helper, see their
+    folders' README.md). No engine: the best one running."""
+    import urllib.error
+    import urllib.request
+
+    if engine and engine not in MODELS_3D:
+        raise HTTPException(400, f"Unknown 3D model: {engine}")
+    names = [engine] if engine else list(MODELS_3D)
+    base = next((MODELS_3D[n][0] for n in names if helper_ok(MODELS_3D[n][0])), None)
+    if base is None:
+        folder = MODELS_3D[engine][1] if engine else "sf3d, tripo3d or hunyuan3d"
+        raise HTTPException(501, f"That 3D model isn't running on this computer (set it up with {folder}\\setup.bat).")
+    data = await request.body()
+    req = urllib.request.Request(f"{base}/to3d?remove_background={str(remove_background).lower()}", data=data,
+                                 method="POST", headers={"Content-Type": "application/octet-stream"})
+
+    def call() -> bytes:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            return r.read()
+
+    try:
+        glb = await run_in_threadpool(call)
+    except urllib.error.HTTPError as e:
+        raise HTTPException(e.code, e.read().decode("utf-8", "replace")[:400]) from e
+    return Response(glb, media_type="model/gltf-binary")
 
 
 @app.put("/voices/{voice_id}")

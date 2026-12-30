@@ -19,5 +19,17 @@ if exist indicf5\.venv (
   echo Starting IndicF5 ^(Hindi^) in its own window...
   start "IndicF5 helper" /min cmd /c indicf5\start.bat
 )
+if exist sf3d\.venv (
+  echo Starting Stable Fast 3D in its own window...
+  start "Stable Fast 3D helper" /min cmd /c sf3d\start.bat
+)
+if exist hunyuan3d\.venv (
+  echo Starting Hunyuan3D in its own window...
+  start "Hunyuan3D helper" /min cmd /c hunyuan3d\start.bat
+)
+if exist tripo3d\.venv (
+  echo Starting TripoSR ^(3D models^) in its own window...
+  start "TripoSR helper" /min cmd /c tripo3d\start.bat
+)
 python server.py
 pause

@@ -337,6 +337,11 @@ def lesson_extras(m: dict, fmt: str) -> list[str]:
     cert = bool(re.search(r"certif|exam|associate|practitioner|AZ-|AWS|GCP|DP-\d|AI-\d", f"{m.get('course_title')} "
                           f"{m.get('course_topic') or ''}", re.I))
     if fmt == "lesson":
+        out.append("Where a physical thing helps the learner picture it (hardware, a device, a machine, an instrument, "
+                   "a product, a part of the body or of nature), you may add ONE slide of kind 'model3d': heading, 2 to 4 "
+                   "bullets naming its parts or what to notice, and \"object\" (what to show, in a few plain words, e.g. "
+                   "\"a server rack\", \"a Raspberry Pi board\"). It is shown as a 3D model turning while you explain "
+                   "it. Never for abstract ideas, code or people.")
         out.append("Before the outro add a slide of kind 'practice' (heading 'Your turn', bullets: the task, a hint, "
                    "the expected result) and fill \"exercise\" with the same task plus its model solution. The "
                    "solution is shown at the start of the next lesson, so do not reveal it in this one.")
@@ -513,6 +518,12 @@ def clean_lesson_script(raw) -> list[dict]:
                       "bullets": [str(b).strip()[:90] for b in (s.get("bullets") or []) if str(b).strip()][:5]}
         if c := _code(s.get("code")):
             item["code"] = c
+        if item["kind"] == "model3d":  # a physical thing shown spinning in 3D (TripoSR on your computer)
+            obj = " ".join(str(s.get("object") or head).split())[:120]
+            if obj:
+                item["object"] = obj
+            else:
+                item["kind"] = "explain"
         if lv := clean_live(s.get("live")):
             item["kind"], item["live"] = "live", lv
             item["voiceover"] = " ".join(x["say"] for x in lv["steps"] if x.get("say"))[:2000] or vo[:1200]

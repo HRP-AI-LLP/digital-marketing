@@ -1,0 +1,18 @@
+# What deploy.ps1 uploads to Cloud Build: only what backend/Dockerfile needs (never secrets or local data).
+.git
+.github
+.env
+**/.env
+**/lesson.env
+frontend/
+voice-server/
+storage/
+docs/
+tools/
+infra/
+backend/.venv/
+backend/tests/
+backend/.pytest_cache/
+**/__pycache__/
+*.pyc
+*.ps1

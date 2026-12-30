@@ -1,0 +1,8 @@
+# Builds the API image in Google Cloud (used by deploy.ps1 when deploying from your computer instead of GitHub Actions).
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "backend/Dockerfile", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+timeout: 1800s
+options:
+  logging: CLOUD_LOGGING_ONLY

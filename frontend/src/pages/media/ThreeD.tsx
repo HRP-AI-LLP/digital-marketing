@@ -46,6 +46,38 @@ export default function ThreeD({ initialScene }: { initialScene?: string }) {
     onError: (e: Error) => setErr(e.message),
   });
 
+  // a 3D model made by TripoSR on your computer, from an image or a description
+  const imgRef = useRef<HTMLInputElement>(null);
+  const [m3dJob, setM3dJob] = useState<string | null>(null);
+  const [describe, setDescribe] = useState("");
+  const [engine, setEngine] = useState("");
+  const engines = useQuery({ queryKey: ["media", "model3d-engines"], enabled: scene === "scene3d_model",
+    queryFn: () => api<{ engines: { id: string; label: string; note: string; running: boolean }[] }>("/media/model3d/engines") });
+  useJob(m3dJob, (j: Job) => {
+    if (j.status === "done") {
+      const id = (j.result?.asset_ids as string[] | undefined)?.[0];
+      if (id) setModel(id);
+      qc.invalidateQueries({ queryKey: ["media"] });
+    } else setErr(j.error ?? "The 3D model couldn't be made.");
+    setM3dJob(null);
+  });
+  const make3d = useMutation({
+    mutationFn: async (src: { file?: File; object?: string }) => {
+      let asset_id: string | undefined;
+      if (src.file) {
+        const form = new FormData(); form.append("files", src.file, src.file.name);
+        const r = await upload<{ items: Asset[]; errors: { filename: string; error: string }[] }>("/media/upload", form);
+        if (!r.items[0]) throw new Error(r.errors[0]?.error ?? "Upload failed.");
+        asset_id = r.items[0].id;
+      }
+      return api<{ job_id: string }>("/media/model3d", { method: "POST", json: { asset_id, object: src.object, engine: engine || null } });
+    },
+    onMutate: () => setErr(null),
+    onSuccess: (r) => setM3dJob(r.job_id),
+    onError: (e: Error) => setErr(e.message),
+  });
+  const making = make3d.isPending || !!m3dJob;
+
   const onDone = (j: Job) => {
     if (j.status === "done") {
       const id = (j.result?.asset_ids as string[] | undefined)?.[0];
@@ -108,6 +140,27 @@ export default function ThreeD({ initialScene }: { initialScene?: string }) {
                 </div>
                 <Button variant="secondary" onClick={() => fileRef.current?.click()} disabled={up.isPending}><Upload size={15} />{up.isPending ? "Uploading…" : "Upload .glb"}</Button>
                 <input ref={fileRef} type="file" hidden accept=".glb,.gltf" onChange={(e) => { const x = e.target.files?.[0]; if (x) up.mutate(x); e.target.value = ""; }} />
+              </div>
+              <div className="mt-3 border-t border-line pt-3">
+                <div className="mb-1 text-sm font-medium"><Box size={14} className="mr-1 inline" />Make a 3D model (free, on your computer)</div>
+                <p className="mb-2 text-xs text-muted">From a photo of one object on a plain background (product, logo, mascot, gadget), or describe it and your image model draws it first. Takes under a minute.</p>
+                <Field label="3D model">
+                  <Select value={engine} onChange={(e) => setEngine(e.target.value)}>
+                    <option value="">Best one running on your computer</option>
+                    {engines.data?.engines.map((x) => <option key={x.id} value={x.id} disabled={!x.running}>{x.label}{x.running ? "" : " (not running)"}</option>)}
+                  </Select>
+                </Field>
+                {engines.data && !engines.data.engines.some((x) => x.running) && (
+                  <p className="mt-1 text-xs text-muted">No 3D model is running on your computer yet: set one up from voice-server\sf3d, tripo3d or hunyuan3d (setup.bat, see the README there), then run start.bat.</p>
+                )}
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button variant="secondary" disabled={making} onClick={() => imgRef.current?.click()}><ImageIcon size={15} />From an image</Button>
+                  <input ref={imgRef} type="file" hidden accept="image/png,image/jpeg,image/webp" onChange={(e) => { const x = e.target.files?.[0]; if (x) make3d.mutate({ file: x }); e.target.value = ""; }} />
+                  <Input className="min-w-[200px] flex-1" placeholder="or describe it, e.g. a red office chair" value={describe} maxLength={160}
+                    onChange={(e) => setDescribe(e.target.value)} />
+                  <Button variant="secondary" disabled={making || !describe.trim()} onClick={() => make3d.mutate({ object: describe.trim() })}>Make in 3D</Button>
+                </div>
+                {making && <p className="mt-2 text-xs text-muted">Making the 3D model on your computer…</p>}
               </div>
             </div>
           )}

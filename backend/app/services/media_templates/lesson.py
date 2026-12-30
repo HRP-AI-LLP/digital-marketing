@@ -15,17 +15,22 @@ FONT = "'Plus Jakarta Sans','Inter','Noto Sans Devanagari','Noto Sans',system-ui
 MONO = "'JetBrains Mono','DejaVu Sans Mono','Noto Sans Mono',ui-monospace,monospace"
 KIND_LABEL = {"en": {"analogy": "Think of it like this", "code": "Let's code", "diagram": "How it fits together",
                      "steps": "Step by step", "quiz": "Quick quiz", "recap": "Recap", "outro": "Up next",
-                     "practice": "Your turn", "solution": "Last lesson's challenge: solved", "interview": "Interview corner",
+                     "practice": "Your turn", "model3d": "In 3D", "solution": "Last lesson's challenge: solved", "interview": "Interview corner",
                      "exam": "Exam corner", "project": "Project"},
               "hi": {"analogy": "ऐसे समझिए", "code": "चलिए code करें", "diagram": "पूरी तस्वीर",
                      "steps": "Step by step", "quiz": "Quick quiz", "recap": "Recap", "outro": "अगला lesson",
-                     "practice": "अब आपकी बारी", "solution": "पिछले lesson का challenge: हल", "interview": "Interview corner",
+                     "practice": "अब आपकी बारी", "model3d": "3D में", "solution": "पिछले lesson का challenge: हल", "interview": "Interview corner",
                      "exam": "Exam corner", "project": "Project"}}
 MAX_STEPS = 6
 
 
 def esc(s: object) -> str:
     return html.escape(str(s or ""), quote=True)
+
+
+def label_of(slide: dict, lang: str = "en") -> str:
+    """The small label shown above a slide of this kind ("In 3D", "Quick quiz", …)."""
+    return KIND_LABEL.get(lang, KIND_LABEL["en"]).get(str(slide.get("kind") or ""), "")
 
 
 def steps_of(slide: dict) -> int:
