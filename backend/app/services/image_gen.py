@@ -195,6 +195,10 @@ def _gen_dims(width: int, height: int, max_side: int = 1024, multiple: int = 64)
 
 def _raise_for(r: httpx.Response, label: str) -> None:
     if r.status_code >= 400:
+        from app.services.llm.discovery import readable_error
+
+        if plain := readable_error(r.status_code, r.text, str(r.request.url) if r.request else ""):
+            raise ImageGenError(f"{label}: {plain}")
         try:
             body = r.json()
             msg = body.get("error") or body.get("message") or body.get("errors") or body.get("detail") or body

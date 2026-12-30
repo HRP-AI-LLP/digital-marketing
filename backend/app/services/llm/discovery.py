@@ -87,10 +87,29 @@ def _bearer(key: str | None) -> dict:
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
+def readable_error(status: int, text: str, url: str = "") -> str | None:
+    """A plain explanation for an HTML error page (Cloudflare's tunnel or Access pages) instead of its markup."""
+    t = (text or "").lstrip()[:4000].lower()
+    if not (t.startswith("<!doctype") or t.startswith("<html") or "cloudflare" in t or t.startswith("error code:")):
+        return None
+    host = httpx.URL(url).host if url else "the address"
+    if status in (502, 503, 504, 530) or "error code: 502" in t or "error code: 1033" in t:
+        return (f"{status}: Cloudflare couldn't reach your computer at {host}. Is the computer on, the program "
+                "(ComfyUI / the helper) running, and the Cloudflare Tunnel connected? Check the Address too.")
+    if status in (401, 403) or "access" in t and "cloudflare" in t:
+        return (f"{status}: Cloudflare Access blocked the request to {host}. Check the Access client ID and secret "
+                "(the service token) in this integration, and that the Access policy allows it.")
+    if status == 404:
+        return f"404: nothing at {host} answers this address. Check the Address."
+    return f"{status}: {host} returned an error page instead of an answer."
+
+
 async def _get_json(url: str, headers: dict | None = None, params: dict | None = None):
     async with httpx.AsyncClient(timeout=TIMEOUT) as http:
         r = await http.get(url, headers=headers or {}, params=params)
     if r.status_code >= 400:
+        if plain := readable_error(r.status_code, r.text, url):
+            raise RuntimeError(plain)
         msg = r.text[:300]
         try:
             body = r.json()

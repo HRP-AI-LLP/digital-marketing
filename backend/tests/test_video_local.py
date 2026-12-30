@@ -83,3 +83,13 @@ async def test_voice_model_from_task_routing(client):
         s.add(TaskRoute(organization_id=o["id"], task="tts", chain=[{"provider_id": str(vc.id), "model": "indicf5"}]))
         await s.commit()
         assert await voice_clone.route_engine(s) == ("indicf5", None)
+
+
+def test_cloudflare_error_pages_are_explained():
+    from app.services.llm.discovery import readable_error
+
+    page = '<!DOCTYPE html> <!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> ... cloudflare ... '
+    msg = readable_error(502, page, "https://comfy.hrpai.in/object_info/UNETLoader")
+    assert "couldn't reach your computer at comfy.hrpai.in" in msg and "<" not in msg
+    assert "Access" in readable_error(403, "<html>Cloudflare Access</html>", "https://comfy.hrpai.in")
+    assert readable_error(500, '{"error": "x"}', "https://a.b") is None  # JSON errors keep their own message

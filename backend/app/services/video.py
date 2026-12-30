@@ -464,7 +464,10 @@ async def _comfy_one(session: AsyncSession, cfg: ProviderConfig, model: str, pro
                                           prompt, "", portrait, seed)
             r = await http.post(f"{base}/prompt", json={"prompt": wf, "client_id": _uuid.uuid4().hex})
             if r.status_code >= 400:
-                raise VideoError(f"{cfg.name}: {r.status_code} {r.text[:300]}")
+                from app.services.llm.discovery import readable_error
+
+                raise VideoError(f"{cfg.name}: " + (readable_error(r.status_code, r.text, f"{base}/prompt")
+                                                    or f"{r.status_code} {r.text[:300]}"))
             pid = r.json().get("prompt_id")
             deadline = time.monotonic() + float((cfg.settings or {}).get("timeout_s") or timeout_s)
             while time.monotonic() < deadline:
@@ -526,7 +529,9 @@ async def _test_comfyui_video(cfg: ProviderConfig) -> str:
     async with http_client(15, headers=access_headers(cfg)) as http:
         r = await http.get(f"{base}/system_stats")
         if r.status_code >= 400:
-            raise VideoError(f"{r.status_code} {r.text[:200]}")
+            from app.services.llm.discovery import readable_error
+
+            raise VideoError(readable_error(r.status_code, r.text, f"{base}/system_stats") or f"{r.status_code} {r.text[:200]}")
         dev = ((r.json().get("devices") or [{}])[0]).get("name", "unknown device")
         raw = _keys.secrets_of(cfg).get("workflow_json") or ""
         if raw.strip():

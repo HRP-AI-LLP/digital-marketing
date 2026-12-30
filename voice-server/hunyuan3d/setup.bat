@@ -22,6 +22,10 @@ if not exist .venv\installed.txt (
 ) else (
   echo PyTorch and Hunyuan3D-2 are already installed.
 )
+REM Hunyuan3D-2 was written for these versions: newer transformers renamed the image encoder's parts
+REM ("Missing key(s) in state_dict ... main_image_encoder"). Runs every time; quick once they are in place.
+echo Making sure the library versions Hunyuan3D-2 needs are in place...
+pip install "transformers==4.49.0" "tokenizers>=0.21,<0.22" "diffusers==0.31.0" "huggingface_hub>=0.26,<1.0" "accelerate<1.11" || (pause & exit /b 1)
 echo.
 echo Downloading the model (a few GB, once) and testing it...
 python -c "import worker; worker.pipe(); print('Hunyuan3D is ready.')" || (echo. & echo Hunyuan3D couldn't be loaded: see the message above and send it to the studio's support chat. & pause & exit /b 1)

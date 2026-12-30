@@ -675,7 +675,10 @@ async def health(cfg: ProviderConfig, timeout: float = 15) -> dict:
     except httpx.HTTPError as e:
         raise VoiceOffline(f"The voice server at {_base(cfg)} can't be reached ({type(e).__name__}).") from e
     if r.status_code >= 400:
-        raise VoiceError(f"The voice server answered {r.status_code}: {r.text[:200]}")
+        from app.services.llm.discovery import readable_error
+
+        raise VoiceError(readable_error(r.status_code, r.text, f"{_base(cfg)}/health")
+                         or f"The voice server answered {r.status_code}: {r.text[:200]}")
     try:
         return r.json()
     except ValueError as e:

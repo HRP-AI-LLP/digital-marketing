@@ -32,3 +32,4 @@ voice-server/hunyuan3d/Hunyuan3D-2/
 voice-server/voices/
 voice-server/lesson.env
 voice-server/.hf-cache/
+voice-server/sf3d/requirements-rest.txt

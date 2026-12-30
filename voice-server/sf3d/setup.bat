@@ -25,7 +25,11 @@ if not exist .venv\installed.txt (
   pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124 || (pause & exit /b 1)
   echo Installing Stable Fast 3D ^(compiles two small parts: a few minutes^)...
   pushd stable-fast-3d
-  pip install -r requirements.txt || (popd & pause & exit /b 1)
+  REM The two parts it compiles need PyTorch while they build, so they are built against this venv's PyTorch
+  REM (--no-build-isolation); everything else installs normally.
+  findstr /v /i "texture_baker uv_unwrapper" requirements.txt > ..\requirements-rest.txt
+  pip install -r ..\requirements-rest.txt || (popd & pause & exit /b 1)
+  pip install --no-build-isolation ./texture_baker/ ./uv_unwrapper/ || (popd & pause & exit /b 1)
   popd
   pip install fastapi uvicorn "huggingface_hub[cli]" || (pause & exit /b 1)
   echo done> .venv\installed.txt
