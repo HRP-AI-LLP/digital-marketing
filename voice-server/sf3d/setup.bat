@@ -5,8 +5,16 @@ where git >nul 2>nul || (echo Git is needed first: https://git-scm.com/download/
 REM Visual Studio C++ tools (to compile two small parts of Stable Fast 3D)
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" (echo Visual Studio Build Tools are needed first: see README.md, step 1. & pause & exit /b 1)
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+REM CUDA 12.4 officially supports Visual Studio 2017-2022, so VS 2022 is used when it is installed.
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -version [17.0^,18.0^) -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+if not defined VSPATH (
+  REM Only a newer Visual Studio, 2026 or version 18, is installed: let CUDA 12.4 use it anyway.
+  for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+  set "NVCC_APPEND_FLAGS=-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+  set "CL=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+)
 if not defined VSPATH (echo Visual Studio is installed but without "Desktop development with C++": see README.md, step 1. & pause & exit /b 1)
+echo Using the C++ compiler from: %VSPATH%
 call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
 where nvcc >nul 2>nul || (echo The NVIDIA CUDA Toolkit 12.4 is needed: see README.md, step 2. & pause & exit /b 1)
 set DISTUTILS_USE_SDK=1
