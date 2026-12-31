@@ -201,7 +201,7 @@ function VoiceCard({ v, d, canEdit }: { v: Voice; d: Data; canEdit: boolean }) {
         <Card>
           <h2 className="mb-1 font-semibold">2. Record or upload</h2>
           <p className="mb-3 text-sm text-muted">She reads the script below, starting with the consent paragraph. Record here with the microphone, or upload a file from a voice-recorder app (MP3, M4A, WAV, OGG, WebM).
-            Background noise and other voices are removed automatically (in the browser while recording, then again when the recording is saved), so only her voice is kept.</p>
+            Her voice is recorded untouched (any clean-up in the browser would be copied into the voice and make it sound artificial). Record in a quiet room with soft furnishings, about a hand's width from the microphone, speaking naturally as if explaining to a friend. A phone's voice-recorder app, uploaded here, works well too. Noise is removed only from the copy you listen to.</p>
           <Recorder onDone={(b) => upload.mutate(b)} busy={upload.isPending} />
           <div className="mt-4 flex flex-wrap items-end gap-2">
             <Field label="Or upload a recording"><input type="file" accept="audio/*,video/webm" onChange={(e) => setFile(e.target.files?.[0] ?? null)} className="text-sm" /></Field>
@@ -264,9 +264,9 @@ function Recorder({ onDone, busy }: { onDone: (b: Blob & { name?: string }) => v
   const start = async () => {
     setErr("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1, sampleRate: 48000 } });
       const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
-      const r = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 128000 } : undefined);
+      const r = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 256000 } : undefined);
       chunks.current = [];
       r.ondataavailable = (e) => e.data.size && chunks.current.push(e.data);
       r.onstop = () => {

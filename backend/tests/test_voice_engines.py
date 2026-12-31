@@ -207,3 +207,30 @@ async def test_preview_in_the_background(client, tmp_path, monkeypatch):
     assert (await client.get(f"/voices/previews/{jid}", headers=o["h"])).status_code == 410  # played once, then deleted
     other = await new_org(client)
     assert (await client.get(f"/voices/previews/{jid}", headers=other["h"])).status_code == 404
+
+
+def test_voice_cloned_from_recording_as_spoken():
+    from app.services import voice_clone as vc
+
+    quiet = {"raw_path": "r", "path": "c", "analysis": {"noise_db": -55}}
+    gated = {"raw_path": "r", "path": "c", "analysis": {"noise_db": None}}
+    noisy = {"raw_path": "r", "path": "c", "analysis": {"noise_db": -30}}
+    assert vc.cloning_source(quiet) == ("r", "")
+    assert vc.cloning_source(gated) == ("r", "")  # never the RNNoise copy
+    assert vc.cloning_source(noisy) == ("r", vc.GENTLE_CLEAN) and "arnndn" not in vc.GENTLE_CLEAN
+    assert vc.cloning_source({"path": "c", "analysis": {}}) == ("c", "")
+
+
+async def test_only_real_clipping_counts(tmp_path):
+    import subprocess
+
+    from app.services import voice_clone as vc
+    from app.services.media_render import ffmpeg_exe
+
+    ok, bad = tmp_path / "ok.wav", tmp_path / "bad.wav"
+    subprocess.run([ffmpeg_exe(), "-y", "-f", "lavfi", "-i", "sine=f=300:d=2", "-af", "volume=7.9", str(ok)], check=True,
+                   capture_output=True)  # peaks touch about 0 dB, no flat tops
+    subprocess.run([ffmpeg_exe(), "-y", "-f", "lavfi", "-i", "sine=f=300:d=2", "-af", "volume=30", str(bad)], check=True,
+                   capture_output=True)  # driven far past full scale: flat tops
+    assert await vc.clipped_runs(ok) < 5
+    assert await vc.clipped_runs(bad) >= 5

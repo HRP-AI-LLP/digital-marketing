@@ -36,9 +36,25 @@ MIN_SPEECH_S = 30.0  # enough to make the voice
 GOOD_SPEECH_S = 120.0  # what we recommend: the whole script
 REFERENCE_S = 18.0  # (old method) length of the clip the voice was cloned from
 REFERENCE_SKIP_S = 6.0  # (old method) skipped start
-REF_VERSION = 3  # 3: all her recordings sent (up to 5 min) so both her English and Hindi reach the voice server
+REF_VERSION = 4  # 4: her recordings as she spoke them (no noise-cancelled copy) are what the voice is cloned from
 SOURCE_MAX_S = 300.0  # at most this much of her recordings goes to the voice server (English and Hindi)
-QUIET_ROOM_DB = -50.0  # background this low: her recording is used as recorded (no noise cancellation)
+QUIET_ROOM_DB = -38.0  # background quieter than this: her recording is used exactly as recorded
+# A noisier room gets only this gentle clean-up for cloning. The strong one (RNNoise) is for listening: its artefacts
+# would be copied into the cloned voice and make it sound synthetic.
+GENTLE_CLEAN = "highpass=f=70,afftdn=nr=6:nf=-42:tn=1"
+
+
+def is_quiet(analysis: dict) -> bool:
+    """No noise measured (None: silences are pure silence) or a quiet room."""
+    n = (analysis or {}).get("noise_db")
+    return n is None or n <= QUIET_ROOM_DB
+
+
+def cloning_source(smp: dict) -> tuple[str, str]:
+    """(stored path, ffmpeg filters) of the version of a recording the voice is cloned from."""
+    if smp.get("raw_path"):
+        return smp["raw_path"], ("" if is_quiet(smp.get("analysis")) else GENTLE_CLEAN)
+    return smp["path"], ""
 MAX_UPLOAD = 60 * 1024 * 1024
 SAMPLE_RATE = 24000
 
@@ -114,6 +130,28 @@ async def _ffmpeg_text(args: list[str], timeout: float = 180) -> str:
     return text
 
 
+PROCESSED_TIP = ("This recording was already cleaned by the browser or recording app (its pauses are completely "
+                 "silent). The voice copies that processed sound and comes out artificial: record it again here (the "
+                 "studio now records your voice untouched) or with a phone's voice-recorder app, in a quiet room.")
+
+
+async def clipped_runs(path: Path) -> int:
+    """How many times the sound really hit the ceiling: runs of 3+ samples in a row at full scale (flattened,
+    distorted tops). A single peak touching 0 dB is not distortion: browsers' compressed recordings often have some."""
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "a.raw"
+        await _ffmpeg_text(["-y", "-i", str(path), "-ac", "1", "-f", "s16le", "-acodec", "pcm_s16le", str(raw)])
+        x = np.abs(np.fromfile(raw, dtype=np.int16).astype(np.int32))
+    top = x >= 32600
+    if not top.any():
+        return 0
+    edges = np.diff(np.concatenate(([0], top.astype(np.int8), [0])))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    return int(((ends - starts) >= 3).sum())
+
+
 async def analyse(path: Path) -> dict:
     """Speech time, loudness, background noise, clipping and source quality of one recording, with tips."""
     from app.services.media_render import probe
@@ -138,20 +176,26 @@ async def analyse(path: Path) -> dict:
     if mean is not None and mean > -12:
         tips.append("The voice is very loud: move the microphone a little further away.")
         score -= 10
-    if peak is not None and peak >= -0.3:
+    clips = await clipped_runs(path) if peak is not None and peak >= -0.3 else 0
+    if clips >= 5:
         tips.append("Some parts are clipped (distorted): keep the microphone further away or lower the input level.")
         score -= 25
-    if noise is not None and noise > -50:
+    if noise is not None and noise > -45:  # the hiss of a laptop microphone in a quiet room is about -50 dB
         tips.append("There is background noise (fan, AC, traffic or echo): record in a quieter room.")
-        score -= 25 if noise > -40 else 12
+        score -= 25 if noise > -38 else 10
     if rate and rate < 16000:
         tips.append("This recording is low quality (phone-call or voice-note quality): use a voice-recorder app.")
         score -= 20
     if duration and speech / duration < 0.45:
         tips.append("Most of this recording is silence.")
         score -= 10
+    processed = "-inf" in (stats or "") and speech > 5
+    if processed:
+        tips.append(PROCESSED_TIP)
+        score -= 20
     return {"seconds": round(duration, 1), "speech_seconds": round(speech, 1), "mean_db": mean, "peak_db": peak,
-            "noise_db": noise, "source_rate": rate or None, "score": max(0, score), "tips": tips}
+            "noise_db": noise, "source_rate": rate or None, "score": max(0, score), "tips": tips,
+            "processed": processed, "clipped_runs": clips}
 
 
 def _num(pattern: str, text: str) -> float | None:
@@ -243,6 +287,9 @@ async def rebuild(prof: VoiceProfile) -> None:
     speech = round(sum(float(s.get("speech_seconds") or 0) for s in samples), 1)
     best = max(samples, key=lambda s: (s["analysis"].get("score", 0), s.get("speech_seconds", 0)), default=None)
     tips = sorted({t for s in samples for t in (s["analysis"].get("tips") or [])})
+    if any(s["analysis"].get("processed") or (s["analysis"].get("noise_db") is None and "processed" not in s["analysis"])
+           for s in samples) and PROCESSED_TIP not in tips:  # older recordings were made with the browser's clean-up on
+        tips.insert(0, PROCESSED_TIP)
     if speech < MIN_SPEECH_S:
         tips.insert(0, f"Record at least {int(MIN_SPEECH_S - speech) + 1} more seconds of speech to make the voice.")
     elif speech < GOOD_SPEECH_S:
@@ -262,15 +309,15 @@ async def rebuild(prof: VoiceProfile) -> None:
             for k, smp in enumerate(ranked):
                 if total >= SOURCE_MAX_S:
                     break
-                quiet = (smp["analysis"].get("noise_db") or 0) <= QUIET_ROOM_DB
-                use_raw = bool(smp.get("raw_path")) and quiet  # a quiet room: as recorded sounds most like her
+                rel_src, gentle = cloning_source(smp)  # as she spoke: no noise-cancelled copy
                 src = Path(tmp) / f"s{k}.wav"
-                src.write_bytes(load(smp["raw_path"] if use_raw else smp["path"], "sample"))
+                src.write_bytes(load(rel_src, "sample"))
                 gain = -20.0 - float(smp["analysis"].get("mean_db") or -20.0)
                 part = Path(tmp) / f"p{k}.wav"
                 length = min(float(smp.get("seconds") or SOURCE_MAX_S), SOURCE_MAX_S - total)
-                await _to_wav(src, part, f"volume={max(-12.0, min(gain, 18.0)):.1f}dB,alimiter=limit=0.89",
-                              length=length, clean=("cleaned" not in smp and not use_raw))
+                level = f"volume={max(-12.0, min(gain, 18.0)):.1f}dB,alimiter=limit=0.89"
+                await _to_wav(src, part, f"{gentle},{level}" if gentle else level, length=length,
+                              clean=("cleaned" not in smp and not smp.get("raw_path")))
                 parts.append(part)
                 total += length
             ref = Path(tmp) / "ref.wav"
@@ -580,9 +627,9 @@ async def eleven_voice(cfg: ProviderConfig, prof: VoiceProfile) -> str:
     ranked = sorted(prof.samples or [], key=lambda s: (-s["analysis"].get("score", 0), -float(s.get("speech_seconds") or 0)))
     with tempfile.TemporaryDirectory() as tmp:
         for k, smp in enumerate(ranked[:4]):
-            quiet = (smp["analysis"].get("noise_db") or 0) <= QUIET_ROOM_DB
+            rel_src, _gentle = cloning_source(smp)
             src = Path(tmp) / f"s{k}.wav"
-            src.write_bytes(load(smp["raw_path"] if smp.get("raw_path") and quiet else smp["path"], "sample"))
+            src.write_bytes(load(rel_src, "sample"))
             mp3 = Path(tmp) / f"s{k}.mp3"
             await _ffmpeg_text(["-y", "-i", str(src), "-t", "180", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k", str(mp3)])
             files.append(("files", (f"{prof.speaker_name}-{k + 1}.mp3", mp3.read_bytes(), "audio/mpeg")))
