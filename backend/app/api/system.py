@@ -68,6 +68,8 @@ class PublishingIn(BaseModel):
     publish_held_posts: bool | None = None  # also send posts the checks would hold (too similar, low reviewer score)
     blog_autopilot: BlogAutopilotIn | None = None
     approve_waiting: bool = False  # with auto_approve_posts: also approve the posts already waiting
+    post_audit_hours: int | None = Field(None, ge=1, le=336)  # the check looks at posts published this recently
+    post_audit_auto: bool | None = None  # also run the check on its own every few hours (off by default)
 
 
 async def _waiting(ctx: Context) -> list[Post]:
@@ -81,6 +83,42 @@ async def waiting_summary(ctx: Context = Depends(require("content.view"))):
     rows = await _waiting(ctx)
     ok = [p for p in rows if not hold_reasons(p, ctx.org)]
     return {"waiting": len(rows), "would_approve": len(ok)}
+
+
+@router.post("/organization/publishing/audit")
+async def start_post_audit(ctx: Context = Depends(require("content.approve"))):
+    """Check published posts now (a background task; its result lists what's being replaced)."""
+    import uuid as _uuid
+
+    from app.services.jobs import enqueue
+
+    job = await enqueue(ctx.session, "post.audit", ctx.org_id, {}, dedupe_key=f"audit:{_uuid.uuid4().hex[:10]}",
+                        created_by=ctx.user.id)
+    await ctx.session.commit()
+    return {"job_id": str(job.id)}
+
+
+@router.get("/organization/publishing/delete-by-hand")
+async def delete_by_hand(ctx: Context = Depends(require("content.view"))):
+    """Old versions to delete by hand: their corrected versions are live, but the platform didn't let the app delete them."""
+    from app.services import post_audit
+
+    return {"items": await post_audit.delete_by_hand(ctx.session)}
+
+
+@router.post("/organization/publishing/delete-by-hand/{post_id}/done")
+async def deleted_by_hand(post_id: str, ctx: Context = Depends(require("content.approve"))):
+    """A person deleted the old version on the platform."""
+    from app.services.content import add_activity
+
+    p = await ctx.session.get(Post, post_id)
+    if p is None or not (p.meta or {}).get("delete_by_hand"):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Nothing to delete by hand for this post.")
+    p.status = "removed"
+    p.meta = {k: v for k, v in (p.meta or {}).items() if k != "delete_by_hand"}
+    add_activity(ctx.session, p, "removed", "Deleted on the platform by hand", user=ctx.user)
+    await ctx.session.commit()
+    return {"ok": True}
 
 
 @router.patch("/organization/publishing")

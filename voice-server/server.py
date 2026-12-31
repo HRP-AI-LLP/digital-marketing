@@ -21,11 +21,12 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import prosody
@@ -308,6 +309,52 @@ async def tts(body: TtsIn):
     except Exception as e:  # noqa: BLE001
         raise HTTPException(500, f"Couldn't speak this text: {e}") from e
     return Response(wav, media_type="audio/wav", headers={"X-Seconds": f"{time.time() - t0:.1f}"})
+
+
+# Speaking long text can take minutes, and the Cloudflare tunnel cuts any request after 100 seconds (error 524).
+# So the studio starts the work here and asks for the result: POST /tts/jobs, then GET /tts/jobs/{id}.
+_tts_jobs: dict[str, dict] = {}
+_tts_jobs_lock = threading.Lock()
+
+
+def _run_tts_job(jid: str, body: "TtsIn", lang: str) -> None:
+    try:
+        rdir = ensure_refs(body.voice_id)
+        wav = speak(body.text, rdir, lang, body.exaggeration, body.cfg_weight, body.engine)
+        with _tts_jobs_lock:
+            _tts_jobs[jid].update(state="done", wav=wav, finished=time.time())
+    except Exception as e:  # noqa: BLE001
+        with _tts_jobs_lock:
+            _tts_jobs[jid].update(state="error", error=str(e)[:500], finished=time.time())
+
+
+@app.post("/tts/jobs")
+async def tts_job_start(body: TtsIn):
+    if not _vpath(body.voice_id).exists():
+        raise HTTPException(404, "unknown voice")
+    lang = body.language if body.language in LANGS else "en"
+    now = time.time()
+    with _tts_jobs_lock:
+        for k in [k for k, v in _tts_jobs.items() if now - v.get("finished", now) > 3600 or now - v["started"] > 7200]:
+            _tts_jobs.pop(k, None)  # results nobody collected
+        jid = uuid.uuid4().hex
+        _tts_jobs[jid] = {"state": "working", "started": now}
+    threading.Thread(target=_run_tts_job, args=(jid, body, lang), daemon=True).start()
+    return {"id": jid}
+
+
+@app.get("/tts/jobs/{jid}")
+async def tts_job_result(jid: str):
+    with _tts_jobs_lock:
+        job = _tts_jobs.get(jid)
+        if job is None:
+            raise HTTPException(404, "unknown job")
+        if job["state"] == "working":
+            return JSONResponse({"state": "working", "seconds": round(time.time() - job["started"], 1)}, status_code=202)
+        _tts_jobs.pop(jid, None)
+    if job["state"] == "error":
+        raise HTTPException(500, f"Couldn't speak this text: {job['error']}")
+    return Response(job["wav"], media_type="audio/wav", headers={"X-Seconds": f"{job['finished'] - job['started']:.1f}"})
 
 
 if __name__ == "__main__":

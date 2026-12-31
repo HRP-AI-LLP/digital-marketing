@@ -1005,6 +1005,14 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
         ids = [str(a.id) for a in (assets or []) if getattr(a, "id", None)]
         if ids:
             post.media_ids = ids
+            from app.services import media_check
+
+            problems = await media_check.check_post(session, post)
+            if problems:  # the evaluator looked at the files: hold for a person instead of publishing
+                add_warning(post, "Media check: " + "; ".join(problems) + ".")
+                set_meta(post, held_reason="media_check", media_problems=problems)
+            else:
+                post.meta = {k: v for k, v in (post.meta or {}).items() if k != "media_problems"}
             for a in assets or []:  # e.g. team scenes made without people (no reference-photo image service)
                 note = (getattr(a, "meta", None) or {}).get("team_note")
                 if note:
@@ -1012,7 +1020,8 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
                     break
             return
         err = "no media was produced"
-    except ImportError:
+    except ImportError as e:
+        log.warning("media studio import failed: %s", e)
         err = "the media studio isn't available yet"
     except WaitForNetwork:
         raise  # the server is busy: the job comes back later and builds the media then

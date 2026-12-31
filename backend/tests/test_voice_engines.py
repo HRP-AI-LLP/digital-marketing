@@ -234,3 +234,58 @@ async def test_only_real_clipping_counts(tmp_path):
                    capture_output=True)  # driven far past full scale: flat tops
     assert await vc.clipped_runs(ok) < 5
     assert await vc.clipped_runs(bad) >= 5
+
+
+async def test_long_takes_use_the_job_api(monkeypatch, tmp_path):
+    """Start, then collect: a long take never sits in one request (Cloudflare cuts those at 100 s with 524)."""
+    import httpx
+
+    from app.services import voice_clone
+
+    monkeypatch.setattr(voice_clone, "TTS_POLL_S", 0.01)
+    polls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/tts/jobs":
+            return httpx.Response(200, json={"id": "j1"})
+        if req.url.path == "/tts/jobs/j1":
+            polls["n"] += 1
+            if polls["n"] < 3:
+                return httpx.Response(202, json={"state": "working"})
+            return httpx.Response(200, content=b"RIFF....WAVE", headers={"content-type": "audio/wav"})
+        return httpx.Response(500)
+
+    class Cfg:
+        settings = {"base_url": "https://voice.example"}
+        secrets_encrypted = None
+
+    monkeypatch.setattr(voice_clone, "_base", lambda cfg: "https://voice.example")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        r = await voice_clone._tts_request(c, Cfg(), {"voice_id": "v", "text": "hi"}, deadline=30)
+    assert r.status_code == 200 and r.content.startswith(b"RIFF") and polls["n"] == 3
+
+    def old_server(req: httpx.Request) -> httpx.Response:  # no job API: the plain request is used
+        if req.url.path == "/tts/jobs":
+            return httpx.Response(404, json={"detail": "Not Found"})
+        return httpx.Response(200, content=b"RIFF....WAVE")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(old_server)) as c:
+        r = await voice_clone._tts_request(c, Cfg(), {"voice_id": "v", "text": "hi"}, deadline=30)
+    assert r.content.startswith(b"RIFF")
+
+
+async def test_media_check_catches_a_silent_lesson(tmp_path):
+    import subprocess
+
+    from app.services import media_check
+    from app.services.media_render import ffmpeg_exe
+
+    silent, voiced = tmp_path / "silent.mp4", tmp_path / "voiced.mp4"
+    base = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x224488:s=320x180:d=12"]
+    subprocess.run(base + ["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "12", "-shortest", str(silent)], check=True)
+    subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=220:d=12", "-shortest", str(voiced)], check=True)
+    bad = await media_check.check_video(silent, voice=True, voice_meta={"voice_provider": "voice_clone"})
+    assert any("silent" in p for p in bad)
+    assert await media_check.check_video(voiced, voice=True, voice_meta={"voice_provider": "voice_clone"}) == []
+    assert any("missing" in p for p in await media_check.check_video(voiced, voice=True, voice_meta={"voice_provider": None}))
+    assert await media_check.check_video(silent, voice=False) == []  # a video meant to be silent is fine

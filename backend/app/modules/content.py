@@ -199,6 +199,22 @@ async def publish(ctx: JobContext) -> dict | None:
     except ImportError:
         return await _to_manual(ctx, post, account, "Automatic publishing isn't set up yet.")
 
+    # The evaluator looks at the media files once more right before they go out (a silent or broken video is held).
+    if post.media_ids and not (post.meta or {}).get("media_check_ok_by"):
+        from app.services import media_check
+
+        problems = await media_check.check_post(s, post)
+        if problems:
+            post.status = "in_review"
+            post.error = "Held before publishing: " + "; ".join(problems) + "."
+            post.meta = {**(post.meta or {}), "held_reason": "media_check", "media_problems": problems}
+            svc.add_activity(s, post, "held", post.error)
+            await s.commit()
+            await _notify(org_id, "post_review", f"A {label} post was held before publishing",
+                          f"{post.error}\n\nMake the media again (Regenerate), or approve it if it's fine.",
+                          link=f"/posts/{post.id}")
+            return {"status": "in_review", "media_problems": problems}
+
     # Claim the post under a row lock so two jobs can never publish it twice. A post already in
     # 'publishing' may only be resumed by the same job (a retry), never by a duplicate job.
     post_id, account_id, job_key = post.id, account.id, str(ctx.job_id)
@@ -301,6 +317,13 @@ async def publish(ctx: JobContext) -> dict | None:
     await _notify(org_id, "post_published", f"Published on {account.name}",
                   (post.title or post.text or "")[:300], link=external_url or f"/posts/{post.id}")
     await _hook("post.published", post, account_name=account.name)
+    if (post.meta or {}).get("replaces_post_id"):  # a corrected version is live: the old one goes
+        try:
+            from app.services import post_audit
+
+            await post_audit.after_replacement_published(s, post)
+        except Exception:
+            log.exception("couldn't retire the old version of post %s", post.id)
     return {"status": "published", "external_id": post.external_id, "external_url": external_url,
             **({"resumed": resumed} if resumed else {})}
 
@@ -503,3 +526,33 @@ async def daily_digest() -> None:
             await daily_digest_for(org_id)
         except Exception:
             log.exception("daily digest failed for org %s", org_id)
+
+
+# ------------------------------------------------------------------ after-publish audit
+async def post_audit_for(org_id: uuid.UUID, now: datetime | None = None, *, manual: bool = False) -> dict | None:
+    """Look again at what this organisation published recently; replace anything with a gap (see post_audit)."""
+    from app.services import post_audit
+
+    async with SessionLocal() as s:
+        set_tenant(s, org_id)
+        org = await s.get(Organization, org_id)
+        if org is None:
+            return None
+        return await post_audit.audit_org(s, org, now or datetime.now(UTC), manual=manual)
+
+
+@handler("post.audit")
+async def post_audit_job(ctx: JobContext) -> dict | None:
+    """"Check published posts now": the same check, started by a person."""
+    await ctx.session.commit()
+    return await post_audit_for(ctx.org_id, manual=True)
+
+
+@periodic(3 * 3600, name="post_audit")
+async def post_audit_run() -> None:
+    """Only for organisations that turned the automatic check on (off by default)."""
+    for org_id in await org_ids_active():
+        try:
+            await post_audit_for(org_id)
+        except Exception:
+            log.exception("post audit failed for org %s", org_id)

@@ -107,7 +107,10 @@ async def approve_by_id(session: AsyncSession, post_id: str | uuid.UUID, user, v
         # Late (the app was off, or it waited for approval): it goes out now, gently spaced per account.
         post.scheduled_at = now + timedelta(minutes=1)
         note = " Its time has passed, so it will go out in about a minute."
+    held_by_check = (post.meta or {}).get("held_reason") == "media_check"
     post.meta = {k: v for k, v in (post.meta or {}).items() if k not in ("held_reason", "overdue_reminded", "catch_up_at")}
+    if held_by_check:  # a person looked at what the media check found and approved it anyway
+        post.meta = {**post.meta, "media_check_ok_by": str(getattr(user, "id", "") or via)}
 
     post.status = "scheduled"
     post.error = None

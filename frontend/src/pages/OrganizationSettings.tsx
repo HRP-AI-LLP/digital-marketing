@@ -5,6 +5,7 @@ import { api, refreshSession, type OrgContact, type Organization } from "../api/
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, Card, Field, Input, PageHeader, Select, Spinner, Textarea, Toggle } from "../components/ui";
 import { useSystemStatus, type BlogAutopilot } from "../components/SystemBanner";
+import { useJob, type Job } from "../api/hooks";
 import { useEmailSetup } from "../components/EmailDialog";
 
 export const TIMEZONES = [
@@ -169,7 +170,7 @@ function AutoApprovalSettings() {
   });
   const save = useMutation({
     mutationFn: (json: { auto_approve_posts?: boolean; auto_publish_articles?: boolean; approve_waiting?: boolean;
-                         publish_held_posts?: boolean; blog_autopilot?: BlogAutopilot }) =>
+                         publish_held_posts?: boolean; blog_autopilot?: BlogAutopilot; post_audit_hours?: number; post_audit_auto?: boolean }) =>
       api<{ approved: number; still_waiting: number }>("/organization/publishing", { method: "PATCH", json }),
     onSuccess: (r, v) => {
       if (v.approve_waiting) setMsg(`Approved ${r.approved} waiting post${r.approved === 1 ? "" : "s"}.`
@@ -228,6 +229,8 @@ function AutoApprovalSettings() {
             connection (Settings → Integrations → Website). Lower-scoring articles stay drafts for you to improve.
           </p>
         </div>
+        <PostAuditSettings hours={cfg.post_audit_hours ?? 48} auto={!!cfg.post_audit_auto} disabled={!canPosts || busy}
+          onSave={(b) => { setMsg(null); save.mutate(b); }} />
         <BlogAutopilotSettings cfg={cfg.blog_autopilot} disabled={!(can("org.settings.manage") && can("seo.manage")) || busy}
           onSave={(b) => { setMsg(null); save.mutate({ blog_autopilot: b }); }} />
       </div>
@@ -519,6 +522,82 @@ export default function OrganizationSettings() {
           )}
         </form>
       </div>
+    </div>
+  );
+}
+
+
+type HandDelete = { post_id: string; title: string | null; platform: string; old_url: string | null; new_url: string | null; why: string };
+
+/** After-publish check: posts that went out recently are looked at again and replaced when something is wrong.
+ * Run it any time with the button; the automatic run every few hours is off unless turned on. */
+function PostAuditSettings({ hours, auto, disabled, onSave }: { hours: number; auto: boolean; disabled: boolean;
+                                                               onSave: (b: { post_audit_hours?: number; post_audit_auto?: boolean }) => void }) {
+  const { can } = useAuth();
+  const [h, setH] = useState<string | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [result, setResult] = useState<Job | null>(null);
+  const list = useQuery({ queryKey: ["delete-by-hand"], queryFn: () => api<{ items: HandDelete[] }>("/organization/publishing/delete-by-hand") });
+  const done = useMutation({ mutationFn: (id: string) => api(`/organization/publishing/delete-by-hand/${id}/done`, { method: "POST" }),
+    onSuccess: () => list.refetch() });
+  const start = useMutation({ mutationFn: () => api<{ job_id: string }>("/organization/publishing/audit", { method: "POST" }),
+    onSuccess: (r) => { setResult(null); setJobId(r.job_id); } });
+  const job = useJob(jobId, (j) => { setResult(j); setJobId(null); void list.refetch(); });
+  const running = !!jobId && job?.status !== "done" && job?.status !== "failed";
+  const items = list.data?.items ?? [];
+  const r = result?.result as { checked?: number; replacing?: number; hours?: number; problems?: { title: string; url: string; problems: string[] }[] } | null | undefined;
+  return (
+    <div>
+      <div className="font-medium">Check published posts</div>
+      <p className="mt-1 text-xs text-muted">
+        Looks again at posts already published: a video without sound or voice-over, a black or broken video, an empty
+        post, a missing title or placeholder text. A post with a problem gets a corrected version, written and made again
+        and published on its own; the old one is then deleted on the platform. When the platform doesn't let the app
+        delete it, it's listed below (and you're notified) so you can delete it yourself.
+      </p>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+        <span>Look at posts published in the last</span>
+        <input type="number" min={1} max={336} className="w-20 rounded-md border border-line px-2 py-1" disabled={disabled}
+          value={h ?? String(hours)} onChange={(e) => setH(e.target.value)}
+          onBlur={() => { const n = Math.max(1, Math.min(336, Number(h ?? hours) || 48)); setH(null); if (n !== hours) onSave({ post_audit_hours: n }); }} />
+        <span>hours</span>
+        {can("content.approve") && <Button variant="secondary" className="h-8 px-3 text-sm" disabled={running || start.isPending}
+          onClick={() => start.mutate()}>{running ? (job?.progress || "Checking…") : "Check published posts now"}</Button>}
+      </div>
+      {start.error && <div className="mt-2"><Alert>{(start.error as Error).message}</Alert></div>}
+      {result?.status === "failed" && <div className="mt-2"><Alert>{result.error}</Alert></div>}
+      {r && result?.status === "done" && (
+        <div className="mt-2"><Alert tone="info">
+          Checked {r.checked ?? 0} posts from the last {r.hours ?? hours} hours. {r.replacing ? `${r.replacing} had a problem and are being replaced:` : "No problems found."}
+          {(r.problems ?? []).length > 0 && (
+            <ul className="mt-1 list-disc pl-5">{(r.problems ?? []).map((p) => (
+              <li key={p.url}><a className="underline" href={p.url} target="_blank" rel="noreferrer">{p.title}</a>: {p.problems.join("; ")}</li>
+            ))}</ul>
+          )}
+        </Alert></div>
+      )}
+      <div className="mt-3">
+        <Toggle checked={auto} disabled={disabled} onChange={(v) => onSave({ post_audit_auto: v })}
+          label="Also check automatically every few hours" />
+        <p className="mt-1 text-xs text-muted">Off by default. When on, each new post is checked once after it's published.</p>
+      </div>
+      {items.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm">
+          <div className="font-medium">Delete these old versions by hand ({items.length})</div>
+          <p className="mt-1 text-xs text-slate-700">Their corrected versions are already live. The platform didn't let the app delete the old ones.</p>
+          <ul className="mt-2 space-y-2">
+            {items.map((x) => (
+              <li key={x.post_id} className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{x.title || "Post"}</span>
+                {x.old_url && <a className="text-primary-700 underline" href={x.old_url} target="_blank" rel="noreferrer">old version (delete)</a>}
+                {x.new_url && <a className="text-muted underline" href={x.new_url} target="_blank" rel="noreferrer">corrected version</a>}
+                {can("content.approve") && <Button variant="ghost" className="h-7 px-2 text-xs" disabled={done.isPending}
+                  onClick={() => done.mutate(x.post_id)}>I deleted it</Button>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

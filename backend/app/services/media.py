@@ -56,6 +56,18 @@ from app.services.platforms import PLATFORMS
 log = logging.getLogger("media")
 
 
+TRANSIENT_VOICE = ("524", "timed out", "timeout", "isn't answering", "can't be reached", "busy", "502", "503", "504")
+
+
+def voice_failed(e: BaseException) -> Exception:
+    """What to raise when a narrated video's voice-over can't be made: wait and try again for a passing problem
+    (the voice server busy or slow, a tunnel timeout), otherwise a clear error. Never a silent video."""
+    msg = str(e)[:240] or type(e).__name__
+    if any(w in msg.lower() for w in TRANSIENT_VOICE):
+        return WaitForNetwork(900, f"The voice-over couldn't be made yet ({msg}). Trying again in 15 minutes")
+    return MediaUnavailable(f"The voice-over couldn't be made: {msg}")
+
+
 class MediaUnavailable(Exception):
     def __init__(self, message: str):
         super().__init__(message)
@@ -1228,9 +1240,7 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
             except WaitForNetwork:
                 raise  # the custom voice's computer is off: the post waits for it
             except Exception as e:  # noqa: BLE001
-                voice_note = f"Voice-over unavailable: {str(e)[:200]}"
-                log.info(voice_note)
-                clips = [None] * len(script)
+                raise voice_failed(e) from e  # never a narrated video without its voice
         # 2. pacing: the voice drives each scene; the hook stays short
         durations = []
         for i, (s, c) in enumerate(zip(script, clips)):
@@ -1458,8 +1468,7 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
         except WaitForNetwork:
             raise  # the custom voice's computer is off: the post waits for it
         except Exception as e:  # noqa: BLE001
-            voice_note = f"Voice-over unavailable: {str(e)[:200]}"
-            log.info(voice_note)
+            raise voice_failed(e) from e  # never a lesson without its voice
         ctx = {"course": meta.get("course_title") or "", "lang": lang, "module": meta.get("module") or "",
                "lesson_label": (f"Lesson {meta.get('lesson')}" + (f"/{meta.get('lessons_total')}" if meta.get("lessons_total") else "")),
                "total": len(script), "next_title": meta.get("next_title"),

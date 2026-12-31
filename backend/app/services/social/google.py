@@ -300,6 +300,23 @@ async def publish(session, post: Post, account: SocialAccount, media: list[Media
     raise PublishError("The Google connection itself can't be posted to. Pick a Business Profile location or YouTube channel.")
 
 
+async def delete(session, post: Post, account: SocialAccount) -> None:
+    """Delete a published YouTube video (needs the full YouTube permission: Settings → Social accounts → connect
+    Google with "Reply to YouTube comments"). Business Profile posts aren't deleted from here."""
+    if account.platform != "youtube":
+        raise PublishError("Google Business Profile posts can't be deleted from the app. Delete it on Google itself.")
+    tok = await _token(session)
+    async with net.client() as c:
+        r = await c.delete(f"{YOUTUBE_API}/videos", params={"id": post.external_id}, headers=_bearer(tok))
+    if r.status_code == 404:
+        return  # already gone
+    if r.status_code in (401, 403):
+        raise PublishError("YouTube didn't allow deleting this video: the Google connection doesn't have the full "
+                           "YouTube permission (" + common.error_message(r)[:160] + "). Connect Google again with "
+                           "\"Reply to YouTube comments\" turned on, or delete it on YouTube yourself.")
+    common.raise_for(r, "YouTube delete")
+
+
 async def fetch_metrics(session, post: Post, account: SocialAccount) -> dict | None:
     if account.platform != "youtube" or not post.external_id:
         return None  # Business Profile post insights are no longer offered by the API

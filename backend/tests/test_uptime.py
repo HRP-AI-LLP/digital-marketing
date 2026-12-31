@@ -111,7 +111,8 @@ async def test_network_error_detection():
     assert not uptime.is_network_error(ValueError("bad json"))
     assert uptime.publishing_settings(None) == {"catch_up_gap_minutes": 20, "wake_for_posts": False,
                                                 "auto_approve_posts": False, "auto_publish_articles": False,
-                                                "publish_held_posts": False,
+                                                "publish_held_posts": False, "post_audit_hours": 48,
+                                                "post_audit_auto": False,
                                                 "blog_autopilot": {"enabled": False, "days": [0, 3], "time": "10:00"}}
 
 

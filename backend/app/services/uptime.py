@@ -86,7 +86,15 @@ def publishing_settings(org: Organization | None) -> dict:
             "auto_approve_posts": bool(cfg.get("auto_approve_posts", False)),
             "auto_publish_articles": bool(cfg.get("auto_publish_articles", False)),
             "publish_held_posts": bool(cfg.get("publish_held_posts", False)),
+            "post_audit_hours": _audit_hours(org),
+            "post_audit_auto": bool(cfg.get("post_audit_auto", False)),
             "blog_autopilot": {k: v for k, v in blog_settings(org).items() if k != "last_run"}}
+
+
+def _audit_hours(org: Organization | None) -> int:
+    from app.services import post_audit
+
+    return post_audit.hours(org)
 
 
 def blog_settings(org: Organization | None) -> dict:

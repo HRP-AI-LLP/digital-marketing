@@ -522,6 +522,32 @@ def _script_header(prof: VoiceProfile) -> str:
     return base64.b64encode(json.dumps(lines, ensure_ascii=False).encode()).decode()
 
 
+TTS_POLL_S = 3.0
+
+
+async def _tts_request(c: httpx.AsyncClient, cfg: ProviderConfig, body: dict, deadline: float) -> httpx.Response:
+    """Speak through the voice server's job API (start, then collect), so a long take never hits the tunnel's
+    100-second limit (Cloudflare 524). An older voice server without it gets the plain request."""
+    import asyncio
+    import time as _time
+
+    base = _base(cfg)
+    r = await c.post(f"{base}/tts/jobs", json=body)
+    if r.status_code in (404, 405) and "unknown voice" not in r.text:
+        return await c.post(f"{base}/tts", json=body)  # older voice server
+    if r.status_code >= 400 or r.content[:4] == b"RIFF":
+        return r
+    jid = r.json().get("id")
+    end = _time.monotonic() + deadline
+    while True:
+        await asyncio.sleep(TTS_POLL_S)
+        r = await c.get(f"{base}/tts/jobs/{jid}")
+        if r.status_code != 202:
+            return r
+        if _time.monotonic() > end:
+            raise VoiceError(f"The voice server is still busy after {deadline / 60:.0f} minutes (timed out).")
+
+
 async def speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Path, engine: str = "chatterbox") -> None:
     """Text → WAV in the custom voice, from the voice server. Uploads the reference clip the first time."""
     if not prof.reference_path:
@@ -534,13 +560,13 @@ async def speak(cfg: ProviderConfig, prof: VoiceProfile, text: str, out_wav: Pat
     timeout = httpx.Timeout(max(600.0, 60 + len(text) * 0.6), connect=15)  # first upload: clips are picked
     try:
         async with httpx.AsyncClient(timeout=timeout, headers=_headers(cfg)) as c:
-            r = await c.post(f"{_base(cfg)}/tts", json=body)
-            if r.status_code == 404:  # the server doesn't have this voice yet (or it changed): send the clip
+            r = await _tts_request(c, cfg, body, deadline=float(timeout.read or 600) * 2)
+            if r.status_code == 404 and "unknown voice" in r.text:  # the server doesn't have this voice yet: send it
                 up = await c.put(f"{_base(cfg)}/voices/{vid}", content=load(prof.reference_path, "reference"),
                                  headers={"Content-Type": "audio/wav", "X-Script": _script_header(prof)})
                 if up.status_code >= 400:
                     raise VoiceError(f"The voice server refused the voice sample: {up.status_code} {up.text[:200]}")
-                r = await c.post(f"{_base(cfg)}/tts", json=body)
+                r = await _tts_request(c, cfg, body, deadline=float(timeout.read or 600) * 2)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
         raise VoiceOffline(f"The voice server at {_base(cfg)} can't be reached ({type(e).__name__}). "
                            "Is the computer on and the voice server running?") from e

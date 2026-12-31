@@ -17,7 +17,7 @@ export type SystemStatus = {
   recent_downtime: { reason: string; started_at: string; ended_at: string }[];
   catching_up: { id: string; platform_label: string; title: string; due_at: string; posting_at: string; status: string }[];
   settings: { catch_up_gap_minutes: number; wake_for_posts: boolean; auto_approve_posts: boolean; auto_publish_articles: boolean;
-    publish_held_posts: boolean; blog_autopilot: BlogAutopilot };
+    publish_held_posts: boolean; blog_autopilot: BlogAutopilot; post_audit_hours?: number; post_audit_auto?: boolean };
 };
 
 export function useSystemStatus() {
