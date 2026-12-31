@@ -158,6 +158,62 @@ MODELS_3D = {"sf3d": (os.environ.get("SF3D_URL", "http://127.0.0.1:8768"), "sf3d
              "hunyuan3d": (os.environ.get("HUNYUAN3D_URL", "http://127.0.0.1:8769"), "hunyuan3d")}
 
 
+NEED_FREE_GB = float(os.environ.get("VOICE_NEEDS_FREE_GB", "1.5"))
+COMFY_URLS = [u for u in [os.environ.get("COMFY_URL", ""), "http://127.0.0.1:8000", "http://127.0.0.1:8188"] if u]
+
+
+def _post(url: str, body: dict | None = None, timeout: float = 8) -> bool:
+    import json as _json
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(url, data=_json.dumps(body or {}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status < 400
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _free_gb() -> float | None:
+    try:
+        import torch
+
+        return torch.cuda.mem_get_info(0)[0] / 2**30 if torch.cuda.is_available() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def make_room(need_indic: bool = False) -> None:
+    """Before speaking: if the GPU is (nearly) full, ask the other GPU programs on this computer to let go of their
+    models (the 3D helpers, ComfyUI, and IndicF5 when no Hindi is needed). With the GPU full, Windows moves part of
+    Chatterbox into ordinary memory and it speaks 10-20x slower than normal."""
+    free = _free_gb()
+    if free is None or free >= NEED_FREE_GB:
+        return
+    freed = []
+    for name, (base, _folder) in MODELS_3D.items():
+        if _post(f"{base}/unload"):
+            freed.append(name)
+    for u in COMFY_URLS:
+        if _post(f"{u}/free", {"unload_models": True, "free_memory": True}):
+            freed.append("ComfyUI")
+            break
+    if not need_indic and _post(f"{INDICF5}/unload"):
+        freed.append("IndicF5")
+    try:
+        import torch
+
+        torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(1.5)
+    after = _free_gb()
+    tlog(f"GPU nearly full ({free:.1f} GB free): asked {', '.join(freed) or 'nobody'} to free memory; now "
+         f"{after:.1f} GB free" + ("" if (after or 0) >= NEED_FREE_GB else
+                                    " - still full: close other programs using the GPU"))
+
+
 def helper_ok(base: str) -> bool:
     import urllib.request
 
@@ -236,6 +292,7 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
         _waiting[0] -= 1
         waited = time.time() - t_wait
         _busy.update(since=time.time(), chars=len(text), engine=engine)
+        make_room(need_indic=engine == "indicf5" and language == "hi")
         used = {"chatterbox": 0.0, "indicf5": 0.0}
         try:
             for p in pieces:

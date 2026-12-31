@@ -89,6 +89,27 @@ def _unload_when_idle() -> None:
 threading.Thread(target=_unload_when_idle, daemon=True).start()
 
 
+@app.post("/unload")
+def unload():
+    """The voice server needs the GPU memory: free the model now (it loads again on the next request)."""
+    global _pipe
+    if _pipe is None or _lock.locked():
+        return {"freed": False}
+    with _lock:
+        _pipe = None
+        try:
+            import gc
+
+            import torch
+
+            gc.collect()
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+    print("Model freed from the GPU (asked by the voice server).")
+    return {"freed": True}
+
+
 @app.get("/health")
 def health():
     return {"ok": True, "model": f"{REPO}/{SUBFOLDER}", "loaded": _pipe is not None}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import os
 import threading
+import time
 
 import numpy as np
 import soundfile as sf
@@ -45,12 +46,48 @@ class SpeakIn(BaseModel):
 def _speak(body: SpeakIn) -> bytes:
     with _lock:
         audio = model()(body.text, ref_audio_path=body.ref_audio, ref_text=body.ref_text)
+        _last_use[0] = time.time()
     audio = np.asarray(audio)
     if audio.dtype == np.int16:
         audio = audio.astype(np.float32) / 32768.0
     buf = io.BytesIO()
     sf.write(buf, audio.astype(np.float32), 24000, format="WAV", subtype="PCM_16")
     return buf.getvalue()
+
+
+# ---- GPU sharing: loaded on the first Hindi sentence, freed after some idle minutes or when the voice server asks
+IDLE_S = int(os.environ.get("INDICF5_IDLE_SECONDS", "600"))
+_last_use = [0.0]
+
+
+def _unload_when_idle() -> None:
+    while True:
+        time.sleep(30)
+        if _model is not None and _last_use[0] and time.time() - _last_use[0] > IDLE_S and not _lock.locked():
+            unload()
+
+
+threading.Thread(target=_unload_when_idle, daemon=True).start()
+
+@app.post("/unload")
+def unload():
+    """The voice server needs the GPU memory: free the model now (it loads again on the next request)."""
+    global _model
+    if _model is None or _lock.locked():
+        return {"freed": False}
+    with _lock:
+        _model = None
+        try:
+            import gc
+
+            import torch
+
+            gc.collect()
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+    print("Model freed from the GPU (asked by the voice server).")
+    return {"freed": True}
 
 
 @app.get("/health")
@@ -71,7 +108,6 @@ async def speak(body: SpeakIn):
 if __name__ == "__main__":
     import uvicorn
 
-    print(f"Loading {REPO} (the first start downloads about 1.4 GB)...")
-    model()
-    print(f"IndicF5 ready on http://127.0.0.1:{PORT}")
+    print(f"IndicF5 ready on http://127.0.0.1:{PORT} (the model loads on the first Hindi sentence; the first time "
+          "it downloads about 1.4 GB)")
     uvicorn.run(app, host="127.0.0.1", port=PORT)
