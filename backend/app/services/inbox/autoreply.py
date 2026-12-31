@@ -180,6 +180,12 @@ async def process(session: AsyncSession, org_id: uuid.UUID) -> dict:
         if st.get("state") in ("drafted", "sent", "skipped") or (st.get("state") == "failed" and st.get("tries", 0) >= 2):
             continue
         why = _why_not(item, cfg, now, started)
+        if not why and item.social_account_id:  # never an automatic reply on a children's channel
+            from app.models import SocialAccount
+            from app.services.kids import is_kids_account
+
+            if is_kids_account(await session.get(SocialAccount, item.social_account_id)):
+                why = "needs a person"
         if why:
             if why in ("needs a person", "too old", "before auto-replies were on", "sentiment off", "empty"):
                 _mark(item, state="skipped", reason=why)

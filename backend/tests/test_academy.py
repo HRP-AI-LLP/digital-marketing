@@ -249,7 +249,7 @@ async def test_youtube_lesson_is_long_form(monkeypatch):
         async def put(self, url, content=None, headers=None):
             return Resp(200, {"id": "vid1"})
 
-    async def tok(session):
+    async def tok(session, account=None):
         return "t"
 
     monkeypatch.setattr(google, "_token", tok)

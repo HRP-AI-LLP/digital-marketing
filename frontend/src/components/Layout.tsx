@@ -2,7 +2,7 @@ import { useState } from "react";
 import { usePrefs } from "../prefs/PrefsContext";
 import { langInfo } from "../prefs/i18n";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
-import { Network,
+import { Network, Baby,
   CalendarDays, CheckCheck, ChevronsUpDown, FileText, Gauge, History, Image, KeyRound,
   LineChart, LogOut, Menu, Plug, Coins, Radar, Settings, ShieldCheck, Bell, Users as UsersIcon, X, Globe2, ListChecks, Cpu,
   Palette, Clock, Share2, FileDown, Inbox as InboxIcon, Lightbulb, Megaphone, Bot, Ear, ScanSearch, KeySquare, Link2, MousePointerClick, Webhook,
@@ -30,6 +30,7 @@ export const NAV: Group[] = [
       { to: "/posts", label: "All posts", icon: ListChecks, perm: "content.view" },
       { to: "/media", label: "Media studio", icon: Image, perm: "media.manage" },
       { to: "/academy", label: "Academy", icon: GraduationCap, perm: "content.view" },
+      { to: "/kids", label: "Kids Social", icon: Baby, perm: "kids.view" },
       { to: "/link-in-bio", label: "Link in bio", icon: Link2, perm: "linkinbio.manage" },
       { to: "/seo", label: "SEO articles", icon: FileText, perm: "seo.view" },
     ],

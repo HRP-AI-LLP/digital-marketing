@@ -180,6 +180,15 @@ async def publish(ctx: JobContext) -> dict | None:
         await _hook("post.failed", post)
         return {"status": "failed"}
 
+    from app.services import kids as _kids
+
+    if (why := _kids.publish_guard(post, account)):  # kids posts only on kids channels, and only kids posts there
+        post.status, post.error = "failed", why
+        svc.add_activity(s, post, "publish_failed", why)
+        await s.commit()
+        await _notify(org_id, "post_failed", f"A {label} post couldn't be published", why, link=f"/posts/{post.id}")
+        return {"status": "failed"}
+
     # Platforms without an API (or accounts set to manual): hand over to a person.
     if post.platform in svc.MANUAL_PLATFORMS or account.platform in svc.MANUAL_PLATFORMS or account.status == "manual":
         return await _to_manual(ctx, post, account, "This account is published by hand.")

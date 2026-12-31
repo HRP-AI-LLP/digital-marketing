@@ -31,8 +31,8 @@ def check(r: httpx.Response, what: str) -> dict:
     return common.ok_json(r, what)
 
 
-async def _granted_scope(session) -> str | None:
-    holder = await google.google_account(session)
+async def _granted_scope(session, account=None) -> str | None:
+    holder = await google.holder_for(session, account)
     return account_tokens(holder).get("scope") if holder else None
 
 
@@ -52,7 +52,7 @@ def _item(c: dict, *, kind: str, parent: str | None, thread: str, video_id: str,
 
 
 async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[Incoming]:
-    tok = await google.google_access_token(session)
+    tok = await google.google_access_token(session, account)
     if not tok:
         raise PublishError("Google isn't connected. Connect Google in Settings → Social accounts.", reconnect=True)
     headers = {"Authorization": f"Bearer {tok}"}
@@ -109,10 +109,10 @@ async def collect(session, account: SocialAccount, ctx: CollectContext) -> list[
 
 
 async def reply(session, account: SocialAccount, item: InboxItem, text: str, state: dict) -> tuple[str, str | None]:
-    scope = await _granted_scope(session)
+    scope = await _granted_scope(session, account)
     if scope and SCOPE not in scope.split():
         raise InboxPermissionError("youtube", "youtube.force-ssl", "Replying on YouTube")
-    tok = await google.google_access_token(session)
+    tok = await google.google_access_token(session, account)
     if not tok:
         raise PublishError("Google isn't connected. Connect Google in Settings → Social accounts.", reconnect=True)
     parent = item.thread_key or item.external_id  # YouTube replies always attach to the top-level comment

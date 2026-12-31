@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.db import platform_session
-from app.core.permissions import ADMIN_ROLE, ALL_CODES, DEFAULT_ROLES, PERMISSIONS
+from app.core.permissions import ADMIN_ROLE, ALL_CODES, DEFAULT_ROLES, LATER_ROLES, PERMISSIONS
 from app.core.security import generate_password, hash_password
 from app.models import Membership, MembershipRole, Organization, Permission, Role, RolePermission, User
 
@@ -41,6 +41,23 @@ async def sync_permissions(session: AsyncSession) -> None:
     await session.flush()
 
     admin_roles = (await session.scalars(select(Role).where(Role.is_system.is_(True)))).all()
+    # roles added to the catalog later reach organisations that already exist (once: a role an admin deleted, or a
+    # name already taken, is left alone because the organisation is marked)
+    orgs = (await session.scalars(select(Organization))).all()
+    for org in orgs:
+        done = set((org.publishing or {}).get("roles_added") or [])
+        names = set((await session.scalars(select(Role.name).where(Role.organization_id == org.id))).all())
+        for role_name in LATER_ROLES:
+            if role_name in done:
+                continue
+            if role_name not in names:
+                desc, codes = DEFAULT_ROLES[role_name]
+                role = Role(organization_id=org.id, name=role_name, description=desc)
+                role.permissions = [RolePermission(organization_id=org.id, permission_code=c) for c in codes]
+                session.add(role)
+            done.add(role_name)
+            org.publishing = {**(org.publishing or {}), "roles_added": sorted(done)}
+    await session.flush()
     for role in admin_roles:
         have = {rp.permission_code for rp in role.permissions}
         for code in ALL_CODES:

@@ -24,6 +24,7 @@ import Calendar from "./pages/Calendar";
 import Approvals from "./pages/Approvals";
 import Posts from "./pages/Posts";
 import Academy from "./pages/Academy";
+import Kids from "./pages/Kids";
 import Products from "./pages/Products";
 import Offerings from "./pages/Offerings";
 import MediaStudio from "./pages/MediaStudio";
@@ -89,6 +90,7 @@ export default function App() {
         <Route path="approvals" element={<Guard perm="content.approve"><Approvals /></Guard>} />
         <Route path="posts/*" element={<Guard perm="content.view"><Posts /></Guard>} />
         <Route path="academy/*" element={<Guard perm="content.view"><Academy /></Guard>} />
+        <Route path="kids/*" element={<Guard perm="kids.view"><Kids /></Guard>} />
         <Route path="products" element={<Guard perm="content.view"><Products /></Guard>} />
         <Route path="offerings" element={<Guard perm="content.view"><Offerings /></Guard>} />
         <Route path="launches" element={<Guard perm="content.view"><Launches /></Guard>} />

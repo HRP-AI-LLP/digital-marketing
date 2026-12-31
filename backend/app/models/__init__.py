@@ -89,3 +89,4 @@ from app.models.voice import TENANT_TABLES_VOICE, VoiceProfile  # noqa: E402,F40
 from app.core import field_crypto as _field_crypto  # noqa: E402
 
 _field_crypto.setup()  # private personal data is encrypted at rest (see core/field_crypto.py)
+from app.models.kids import TENANT_TABLES_KIDS, KidsEpisode, KidsSeries  # noqa: E402,F401

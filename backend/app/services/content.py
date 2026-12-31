@@ -661,6 +661,10 @@ async def write_draft(session: AsyncSession, post: Post, brand: BrandProfile, cf
         from app.services import academy
 
         return await academy.write_draft(session, post, fix_issues=fix_issues, previous=previous)
+    if meta.get("kids_episode_id"):  # Kids Social: the words of the checked episode script
+        from app.services import kids
+
+        return await kids.write_draft(session, post, fix_issues=fix_issues, previous=previous)
     ctx = await company_context(session)
     knowledge = await retrieve(session, post.topic or "", k=6)
     avoid = list(meta.get("avoid") or []) + await recent_rejections(session) + list(extra_avoid or [])
@@ -855,6 +859,10 @@ async def judge(session: AsyncSession, post: Post, brand: BrandProfile, draft: d
         from app.services import academy
 
         return await academy.judge(session, post, draft)
+    if (post.meta or {}).get("kids_episode_id"):
+        from app.services import kids
+
+        return await kids.judge(session, post, draft)
     ctx = await company_context(session, max_chars=1500)
     prompt = (
         f"Review this {platform_of(post.platform).label} post for a company.\n"
@@ -949,7 +957,7 @@ class Similarity:
 
 
 async def check_similarity(session: AsyncSession, post: Post, draft: dict) -> Similarity:
-    if (post.meta or {}).get("course_id"):  # lessons are unique by design (and each has two language versions)
+    if (post.meta or {}).get("course_id") or (post.meta or {}).get("kids_episode_id"):  # unique by design
         return Similarity(0.0, "course")
     text = "\n".join(filter(None, [draft.get("title"), draft.get("text")]))
     vecs, model = None, None
@@ -1192,13 +1200,13 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
     post.hashtags = draft.get("hashtags") or []
     post.title = draft.get("title")
     post.first_comment = draft.get("first_comment")
-    if cfg.include_link and cfg.link_url:
+    if cfg.include_link and cfg.link_url and not (post.meta or {}).get("kids_episode_id"):  # no links for children
         post.link_url = cfg.link_url
     post.similarity = round(sim.score, 4)
     if sim.vector is not None and sim.model:
         post.embedding = sim.vector
         post.embedding_model = sim.model
-    set_meta(post, **{k: draft.get(k) for k in ("image_brief", "alt_text", "slides", "video_script", "visual", "lesson_script") if draft.get(k) is not None},
+    set_meta(post, **{k: draft.get(k) for k in ("image_brief", "alt_text", "slides", "video_script", "visual", "lesson_script", "kids_script") if draft.get(k) is not None},
              similar_post_id=str(sim.similar_post_id) if sim.too_similar and sim.similar_post_id else None,
              regenerate_note=None, previous_text=None)
 

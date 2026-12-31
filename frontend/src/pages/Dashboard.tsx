@@ -1,4 +1,4 @@
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, ChevronRight, X } from "lucide-react";
 import { Gauge, Panel, TipRow } from "../components/viz";
@@ -77,6 +77,13 @@ function ScoresRow({ d, canAnalytics, canPresence }: { d: Dash; canAnalytics: bo
 }
 
 export default function Dashboard() {
+  const { can } = useAuth();
+  // someone who only runs Kids Social (e.g. the Kids content manager role) starts there
+  if (!can("content.view") && can("kids.view")) return <Navigate to="/kids" replace />;
+  return <MainDashboard />;
+}
+
+function MainDashboard() {
   const { session, can } = useAuth();
   const q = useQuery({ queryKey: ["dashboard"], queryFn: () => api<Dash>("/dashboard"), refetchInterval: 300_000 });
   const qc = useQueryClient();

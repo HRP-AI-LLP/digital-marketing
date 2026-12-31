@@ -21,7 +21,7 @@ QUIET_STRETCH_S = 4.0      # a pause this long without any sound counts as a gap
 MAX_QUIET_SHARE = 0.35     # more of the video than this in such gaps: the voice-over is missing in places
 MAX_BLACK_SHARE = 0.30     # more of the picture than this black: something didn't render
 MIN_VIDEO_S = 3.0
-VOICED_TEMPLATES = ("lesson", "short")
+VOICED_TEMPLATES = ("lesson", "short", "kids")
 
 
 def expects_voice(post: Post, asset: MediaAsset) -> bool:

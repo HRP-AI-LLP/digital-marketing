@@ -437,7 +437,7 @@ async def test_ga4_gsc_pagespeed_parsing_into_snapshots(client, admin, monkeypat
     async def acc(session):
         return fake_acc
 
-    async def tok(session):
+    async def tok(session, account=None):
         return "tok"
 
     monkeypatch.setattr(google, "google_account", acc)

@@ -330,6 +330,13 @@ async def oauth_callback(provider: str, code: str | None = None, state: str | No
         except httpx.HTTPError as e:
             await s.rollback()
             return _back(back_to, error=f"Couldn't reach {spec['label']} ({type(e).__name__}). Try again.")
+        if (data.get("options") or {}).get("kids"):  # connected from Kids Social: these are the kids channels
+            from app.services import kids as _kids
+
+            _kids.mark_kids_accounts(accounts)
+            for a in accounts:
+                if a.platform == "google":  # a kids Google account never becomes the studio's main one
+                    a.settings = {k: v for k, v in (a.settings or {}).items() if k != "primary"}
         user = await s.get(User, st.user_id)
         await _recheck_inbox(s, st.organization_id, accounts)
         visible = [a for a in accounts if a.platform not in HIDDEN_PLATFORMS]

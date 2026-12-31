@@ -7,6 +7,7 @@ Helpers for other modules:
   await list_ga4_properties(session), await list_gsc_sites(session)
 """
 
+import uuid
 from datetime import timedelta
 from urllib.parse import urlencode
 
@@ -52,7 +53,8 @@ def _bearer(tok: str) -> dict:
 # ------------------------------------------------------------------ OAuth
 def authorize_url(creds: dict, redirect_uri: str, state: str, options: dict, code_challenge: str | None) -> str:
     q = {"client_id": creds["client_id"], "redirect_uri": redirect_uri, "response_type": "code",
-         "scope": " ".join(scopes(options)), "access_type": "offline", "prompt": "consent", "include_granted_scopes": "true",
+         "scope": " ".join(scopes(options)), "access_type": "offline",
+         "prompt": "select_account consent",  # lets a second Google account (e.g. the kids channel) be chosen "include_granted_scopes": "true",
          "state": state}
     if code_challenge:
         q.update(code_challenge=code_challenge, code_challenge_method="S256")
@@ -75,35 +77,64 @@ async def complete(session, org_id, user_id, creds: dict, redirect_uri: str, cod
             channels = d.get("items", [])
         except (PublishError, httpx.HTTPError):
             pass
-    existing = await google_account(session)
+    sub_id = str(u.get("sub") or u.get("email"))
+    existing = await session.scalar(select(SocialAccount).where(SocialAccount.platform == HOLDER,
+                                                                SocialAccount.external_id == sub_id))
+    first = await google_account(session) is None
     old = account_tokens(existing) if existing else {}
     tokens = {"access_token": tok, "refresh_token": t.get("refresh_token") or old.get("refresh_token"),
               "scope": t.get("scope")}
     holder = await common.upsert_account(
-        session, org_id, user_id, HOLDER, str(u.get("sub") or u.get("email")), name=u.get("email") or "Google",
+        session, org_id, user_id, HOLDER, sub_id, name=u.get("email") or "Google",
         handle=u.get("email"), avatar_url=u.get("picture"), profile_url=None, tokens=tokens,
         expires_at=common.expires_from(t.get("expires_in")),
         status_message=None if tokens["refresh_token"] else
         "Google didn't return a refresh token. Remove the app's access in your Google account and connect again.",
     )
+    if first:
+        holder.settings = {**(holder.settings or {}), "primary": True}
     accounts = [holder]
     for ch in channels:
         sn = ch.get("snippet") or {}
         custom = sn.get("customUrl")
-        accounts.append(await common.upsert_account(
+        yt = await common.upsert_account(
             session, org_id, user_id, "youtube", ch["id"], name=sn.get("title") or "YouTube channel", handle=custom,
             avatar_url=((sn.get("thumbnails") or {}).get("default") or {}).get("url"),
             profile_url=f"https://www.youtube.com/{custom}" if custom else f"https://www.youtube.com/channel/{ch['id']}",
             tokens=None, settings={"privacy": "public"},
-        ))
+        )
+        yt.settings = {**(yt.settings or {}), "google_holder_id": str(holder.id)}  # its own Google connection
+        accounts.append(yt)
     return accounts
 
 
 async def google_account(session) -> SocialAccount | None:
-    return await session.scalar(
-        select(SocialAccount).where(SocialAccount.platform == HOLDER, SocialAccount.status != "removed")
-        .order_by(SocialAccount.updated_at.desc())
-    )
+    """The organisation's main Google connection (Business Profile, Analytics, Search Console, and any YouTube channel
+    not tied to another connection): the one marked primary, else the first connected. Another Google account (e.g.
+    a separate kids channel) is connected alongside it and never replaces it."""
+    rows = (await session.scalars(select(SocialAccount).where(SocialAccount.platform == HOLDER,
+                                                              SocialAccount.status != "removed")
+                                  .order_by(SocialAccount.created_at))).all()
+    if not rows:
+        return None
+    return next((a for a in rows if (a.settings or {}).get("primary")), rows[0])
+
+
+async def holder_for(session, account: SocialAccount | None) -> SocialAccount | None:
+    """The Google connection a YouTube channel was connected through (each channel remembers it)."""
+    if account is None:
+        return await google_account(session)
+    if account.platform == HOLDER:
+        return account
+    hid = (account.settings or {}).get("google_holder_id")
+    if hid:
+        try:
+            h = await session.get(SocialAccount, uuid.UUID(str(hid)))
+        except (ValueError, TypeError):
+            h = None
+        if h is not None and h.status != "removed" and h.platform == HOLDER:
+            return h
+    return await google_account(session)
 
 
 async def _refresh_holder(session, holder: SocialAccount, force: bool = False) -> str:
@@ -128,23 +159,24 @@ async def _refresh_holder(session, holder: SocialAccount, force: bool = False) -
     return t["access_token"]
 
 
-async def google_access_token(session) -> str | None:
-    """A valid Google access token for this organization, or None when Google isn't connected."""
-    holder = await google_account(session)
+async def google_access_token(session, account: SocialAccount | None = None) -> str | None:
+    """A valid Google access token: for `account`'s Google connection (a YouTube channel), else the main one.
+    None when Google isn't connected."""
+    holder = await holder_for(session, account)
     if holder is None:
         return None
     return await _refresh_holder(session, holder)
 
 
-async def _token(session) -> str:
-    tok = await google_access_token(session)
+async def _token(session, account: SocialAccount | None = None) -> str:
+    tok = await google_access_token(session, account)
     if not tok:
         raise PublishError("Google isn't connected. Connect Google in Settings → Social accounts.", reconnect=True)
     return tok
 
 
 async def refresh(session, account: SocialAccount) -> None:
-    holder = account if account.platform == HOLDER else await google_account(session)
+    holder = await holder_for(session, account)
     if holder is None:
         raise PublishError("Google isn't connected. Connect Google again.", reconnect=True)
     tok = await _refresh_holder(session, holder, force=common.expiring(holder, timedelta(minutes=30)))
@@ -218,26 +250,30 @@ async def _publish_gbp(session, post: Post, account: SocialAccount, media: list[
 
 # ------------------------------------------------------------------ YouTube Shorts
 async def _publish_youtube(session, post: Post, account: SocialAccount, media: list[MediaAsset]):
-    tok = await _token(session)
+    tok = await _token(session, account)
     videos = [m for m in media if common.is_video(m)]
     if not videos:
         raise PublishError("YouTube Shorts need a video.")
     v = videos[0]
     data = common.read_bytes(v)
     pm = post.meta or {}
-    long_form = pm.get("course_format") == "lesson"  # Academy full lessons are regular (long) videos, not Shorts
+    # Academy full lessons and Kids full episodes are regular (long) videos, not Shorts
+    long_form = pm.get("course_format") == "lesson" or pm.get("kids_format") == "video"
+    kids = bool(pm.get("kids_episode_id"))
     title = (post.title or post.topic or (post.text or "").split("\n")[0] or "Short").strip()
     if not long_form and "#shorts" not in title.lower():
         title = title[: 100 - len(" #Shorts")].rstrip() + " #Shorts"
     title = title.replace("<", "").replace(">", "")[:100]
     desc = common.compose_text(post, link=True).replace("<", "").replace(">", "")[:5000]
     tags = [str(h).lstrip("#") for h in (post.hashtags or [])][:15]
-    snippet = {"title": title, "description": desc, "tags": tags, "categoryId": "27" if pm.get("course_id") else "22"}
+    snippet = {"title": title, "description": desc, "tags": tags,
+               "categoryId": "27" if pm.get("course_id") else ("1" if kids else "22")}  # 1: Film & Animation
     if pm.get("lang") in ("en", "hi"):
         snippet["defaultLanguage"] = snippet["defaultAudioLanguage"] = pm["lang"]
     meta = {"snippet": snippet,
             "status": {"privacyStatus": (account.settings or {}).get("privacy") or "public",
-                       "selfDeclaredMadeForKids": False}}
+                       # the law (COPPA) and YouTube require videos for children to be marked made for kids
+                       "selfDeclaredMadeForKids": kids}}
     async with net.client(net.UPLOAD_TIMEOUT) as c:
         r = await c.post(YOUTUBE_UPLOAD, params={"uploadType": "resumable", "part": "snippet,status"}, json=meta,
                          headers={**_bearer(tok), "X-Upload-Content-Length": str(len(data)),
@@ -263,9 +299,10 @@ async def update_youtube_details(session, post: Post) -> None:
     Needs the youtube.force-ssl permission (turned on with "Reply to comments" when connecting Google)."""
     if not post.external_id:
         raise PublishError("This video has no YouTube id, so it can't be updated.")
-    tok = await _token(session)
+    acc = await session.get(SocialAccount, post.social_account_id) if post.social_account_id else None
+    tok = await _token(session, acc)
     pm = post.meta or {}
-    long_form = pm.get("course_format") == "lesson"
+    long_form = pm.get("course_format") == "lesson" or pm.get("kids_format") == "video"
     title = (post.title or post.topic or (post.text or "").split("\n")[0] or "Short").strip()
     if not long_form and post.post_type in ("video", "animation") and "#shorts" not in title.lower():
         title = title[: 100 - len(" #Shorts")].rstrip() + " #Shorts"
@@ -305,7 +342,7 @@ async def delete(session, post: Post, account: SocialAccount) -> None:
     Google with "Reply to YouTube comments"). Business Profile posts aren't deleted from here."""
     if account.platform != "youtube":
         raise PublishError("Google Business Profile posts can't be deleted from the app. Delete it on Google itself.")
-    tok = await _token(session)
+    tok = await _token(session, account)
     async with net.client() as c:
         r = await c.delete(f"{YOUTUBE_API}/videos", params={"id": post.external_id}, headers=_bearer(tok))
     if r.status_code == 404:
@@ -320,7 +357,7 @@ async def delete(session, post: Post, account: SocialAccount) -> None:
 async def fetch_metrics(session, post: Post, account: SocialAccount) -> dict | None:
     if account.platform != "youtube" or not post.external_id:
         return None  # Business Profile post insights are no longer offered by the API
-    tok = await _token(session)
+    tok = await _token(session, account)
     async with net.client() as c:
         d = ok_json(await c.get(f"{YOUTUBE_API}/videos", params={"part": "statistics", "id": post.external_id},
                                 headers=_bearer(tok)), "YouTube statistics")

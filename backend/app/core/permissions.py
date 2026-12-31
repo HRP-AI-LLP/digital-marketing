@@ -52,6 +52,10 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("connections.view", "Integrations", "View webhooks, their deliveries and API tokens"),
     ("connections.manage", "Integrations", "Add, change and remove webhooks, and revoke anyone's API tokens"),
     ("apitoken.create", "Integrations", "Create personal API tokens for automation tools (Zapier, Make, n8n)"),
+    ("kids.view", "Kids Social", "View kids series, episodes and their videos"),
+    ("kids.create", "Kids Social", "Plan series, write episodes and make their videos"),
+    ("kids.publish", "Kids Social", "Approve and publish kids videos on the kids channels"),
+    ("kids.manage", "Kids Social", "Connect the kids channels and change Kids Social settings"),
 ]
 
 ALL_CODES = [p[0] for p in PERMISSIONS]
@@ -76,8 +80,15 @@ DEFAULT_ROLES: dict[str, tuple[str, list[str]]] = {
         ["content.view", "content.approve", "schedule.view", "analytics.view", "seo.view", "presence.view",
          "siteaudit.view", "keywords.view", "aivis.view", "listening.view", "links.view"],
     ),
+    "Kids content manager": (
+        "Runs Kids Social: series, episodes, videos and the kids channels (nothing else in the studio)",
+        ["kids.view", "kids.create", "kids.publish", "kids.manage"],
+    ),
     "Viewer": (
         "Read-only access",
         [c for c in ALL_CODES if c.endswith(".view")],
     ),
 }
+
+# Default roles added after organisations already existed: sync_permissions adds them to those organisations once.
+LATER_ROLES = ["Kids content manager"]

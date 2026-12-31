@@ -1607,6 +1607,13 @@ async def generate_for_post(session: AsyncSession, post: Post, brand: BrandProfi
             async with render.heavy():
                 if meta.get("course_format") == "lesson":
                     return [await _make_lesson_video(session, post, meta, style)]
+                if meta.get("kids_episode_id"):
+                    from app.services import kids_media
+
+                    try:
+                        return [await kids_media.make_kids_video(session, post, meta, style)]
+                    except kids_media.KidsMediaError as e:
+                        raise MediaUnavailable(str(e)) from e
                 return [await _make_video(session, post, meta, style, _cloud_size(_size(meta, plat.video_size)))]
     except MediaUnavailable:
         raise
