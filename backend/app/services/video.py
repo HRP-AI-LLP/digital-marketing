@@ -495,6 +495,10 @@ async def _comfy_one(session: AsyncSession, cfg: ProviderConfig, model: str, pro
                                              "use SaveWEBM or Video Combine (mp4) in it.")
                         await run_ffmpeg(["-i", str(raw_clip), "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                                           "-movflags", "+faststart", str(out)])
+                        if not (cfg.settings or {}).get("keep_loaded"):
+                            from app.services.image_gen import comfy_free
+
+                            await comfy_free(http, base)  # Wan is large: give the GPU back to the voice server
                         ok = True
                         return out
                 if st.get("completed"):

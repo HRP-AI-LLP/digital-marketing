@@ -486,6 +486,9 @@ async def speak_with(session: AsyncSession, prof: VoiceProfile, text: str, out_w
     if cfg is None:
         raise VoiceError("Add your ElevenLabs API key in Settings → Integrations first." if engine == "elevenlabs"
                          else "Connect the voice server first (Settings → Integrations → Your computer's helper).")
+    from app.core.db import release
+
+    await release(session)  # minutes of speaking: don't hold a database connection open meanwhile
     if engine == "elevenlabs":
         await eleven_speak(cfg, prof, text, out_wav)
     else:

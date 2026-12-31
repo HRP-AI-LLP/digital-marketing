@@ -409,6 +409,15 @@ def _comfy_reachable(base: str) -> None:
         raise ImageGenError(why)
 
 
+async def comfy_free(http: httpx.AsyncClient, base: str) -> None:
+    """Ask ComfyUI to unload its models after a job, so the computer's GPU memory is free for the voice server and the
+    3D helpers (with a full GPU, the voice-over slows to a crawl). Turn off with the setting keep_loaded."""
+    try:
+        await http.post(f"{base}/free", json={"unload_models": True, "free_memory": True}, timeout=15)
+    except Exception:  # noqa: BLE001 - only a courtesy
+        pass
+
+
 async def _comfyui(cfg, model, prompt, negative, width, height, seed) -> bytes:
     raw = _secrets(cfg).get("workflow_json") or (cfg.settings or {}).get("workflow_json") or ""
     w, h = _gen_dims(width, height, int((cfg.settings or {}).get("max_side") or 1024), 8)
@@ -442,6 +451,8 @@ async def _comfyui(cfg, model, prompt, negative, width, height, seed) -> bytes:
                                                                     "subfolder": img.get("subfolder", ""),
                                                                     "type": img.get("type", "output")})
                         _raise_for(vr, cfg.name)
+                        if not (cfg.settings or {}).get("keep_loaded"):
+                            await comfy_free(http, base)
                         return vr.content
                 if status.get("completed"):
                     raise ImageGenError(f"{cfg.name}: the workflow finished without an image output (add a SaveImage node)")

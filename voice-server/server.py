@@ -43,6 +43,23 @@ VOICES.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="HRP custom voice server")
 _lock = threading.Lock()  # one generation at a time on the GPU
+_busy: dict = {}  # what the GPU is speaking now (shown on /health): {"since", "chars", "engine"}
+_waiting = [0]    # requests waiting for the GPU
+LOG = Path(__file__).with_name("logs") / "tts.log"
+
+
+def tlog(msg: str) -> None:
+    """One line per take in logs/tts.log (kept to about 2 MB): how long it waited and how long each part took."""
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line)
+    try:
+        LOG.parent.mkdir(exist_ok=True)
+        if LOG.exists() and LOG.stat().st_size > 2_000_000:
+            LOG.replace(LOG.with_suffix(".old.log"))
+        with LOG.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 _model = None
 _device = "cpu"
 
@@ -138,6 +155,11 @@ def indicf5_ok() -> bool:
         return False
 
 
+INDICF5_TIMEOUT = 90        # one Hindi sentence normally takes a few seconds
+INDICF5_REST_S = 15 * 60    # after a failure or a very slow answer, Chatterbox speaks Hindi this long
+_indic_off_until = [0.0]
+
+
 def indicf5_speak(text: str, ref: Path, ref_text: str):
     """Hindi from IndicF5 (its own helper on port 8766) as float32 audio at 24 kHz, or None if it isn't running."""
     import urllib.request
@@ -148,12 +170,22 @@ def indicf5_speak(text: str, ref: Path, ref_text: str):
     req = urllib.request.Request(f"{INDICF5}/speak", method="POST", headers={"Content-Type": "application/json"},
                                  data=json.dumps({"text": text, "ref_audio": str(ref.resolve()),
                                                   "ref_text": ref_text}).encode())
+    if time.time() < _indic_off_until[0]:
+        return None  # it failed or was too slow a moment ago: Chatterbox speaks for now
+    t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=300) as r:
+        with urllib.request.urlopen(req, timeout=INDICF5_TIMEOUT) as r:
             audio, sr = sf.read(io.BytesIO(r.read()), dtype="float32")
     except Exception as e:  # noqa: BLE001
-        print(f"IndicF5 unavailable, using Chatterbox: {e}")
+        _indic_off_until[0] = time.time() + INDICF5_REST_S
+        tlog(f"IndicF5 failed after {time.time() - t0:.0f}s ({e}); Chatterbox speaks Hindi for the next "
+             f"{INDICF5_REST_S // 60} minutes")
         return None
+    took = time.time() - t0
+    if took > max(25.0, len(text) * 0.6):  # far slower than it should be (the GPU is probably full): rest it
+        _indic_off_until[0] = time.time() + INDICF5_REST_S
+        tlog(f"IndicF5 took {took:.0f}s for {len(text)} characters (the GPU's memory is probably full: close ComfyUI "
+             f"or other GPU programs); Chatterbox speaks Hindi for the next {INDICF5_REST_S // 60} minutes")
     return audio if sr == 24000 else np.interp(np.linspace(0, len(audio), int(len(audio) * 24000 / sr)),
                                                np.arange(len(audio)), audio).astype(np.float32)
 
@@ -171,7 +203,14 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
         m = model()
         sr = m.sr
         parts = []
-        with _lock:
+        t_wait = time.time()
+        _waiting[0] += 1
+        _lock.acquire()
+        _waiting[0] -= 1
+        waited = time.time() - t_wait
+        _busy.update(since=time.time(), chars=len(text), engine=engine)
+        used = {"chatterbox": 0.0, "indicf5": 0.0}
+        try:
             for p in pieces:
                 lang = refs.lang_of_text(p) if language in LANGS else "en"
                 ref, same = refs.pick(rdir, lang)
@@ -181,7 +220,9 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
                 # IndicF5 speaks the Hindi sentences (all Devanagari: it can't read Latin letters); the rest stay here
                 if (engine == "indicf5" and lang == "hi" and same and not re.search(r"[A-Za-z]", p)
                         and hi_txt.exists() and hi_txt.read_text(encoding="utf-8").strip()):
+                    t1 = time.time()
                     audio = indicf5_speak(p, ref, hi_txt.read_text(encoding="utf-8").strip())
+                    used["indicf5"] += time.time() - t1
                     if audio is not None:
                         if sr != 24000:
                             audio = np.interp(np.linspace(0, len(audio), int(len(audio) * sr / 24000)),
@@ -189,10 +230,21 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
                         parts += [audio.astype(np.float32), gap]
                         continue
                 # a clip in the other language would pull the accent over: then the text guides, not the clip
+                t1 = time.time()
                 wav = m.generate(p, language_id=lang, audio_prompt_path=str(ref),
                                  exaggeration=ex, cfg_weight=cw if same else 0.0)
+                used["chatterbox"] += time.time() - t1
                 parts += [wav.squeeze(0).detach().cpu().numpy().astype(np.float32), gap]
+        finally:
+            _busy.clear()
+            _lock.release()
         audio = np.concatenate(parts[:-1]) if parts else np.zeros(sr // 2, dtype=np.float32)
+        spoken = len(audio) / sr
+        work = used["chatterbox"] + used["indicf5"]
+        tlog(f"spoke {len(text)} chars ({len(pieces)} parts, {spoken:.0f}s of audio) in {work:.0f}s "
+             f"[chatterbox {used['chatterbox']:.0f}s, indicf5 {used['indicf5']:.0f}s] after waiting {waited:.0f}s"
+             + (f" - SLOW: {work / max(spoken, 1):.1f}x the audio length (is the GPU's memory full?)"
+                if spoken and work / spoken > 3 else ""))
     buf = io.BytesIO()
     sf.write(buf, audio, sr, format="WAV", subtype="PCM_16")
     return buf.getvalue()
@@ -208,7 +260,10 @@ def health():
             "voices": sorted(clips), "clips": clips,
             "engines": {"chatterbox": True, "indicf5": indicf5_ok(),
                         **{k: helper_ok(base) for k, (base, _) in MODELS_3D.items()}},
-            "runner": runner.available(), "ai": runner.ai_info()}
+            "runner": runner.available(), "ai": runner.ai_info(),
+            "busy": ({"seconds": round(time.time() - _busy["since"]), "chars": _busy.get("chars"),
+                      "engine": _busy.get("engine")} if _busy.get("since") else None),
+            "waiting": _waiting[0], "indicf5_resting": max(0, round(_indic_off_until[0] - time.time()))}
 
 
 class RunIn(BaseModel):

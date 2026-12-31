@@ -33,3 +33,4 @@ voice-server/voices/
 voice-server/lesson.env
 voice-server/.hf-cache/
 voice-server/sf3d/requirements-rest.txt
+voice-server/logs/
