@@ -548,6 +548,10 @@ async def _tts_request(c: httpx.AsyncClient, cfg: ProviderConfig, body: dict, de
         if r.status_code != 202:
             return r
         if _time.monotonic() > end:
+            try:  # free the computer's GPU for the next take
+                await c.delete(f"{base}/tts/jobs/{jid}")
+            except httpx.HTTPError:
+                pass
             raise VoiceError(f"The voice server is still busy after {deadline / 60:.0f} minutes (timed out).")
 
 

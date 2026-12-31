@@ -88,6 +88,29 @@ def device_name() -> str:
     return "CPU (slow: no NVIDIA GPU found)"
 
 
+def gpu_info() -> dict | None:
+    """How full the GPU is (all programs) and what this server holds: a full GPU makes Chatterbox crawl."""
+    if FAKE:
+        return None
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return {"cuda": False}
+        free, total = torch.cuda.mem_get_info(0)
+        info = {"cuda": True, "free_gb": round(free / 2**30, 2), "total_gb": round(total / 2**30, 2),
+                "this_server_gb": round(torch.cuda.memory_allocated(0) / 2**30, 2), "chatterbox_on": _device}
+        if _model is not None:
+            try:
+                info["chatterbox_dtype"] = str(next(_model.t3.parameters()).dtype)
+                info["chatterbox_param_device"] = str(next(_model.t3.parameters()).device)
+            except Exception:  # noqa: BLE001
+                pass
+        return info
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)[:200]}
+
+
 def _vpath(voice_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", voice_id or ""):
         raise HTTPException(400, "Bad voice id.")
@@ -190,8 +213,12 @@ def indicf5_speak(text: str, ref: Path, ref_text: str):
                                                np.arange(len(audio)), audio).astype(np.float32)
 
 
+class Cancelled(Exception):
+    pass
+
+
 def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight: float,
-          engine: str = "chatterbox") -> bytes:
+          engine: str = "chatterbox", cancel: threading.Event | None = None) -> bytes:
     import numpy as np
     import soundfile as sf
 
@@ -212,6 +239,8 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
         used = {"chatterbox": 0.0, "indicf5": 0.0}
         try:
             for p in pieces:
+                if cancel is not None and cancel.is_set():  # the studio stopped waiting: free the GPU
+                    raise Cancelled("stopped: the studio no longer needs this take")
                 lang = refs.lang_of_text(p) if language in LANGS else "en"
                 ref, same = refs.pick(rdir, lang)
                 ex, cw, pause = prosody.params(prosody.mood(p), exaggeration, cfg_weight)
@@ -263,7 +292,8 @@ def health():
             "runner": runner.available(), "ai": runner.ai_info(),
             "busy": ({"seconds": round(time.time() - _busy["since"]), "chars": _busy.get("chars"),
                       "engine": _busy.get("engine")} if _busy.get("since") else None),
-            "waiting": _waiting[0], "indicf5_resting": max(0, round(_indic_off_until[0] - time.time()))}
+            "waiting": _waiting[0], "indicf5_resting": max(0, round(_indic_off_until[0] - time.time())),
+            "gpu": gpu_info()}
 
 
 class RunIn(BaseModel):
@@ -374,13 +404,17 @@ _tts_jobs_lock = threading.Lock()
 
 def _run_tts_job(jid: str, body: "TtsIn", lang: str) -> None:
     try:
-        rdir = ensure_refs(body.voice_id)
-        wav = speak(body.text, rdir, lang, body.exaggeration, body.cfg_weight, body.engine)
         with _tts_jobs_lock:
-            _tts_jobs[jid].update(state="done", wav=wav, finished=time.time())
+            ev = (_tts_jobs.get(jid) or {}).get("cancel")
+        rdir = ensure_refs(body.voice_id)
+        wav = speak(body.text, rdir, lang, body.exaggeration, body.cfg_weight, body.engine, cancel=ev)
+        with _tts_jobs_lock:
+            if jid in _tts_jobs:  # gone: the studio cancelled it
+                _tts_jobs[jid].update(state="done", wav=wav, finished=time.time())
     except Exception as e:  # noqa: BLE001
         with _tts_jobs_lock:
-            _tts_jobs[jid].update(state="error", error=str(e)[:500], finished=time.time())
+            if jid in _tts_jobs:
+                _tts_jobs[jid].update(state="error", error=str(e)[:500], finished=time.time())
 
 
 @app.post("/tts/jobs")
@@ -393,9 +427,20 @@ async def tts_job_start(body: TtsIn):
         for k in [k for k, v in _tts_jobs.items() if now - v.get("finished", now) > 3600 or now - v["started"] > 7200]:
             _tts_jobs.pop(k, None)  # results nobody collected
         jid = uuid.uuid4().hex
-        _tts_jobs[jid] = {"state": "working", "started": now}
+        _tts_jobs[jid] = {"state": "working", "started": now, "cancel": threading.Event()}
     threading.Thread(target=_run_tts_job, args=(jid, body, lang), daemon=True).start()
     return {"id": jid}
+
+
+@app.delete("/tts/jobs/{jid}")
+async def tts_job_cancel(jid: str):
+    """The studio gave up on a take (it timed out): stop it at the next sentence so the GPU is free for the next."""
+    with _tts_jobs_lock:
+        job = _tts_jobs.pop(jid, None)
+    if job is not None:
+        job["cancel"].set()
+        tlog(f"take {jid[:8]} cancelled by the studio after {time.time() - job['started']:.0f}s")
+    return {"ok": True}
 
 
 @app.get("/tts/jobs/{jid}")
