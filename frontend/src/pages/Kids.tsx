@@ -53,7 +53,7 @@ function ChannelsCard() {
   const { can } = useAuth();
   const ch = useChannels();
   const qc = useQueryClient();
-  const connect = useMutation({ mutationFn: (provider: string) => api<{ authorize_url: string }>("/kids/channels/connect", { method: "POST", body: JSON.stringify({ provider }) }),
+  const connect = useMutation({ mutationFn: (provider: string) => api<{ authorize_url: string }>("/kids/channels/connect", { method: "POST", json: { provider } }),
     onSuccess: (r) => { window.location.href = r.authorize_url; } });
   const remove = useMutation({ mutationFn: (id: string) => api(`/kids/channels/${id}`, { method: "DELETE" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["kids"] }) });
@@ -129,7 +129,7 @@ function NewSeries({ onClose }: { onClose: () => void }) {
   const nav = useNavigate();
   const [v, setV] = useState({ title: "", kind: "story", age_band: "4-7", description: "", languages: ["en", "hi"],
     formats: { video: true, short: true } as Record<string, boolean>, account_ids: {} as Record<string, string[]> });
-  const create = useMutation({ mutationFn: () => api<Series>("/kids/series", { method: "POST", body: JSON.stringify(v) }),
+  const create = useMutation({ mutationFn: () => api<Series>("/kids/series", { method: "POST", json: v }),
     onSuccess: (s) => nav(`/kids/${s.id}`) });
   if (!cat.data) return <Modal title="New kids series" onClose={onClose}><Spinner /></Modal>;
   return (
@@ -224,7 +224,7 @@ function SeriesList() {
 function SettingsCard({ s, onSaved }: { s: Series; onSaved: () => void }) {
   const { can } = useAuth();
   const ch = useChannels();
-  const save = useMutation({ mutationFn: (b: object) => api(`/kids/series/${s.id}`, { method: "PATCH", body: JSON.stringify(b) }), onSuccess: onSaved });
+  const save = useMutation({ mutationFn: (b: object) => api(`/kids/series/${s.id}`, { method: "PATCH", json: b }), onSuccess: onSaved });
   const edit = can("kids.create");
   return (
     <Card className="space-y-4 p-4">
@@ -279,7 +279,7 @@ function CharactersCard({ s, onSaved }: { s: Series; onSaved: () => void }) {
   const { can } = useAuth();
   const [rows, setRows] = useState<Character[] | null>(null);
   const cur = rows ?? s.characters;
-  const save = useMutation({ mutationFn: (c: Character[]) => api(`/kids/series/${s.id}`, { method: "PATCH", body: JSON.stringify({ characters: c }) }),
+  const save = useMutation({ mutationFn: (c: Character[]) => api(`/kids/series/${s.id}`, { method: "PATCH", json: { characters: c } }),
     onSuccess: () => { setRows(null); onSaved(); } });
   const suggest = useMutation({ mutationFn: () => api<{ characters: Character[] }>(`/kids/series/${s.id}/characters`, { method: "POST" }),
     onSuccess: (r) => setRows(r.characters) });
@@ -322,9 +322,9 @@ function SeriesView() {
   const [planJob, setPlanJob] = useState<string | null>(null);
   const [writeJobs, setWriteJobs] = useState<Record<string, string>>({});
   const [own, setOwn] = useState(false);
-  const plan = useMutation({ mutationFn: () => api<{ job_id: string }>(`/kids/series/${sid}/plan`, { method: "POST", body: JSON.stringify({ count: 6 }) }),
+  const plan = useMutation({ mutationFn: () => api<{ job_id: string }>(`/kids/series/${sid}/plan`, { method: "POST", json: { count: 6 } }),
     onSuccess: (r) => setPlanJob(r.job_id) });
-  const write = useMutation({ mutationFn: (b: { eid: string; make: boolean }) => api<{ job_id: string }>(`/kids/series/${sid}/episodes/${b.eid}/write`, { method: "POST", body: JSON.stringify({ make: b.make }) }),
+  const write = useMutation({ mutationFn: (b: { eid: string; make: boolean }) => api<{ job_id: string }>(`/kids/series/${sid}/episodes/${b.eid}/write`, { method: "POST", json: { make: b.make } }),
     onSuccess: (r, b) => { setWriteJobs((x) => ({ ...x, [b.eid]: r.job_id })); refresh(); } });
   const make = useMutation({ mutationFn: (eid: string) => api<{ created: number; skipped: string[] }>(`/kids/series/${sid}/episodes/${eid}/make`, { method: "POST" }), onSuccess: refresh });
   const del = useMutation({ mutationFn: () => api(`/kids/series/${sid}`, { method: "DELETE" }), onSuccess: () => { refresh(); nav("/kids"); } });
@@ -391,7 +391,7 @@ function SeriesView() {
 
 function OwnIdea({ sid, onClose }: { sid: string; onClose: () => void }) {
   const [t, setT] = useState(""); const [i, setI] = useState("");
-  const add = useMutation({ mutationFn: () => api(`/kids/series/${sid}/episodes`, { method: "POST", body: JSON.stringify({ title: t, idea: i }) }), onSuccess: onClose });
+  const add = useMutation({ mutationFn: () => api(`/kids/series/${sid}/episodes`, { method: "POST", json: { title: t, idea: i } }), onSuccess: onClose });
   return (
     <Modal title="Your own episode idea" onClose={onClose}>
       <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); add.mutate(); }}>
@@ -409,7 +409,7 @@ function ScriptEditor({ sid, eid, lang, script, onSaved }: { sid: string; eid: s
   const { can } = useAuth();
   const [v, setV] = useState<Script>(script);
   const [which, setWhich] = useState<"scenes" | "short_scenes">("scenes");
-  const save = useMutation({ mutationFn: () => api(`/kids/series/${sid}/episodes/${eid}/script`, { method: "PUT", body: JSON.stringify({ lang, script: v }) }), onSuccess: onSaved });
+  const save = useMutation({ mutationFn: () => api(`/kids/series/${sid}/episodes/${eid}/script`, { method: "PUT", json: { lang, script: v } }), onSuccess: onSaved });
   const edit = can("kids.create");
   const scenes = v[which] ?? [];
   const setScene = (i: number, p: Partial<Scene>) => setV({ ...v, [which]: scenes.map((x, j) => j === i ? { ...x, ...p } : x) });
@@ -436,7 +436,7 @@ function ScriptEditor({ sid, eid, lang, script, onSaved }: { sid: string; eid: s
 
 function VideoCard({ p, onDone }: { p: KPost; onDone: () => void }) {
   const { can } = useAuth();
-  const act = useMutation({ mutationFn: (action: string) => api<{ message: string | null }>(`/kids/posts/${p.id}`, { method: "POST", body: JSON.stringify({ action }) }), onSuccess: onDone });
+  const act = useMutation({ mutationFn: (action: string) => api<{ message: string | null }>(`/kids/posts/${p.id}`, { method: "POST", json: { action } }), onSuccess: onDone });
   const vid = p.media.find((m) => m.kind === "video");
   const waiting = ["in_review", "draft", "missed", "rejected"].includes(p.status);
   return (
