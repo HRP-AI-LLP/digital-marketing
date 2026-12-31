@@ -154,6 +154,48 @@ async def reject_by_id(session: AsyncSession, post_id: str | uuid.UUID, user, re
     return "Rejected. The reason will guide future posts."
 
 
+def _clear_media_hold(meta: dict) -> None:
+    """A new version gets a fresh look from the media check: the old findings don't stick to it."""
+    if meta.get("held_reason") == "media_check":
+        meta.pop("held_reason", None)
+    for k in ("media_problems", "media_check_ok_by", "voice_note"):
+        meta.pop(k, None)
+
+
+REMAKABLE = {"in_review", "draft", "rejected", "failed", "missed", "scheduled", "approved"}
+
+
+async def remake_media_by_id(session: AsyncSession, post_id: str | uuid.UUID, user, via: str = "app",
+                             publish: bool = False) -> str:
+    """Make the post's video or image again, keeping its text (e.g. the video came out without its voice-over)."""
+    post = await _load(session, post_id)
+    if post.status in ("planned", "generating"):
+        return "This post is already being made."
+    if post.status not in REMAKABLE:
+        raise ValueError(f"A post that is {post.status.replace('_', ' ')} can't be made again.")
+    if not (post.text or "").strip():
+        return await regenerate_by_id(session, post_id, user, via, note="Make the post again.")
+    meta = dict(post.meta or {})
+    _clear_media_hold(meta)
+    meta.pop("keep_media", None)
+    meta["media_pending"] = {"hold": None}
+    if publish:
+        meta["publish_when_ready"] = True
+        post.mode = "full_auto"  # the checks (text and media) can still hold it for a person
+    post.meta = meta
+    post.media_ids, post.status, post.error = [], "planned", None
+    post.approval_deadline = post.approved_by = post.approved_at = None
+    if post.scheduled_at is not None and post.scheduled_at < now_utc():
+        post.scheduled_at = None  # its time passed: it goes out about 15 minutes after it's ready
+    add_activity(session, post, "remake_media", "Making the media again (the text stays)"
+                 + ("; publishes on its own once ready" if publish else ""), user=user, actor=_actor(user, via))
+    await enqueue(session, "post.generate", post.organization_id, {"post_id": str(post.id)},
+                  dedupe_key=f"gen:{post.id}", priority=3, created_by=getattr(user, "id", None))
+    await session.flush()
+    return ("Making the media again. " + ("It publishes on its own once it's ready and passes the checks."
+                                          if publish else "You'll be told when it's ready."))
+
+
 async def regenerate_by_id(session: AsyncSession, post_id: str | uuid.UUID, user, via: str = "app",
                            note: str | None = None) -> str:
     post = await _load(session, post_id)
@@ -168,6 +210,7 @@ async def regenerate_by_id(session: AsyncSession, post_id: str | uuid.UUID, user
     meta["previous_text"] = (post.text or "")[:3000]
     meta.pop("keep_media", None)
     meta.pop("media_pending", None)  # a new version is wanted, not just the media
+    _clear_media_hold(meta)
     post.meta = meta
     post.status = "planned"
     post.error = None

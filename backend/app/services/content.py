@@ -1011,8 +1011,9 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
             if problems:  # the evaluator looked at the files: hold for a person instead of publishing
                 add_warning(post, "Media check: " + "; ".join(problems) + ".")
                 set_meta(post, held_reason="media_check", media_problems=problems)
-            else:
-                post.meta = {k: v for k, v in (post.meta or {}).items() if k != "media_problems"}
+            else:  # passed: earlier findings don't hold this version back
+                post.meta = {k: v for k, v in (post.meta or {}).items() if k != "media_problems"
+                             and not (k == "held_reason" and v == "media_check")}
             for a in assets or []:  # e.g. team scenes made without people (no reference-photo image service)
                 note = (getattr(a, "meta", None) or {}).get("team_note")
                 if note:

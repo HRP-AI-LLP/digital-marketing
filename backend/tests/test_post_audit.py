@@ -86,3 +86,18 @@ async def test_publish_holds_a_video_the_evaluator_rejects(client, monkeypatch):
     await run_inline("post.publish", o["id"], {"post_id": str(p.id)})
     p = await get_post(o["id"], p.id)
     assert p.status == "in_review" and "silent" in p.error and p.meta["held_reason"] == "media_check"
+
+
+async def test_remake_media_keeps_text_and_clears_the_hold(client):
+    o = await new_org(client)
+    yt = await mk_account(o["id"], "youtube", name="HRP AI YouTube")
+    p = await add(o["id"], Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=yt.id, platform="youtube",
+                                status="in_review", mode="full_auto", post_type="video", topic="x", title="T", text="Keep me",
+                                hashtags=[], media_ids=[str(uuid.uuid4())], qa={}, error="Held before publishing: silent",
+                                meta={"held_reason": "media_check", "media_problems": ["silent"]}))
+    r = await client.post(f"/content/posts/{p.id}/regenerate", headers=o["h"], json={"media_only": True, "publish": True})
+    assert r.status_code == 200, r.text
+    p = await get_post(o["id"], p.id)
+    assert p.status == "planned" and p.text == "Keep me" and p.media_ids == [] and p.error is None
+    assert "held_reason" not in p.meta and "media_problems" not in p.meta
+    assert p.meta["media_pending"] == {"hold": None} and p.meta["publish_when_ready"] and p.mode == "full_auto"

@@ -95,6 +95,49 @@ function RegenerateDialog({ onClose, onGo, busy }: { onClose: () => void; onGo: 
   );
 }
 
+/** Re-create: make only the media again (keeps the text), or write a whole new version. */
+function RecreateDialog({ onClose, onGo, busy, hasMedia, canPublish }: {
+  onClose: () => void; busy: boolean; hasMedia: boolean; canPublish: boolean;
+  onGo: (b: { media_only: boolean; publish: boolean; note?: string }) => void;
+}) {
+  const [mode, setMode] = useState<"media" | "all">(hasMedia ? "media" : "all");
+  const [publish, setPublish] = useState(canPublish);
+  const [note, setNote] = useState("");
+  return (
+    <Modal title="Re-create this post" onClose={onClose}>
+      <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); onGo({ media_only: mode === "media", publish, note: note || undefined }); }}>
+        <div className="space-y-2 text-sm">
+          {hasMedia && (
+            <label className="flex items-start gap-2">
+              <input type="radio" checked={mode === "media"} onChange={() => setMode("media")} className="mt-1" />
+              <span><b>Make the video / image again</b> and keep the text. Use this when the media came out wrong (no voice-over, silent, broken).</span>
+            </label>
+          )}
+          <label className="flex items-start gap-2">
+            <input type="radio" checked={mode === "all"} onChange={() => setMode("all")} className="mt-1" />
+            <span><b>Write a new version</b>: new text and new media.</span>
+          </label>
+        </div>
+        {mode === "all" && (
+          <Field label="What should change? (optional)" hint="For example: show the code for each example, explain the else clause clearly.">
+            <Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
+          </Field>
+        )}
+        {canPublish && (
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={publish} onChange={(e) => setPublish(e.target.checked)} />
+            Publish on its own once it's ready and passes the checks
+          </label>
+        )}
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button type="submit" disabled={busy}><RefreshCw size={15} /> Re-create</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 export default function PostDetail() {
   const { id = "" } = useParams();
   const tz = useTz();
@@ -110,7 +153,7 @@ export default function PostDetail() {
   const p = q.data;
   const [d, setD] = useState<Draft | null>(null);
   const [baseline, setBaseline] = useState<string>("");
-  const [dialog, setDialog] = useState<"reject" | "dup" | "mark" | "regen" | "media" | null>(null);
+  const [dialog, setDialog] = useState<"reject" | "dup" | "mark" | "regen" | "media" | "recreate" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
   const [historyTab, setHistoryTab] = useState<"activity" | "versions">("activity");
@@ -164,6 +207,8 @@ export default function PostDetail() {
   const reject = useMutation({ mutationFn: (reason: string) => act("reject", { reason }), onSuccess: (r) => { setDialog(null); onAct(r); } });
   const regen = useMutation({ mutationFn: (note: string) => act("regenerate", { note }), onSuccess: (r) => { setDialog(null); onAct(r); } });
   const rewrite = useMutation({ mutationFn: () => act("regenerate", { publish: true }), onSuccess: onAct });
+  const recreate = useMutation({ mutationFn: (b: { media_only: boolean; publish: boolean; note?: string }) => act("regenerate", b),
+    onSuccess: (r) => { setDialog(null); onAct(r); } });
   const publishNow = useMutation({ mutationFn: () => act("publish-now"), onSuccess: onAct });
   const evergreen = useMutation({
     mutationFn: (on: boolean) => api<Post>(`/content/posts/${id}/evergreen`, { method: "POST", json: { evergreen: on } }),
@@ -188,7 +233,8 @@ export default function PostDetail() {
   const count = caption(d.text, tags).length;
   const preview = { ...p, text: d.text, title: d.title || null, hashtags: tags, link_url: d.link_url || null, media: p.media.filter((m) => d.media_ids.includes(m.id)) };
   const approvable = ["in_review", "draft", "missed", "rejected"].includes(p.status);
-  const err = save.error || approve.error || regen.error || rewrite.error || publishNow.error || remove.error || removeRemote.error;
+  const recreatable = can("content.create") && ["in_review", "draft", "rejected", "failed", "missed", "scheduled", "approved"].includes(p.status);
+  const err = save.error || approve.error || regen.error || rewrite.error || recreate.error || publishNow.error || remove.error || removeRemote.error;
   const remoteDeletable = p.status === "published" && REMOTE_DELETE.has(p.platform) && can("content.publish");
   const copyText = async () => {
     const full = [d.title, caption(d.text, tags), d.link_url && !d.text.includes(d.link_url) ? d.link_url : ""].filter(Boolean).join("\n\n");
@@ -220,6 +266,7 @@ export default function PostDetail() {
               <Trash2 size={15} /> {removeRemote.isPending ? "Deleting…" : `Delete on ${p.platform_label}`}
             </Button>
           )}
+          {recreatable && <Button variant="secondary" onClick={() => setDialog("recreate")}><RefreshCw size={15} /> Re-create</Button>}
           {approvable && can("content.approve") && <Button onClick={() => approve.mutate()} disabled={approve.isPending || dirty}><Check size={16} /> Approve</Button>}
           {["in_review", "draft", "scheduled", "approved", "missed"].includes(p.status) && can("content.approve") && (
             <Button variant="danger" onClick={() => setDialog("reject")}><X size={15} /> Reject</Button>
@@ -232,7 +279,19 @@ export default function PostDetail() {
 
       {writing && <div className="mb-4"><Alert tone="info"><Spinner label="The AI is writing this post. This page updates when it's ready." /></Alert></div>}
       {jobId && <div className="mb-4"><Alert tone="info"><Spinner label="Working on it…" /></Alert></div>}
-      {p.error && <div className="mb-4"><Alert>{p.error}</Alert></div>}
+      {p.error && (
+        <div className="mb-4"><Alert>
+          {p.error}
+          {recreatable && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {p.media.length > 0 && <Button className="h-8 px-3 text-sm" disabled={recreate.isPending}
+                onClick={() => recreate.mutate({ media_only: true, publish: can("content.approve") })}>
+                <RefreshCw size={14} /> Make the video again{can("content.approve") ? " & publish" : ""}</Button>}
+              <Button variant="secondary" className="h-8 px-3 text-sm" onClick={() => setDialog("recreate")}>More options</Button>
+            </div>
+          )}
+        </Alert></div>
+      )}
       {p.rejection_reason && p.status === "rejected" && <div className="mb-4"><Alert tone="warn">Rejected: {p.rejection_reason}</Alert></div>}
       {err && <div className="mb-4"><Alert>{(err as Error).message}</Alert></div>}
       {notice && !err && <div className="mb-4"><Alert tone="info">{notice}</Alert></div>}
@@ -441,6 +500,8 @@ export default function PostDetail() {
       {dialog === "dup" && <DuplicateDialog post={p} onClose={() => setDialog(null)} />}
       {dialog === "mark" && <MarkPublishedDialog post={p} onClose={() => setDialog(null)} />}
       {dialog === "media" && <PostMediaDialog post={p} onClose={() => setDialog(null)} onAttached={(m) => { setNotice(m); refresh(); }} />}
+      {dialog === "recreate" && <RecreateDialog onClose={() => setDialog(null)} busy={recreate.isPending} hasMedia={p.media.length > 0}
+        canPublish={can("content.approve")} onGo={(b) => recreate.mutate(b)} />}
       {dialog === "regen" && <RegenerateDialog onClose={() => setDialog(null)} onGo={(n) => regen.mutate(n)} busy={regen.isPending} />}
     </div>
   );

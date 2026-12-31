@@ -1224,6 +1224,7 @@ class RejectIn(BaseModel):
 class RegenerateIn(BaseModel):
     note: str | None = Field(None, max_length=500)
     publish: bool = False  # publish on its own once written (needs approve permission; otherwise it waits for review)
+    media_only: bool = False  # keep the text, make only the video/image again
 
 
 REWRITABLE = {"failed", "missed", "rejected", "draft", "in_review"}
@@ -1286,7 +1287,10 @@ async def reject(pid: uuid.UUID, body: RejectIn | None = None, ctx: Context = De
 @router.post("/posts/{pid}/regenerate")
 async def regenerate(pid: uuid.UUID, body: RegenerateIn | None = None, ctx: Context = Depends(require("content.create"))):
     p = await _post(ctx, pid)
-    if body is not None and body.publish:
+    if body is not None and body.media_only:
+        msg = await _run_action(ctx, content_actions.remake_media_by_id, ctx.session, p.id, ctx.user, "app",
+                                publish=body.publish and "content.approve" in ctx.permissions)
+    elif body is not None and body.publish:
         try:
             msg = await _rewrite(ctx, p, publish=True, note=body.note, slots={})
         except ValueError as e:
