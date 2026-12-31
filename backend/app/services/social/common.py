@@ -31,11 +31,12 @@ class PublishError(Exception):
     reconnect: the account's token is invalid or lacks permission; the user must reconnect it.
     """
 
-    def __init__(self, message: str, retryable: bool = False, reconnect: bool = False):
+    def __init__(self, message: str, retryable: bool = False, reconnect: bool = False, daily_limit: bool = False):
         super().__init__(message)
         self.message = message
         self.retryable = retryable
         self.reconnect = reconnect
+        self.daily_limit = daily_limit  # the platform's daily limit is used up: try again after it resets
 
 
 # ------------------------------------------------------------------ tokens
@@ -102,6 +103,7 @@ def error_message(r: httpx.Response) -> str:
     return str(d)[:300]
 
 
+_DAILY_LIMIT_WORDS = ("quotaexceeded", "uploadlimitexceeded", "dailylimitexceeded", "exceededthenumberofvideos")
 _TOKEN_WORDS = ("invalid_token", "expired_token", "invalidtoken", "expiredtoken", "token has expired",
                 "invalid access token", "revoked", "invalid_grant", "unauthorized_client")
 
@@ -113,6 +115,11 @@ def raise_for(r: httpx.Response, what: str) -> None:
         return
     msg = error_message(r)
     code = r.status_code
+    raw = (r.text or "").lower().replace(" ", "")
+    if any(w in raw for w in _DAILY_LIMIT_WORDS):
+        # e.g. YouTube's daily quota or upload limit: not a connection problem (403 here doesn't mean reconnect)
+        raise PublishError(f"{what}: the platform's daily limit is used up ({msg[:200]}). It will be posted after the "
+                           "limit resets.", daily_limit=True)
     low = msg.lower().replace(" ", "")
     retryable = code == 429 or code >= 500
     reconnect = not retryable and (code in (401, 403) or any(w.replace(" ", "") in low for w in _TOKEN_WORDS))

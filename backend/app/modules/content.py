@@ -250,6 +250,14 @@ async def publish(ctx: JobContext) -> dict | None:
             # The platform refused this one post (e.g. Pinterest flagged the linked site): a person posts it.
             post.meta = {**{k: v for k, v in (post.meta or {}).items() if k != "publish_job"}, "manual_reason": "platform_refused"}
             return await _to_manual(ctx, post, account, msg)
+        if getattr(e, "daily_limit", False):
+            # The platform's daily limit is used up (YouTube: about midnight US Pacific): post after it resets
+            post.status = "scheduled"
+            post.scheduled_at = svc.after_daily_reset(datetime.now(UTC))
+            post.meta = {k: v for k, v in (post.meta or {}).items() if k != "publish_job"}
+            svc.add_activity(s, post, "publish_waiting", f"{msg} New time: after the reset.")
+            await s.commit()
+            return {"status": "scheduled", "daily_limit": True}
         if reconnect:
             if account is not None:
                 account.status, account.status_message = "expired", msg[:500]

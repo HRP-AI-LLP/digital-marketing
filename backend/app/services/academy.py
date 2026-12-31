@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -243,6 +243,116 @@ async def generate_outline(session: AsyncSession, course: Course) -> dict:
 
 
 # ----------------------------------------------------------------------------- making a lesson
+# Posts of a lesson that haven't gone out yet. Making the lesson again replaces them, so a lesson never goes out twice.
+NOT_OUT = ("planned", "generating", "draft", "in_review", "approved", "scheduled", "failed", "rejected", "missed")
+
+
+def auto_publish_on(course: Course) -> bool:
+    """The course's "Publish automatically" switch: lesson posts go out on their own once written and checked."""
+    return bool((course.settings or {}).get("auto_publish"))
+
+
+def group_key(post: Post) -> tuple[str, str | None, str, str | None]:
+    """One lesson post 'slot': lesson × format × account × language."""
+    m = post.meta or {}
+    return (str(m.get("lesson")), m.get("course_format"), str(post.social_account_id), m.get("lang"))
+
+
+async def course_posts(session: AsyncSession, course: Course, n: int | None = None) -> list[Post]:
+    rows = (await session.scalars(select(Post).where(Post.meta["course_id"].as_string() == str(course.id)))).all()
+    return [p for p in rows if n is None or str((p.meta or {}).get("lesson")) == str(n)]
+
+
+def retire(session: AsyncSession, posts: list[Post], why: str) -> int:
+    """Set aside lesson posts that haven't gone out (their queued writing then stops by itself)."""
+    from app.services.content import add_activity
+
+    k = 0
+    for p in posts:
+        if p.status in NOT_OUT:
+            p.status, p.scheduled_at, p.approval_deadline = "skipped", None, None
+            add_activity(session, p, "skipped", why)
+            k += 1
+    return k
+
+
+async def finish_course(session: AsyncSession, course: Course, user=None) -> dict:
+    """Finish everything made for the course and let it publish on its own, once per lesson slot:
+    - a slot that already went out keeps nothing else (no duplicate videos);
+    - otherwise the best version is kept (ready with its video > being written > newest) and the rest set aside;
+    - ready drafts are approved, spaced out per account in lesson order;
+    - posts being written publish when ready; writing that stopped (no task left) is started again;
+    - failed ones are written again.
+    Turns on the course's "Publish automatically" switch for lessons made later."""
+    from collections import defaultdict
+
+    from app.models import Job
+    from app.services import content_actions
+    from app.services.content import now_utc
+    from app.services.jobs import enqueue
+
+    posts = await course_posts(session, course)
+    live = set((await session.scalars(select(Job.dedupe_key).where(
+        Job.kind == "post.generate", Job.status.in_(["queued", "running"])))).all())
+    groups: dict[tuple, list[Post]] = defaultdict(list)
+    for p in posts:
+        groups[group_key(p)].append(p)
+    out = {"duplicates_removed": 0, "approved": 0, "writing": 0, "restarted": 0, "already_scheduled": 0, "failed": []}
+    now = now_utc()
+    next_slot: dict[str, datetime] = {}
+
+    def lesson_no(k: tuple) -> int:
+        return int(k[0]) if str(k[0]).isdigit() else 10 ** 6
+
+    for key in sorted(groups, key=lambda k: (lesson_no(k), k[1] or "", k[3] or "")):
+        g = [p for p in groups[key] if p.status != "skipped"]
+        if not g:
+            continue
+        if any(p.status in ("published", "publishing") for p in g):
+            out["duplicates_removed"] += retire(session, g, "This lesson already went out on this account")
+            continue
+
+        def rank(p: Post) -> tuple:
+            ready = p.status in ("draft", "in_review", "approved", "scheduled") and bool(p.media_ids or p.text)
+            return (ready, p.status in ("planned", "generating"), p.created_at or now)
+
+        keep = max(g, key=rank)
+        out["duplicates_removed"] += retire(session, [p for p in g if p is not keep],
+                                            "A better version of this lesson post is kept")
+        keep.mode = "full_auto"
+        keep.meta = {**(keep.meta or {}), "publish_when_ready": True}
+        if keep.status in ("scheduled", "approved"):
+            out["already_scheduled"] += 1
+        elif keep.status in ("draft", "in_review"):
+            acc = str(keep.social_account_id)
+            at = max(next_slot.get(acc, now + timedelta(minutes=15)), now + timedelta(minutes=15))
+            next_slot[acc] = at + FINISH_GAP
+            try:
+                await content_actions.approve_by_id(session, keep.id, user, "app", scheduled_at=at)
+                out["approved"] += 1
+            except ValueError as e:
+                out["failed"].append(f"Lesson {key[0]}: {e}")
+        elif keep.status in ("planned", "generating"):
+            if f"gen:{keep.id}" in live:
+                out["writing"] += 1
+            else:
+                keep.status, keep.error = "planned", None
+                await enqueue(session, "post.generate", keep.organization_id, {"post_id": str(keep.id)},
+                              dedupe_key=f"gen:{keep.id}")
+                out["restarted"] += 1
+        else:  # failed, rejected, missed
+            try:
+                await content_actions.regenerate_by_id(session, keep.id, user, "app",
+                                                       note="The earlier attempt couldn't be finished. Write it fresh.")
+                keep.mode = "full_auto"
+                out["restarted"] += 1
+            except ValueError as e:
+                out["failed"].append(f"Lesson {key[0]}: {e}")
+    course.settings = {**(course.settings or {}), "auto_publish": True}
+    return out
+
+
+FINISH_GAP = timedelta(minutes=30)  # finished lesson videos on one account go out this far apart
 async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats: list[str] | None = None,
                       languages: list[str] | None = None, account_ids: dict | None = None) -> list[Post]:
     """Create lesson n's posts as drafts (one per format × account × language) and queue their writing. Nothing is
@@ -263,6 +373,8 @@ async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats:
     accounts = {a.id: a for a in (await session.scalars(select(SocialAccount))).all()}
     created: list[Post] = []
     skipped: list[str] = []
+    auto = auto_publish_on(course)
+    older = await course_posts(session, course, n)
     for fmt in fmts:
         ids = chosen.get(fmt) or []
         if not ids:
@@ -278,16 +390,19 @@ async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats:
                 skipped.append(f"{FORMATS[fmt]['label']} can't go to {acc.platform}")
                 continue
             for lang in langs:
+                retire(session, [p for p in older if group_key(p) == (str(info["n"]), fmt, str(acc.id), lang)],
+                       "Replaced by a newer version of this lesson")
                 post = Post(
                     id=uuid.uuid4(), organization_id=course.organization_id, social_account_id=acc.id,
-                    platform=acc.platform, status="planned", mode="manual", scheduled_at=None,
+                    platform=acc.platform, status="planned", mode="full_auto" if auto else "manual", scheduled_at=None,
                     post_type=FORMATS[fmt]["post_type"], topic=info["title"], hashtags=[], media_ids=[], qa={},
                     meta={"course_id": str(course.id), "course_title": course.title, "lesson": info["n"],
                           "lessons_total": len(all_lessons), "module": info["module"], "lesson_summary": info["summary"], "course_topic": course.topic or "",
                           "lang": lang, "course_format": fmt, "post_type_fixed": True, "voice": LANGS[lang]["voice"],
                           "three_d": True, "next_title": all_lessons[n]["title"] if n < len(all_lessons) else None,
                           "prev_title": all_lessons[n - 2]["title"] if n > 1 else None,
-                          "lesson_kind": info.get("kind") or "lesson", "module_end": bool(info.get("module_end"))},
+                          "lesson_kind": info.get("kind") or "lesson", "module_end": bool(info.get("module_end")),
+                          **({"publish_when_ready": True} if auto else {})},
                 )
                 session.add(post)
                 await session.flush()

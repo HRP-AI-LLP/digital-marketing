@@ -271,3 +271,70 @@ async def test_youtube_lesson_is_long_form(monkeypatch):
     post.meta = {"course_id": "c", "course_format": "short", "lang": "en"}
     _vid, url = await google._publish_youtube(None, post, type("A", (), {"settings": {}})(), [V()])
     assert url.endswith("/shorts/vid1") and sent["meta"]["snippet"]["title"].endswith("#Shorts")
+
+
+async def test_make_again_replaces_and_finish_publishes_once(client, teach):
+    o = await new_org(client)
+    yt = await mk_account(o["id"], "youtube", name="HRP AI YouTube")
+    r = await client.post("/academy/courses", headers=o["h"], json={
+        "title": "Python programming", "catalog_id": "python", "languages": ["en"],
+        "formats": {"lesson": True}, "account_ids": {"lesson": [str(yt.id)]}})
+    cid = r.json()["id"]
+    await run_inline("academy.outline", o["id"], {"course_id": cid})
+
+    # making lesson 1 twice keeps one post for the slot (the older one is set aside, never published twice)
+    await client.post(f"/academy/courses/{cid}/lessons/1", headers=o["h"], json={})
+    await client.post(f"/academy/courses/{cid}/lessons/1", headers=o["h"], json={})
+    posts = await _posts(o["id"])
+    assert sorted(p.status for p in posts) == ["planned", "skipped"]
+
+    # lesson 2: a ready draft; lesson 3: writing that stopped (status generating, no task left)
+    await client.post(f"/academy/courses/{cid}/lessons/2", headers=o["h"], json={})
+    await client.post(f"/academy/courses/{cid}/lessons/3", headers=o["h"], json={})
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        rows = (await s.scalars(select(Post).where(Post.status != "skipped"))).all()
+        by = {p.meta["lesson"]: p for p in rows}
+        by[2].status, by[2].text = "draft", "Lesson 2 is ready."
+        by[3].status = "generating"
+        from app.models import Job
+        for j in (await s.scalars(select(Job).where(Job.dedupe_key == f"gen:{by[3].id}"))).all():
+            j.status = "done"
+        await s.commit()
+
+    r = await client.post(f"/academy/courses/{cid}/finish", headers=o["h"])
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["approved"] == 1 and out["restarted"] == 1 and out["writing"] == 1, out
+    posts = {p.meta["lesson"]: p for p in await _posts(o["id"]) if p.status != "skipped"}
+    assert posts[2].status == "scheduled" and posts[2].mode == "full_auto"
+    assert posts[3].status == "planned" and posts[1].meta.get("publish_when_ready")
+    c = (await client.get(f"/academy/courses/{cid}", headers=o["h"])).json()
+    assert c["auto_publish"] is True
+
+    # with the switch on, a new lesson publishes on its own once written
+    await client.post(f"/academy/courses/{cid}/lessons/4", headers=o["h"], json={})
+    p4 = next(p for p in await _posts(o["id"]) if p.meta["lesson"] == 4)
+    assert p4.mode == "full_auto" and p4.meta["publish_when_ready"]
+    await run_inline("post.generate", o["id"], {"post_id": str(p4.id)})
+    p4 = await get_post(o["id"], p4.id)
+    assert p4.status in ("scheduled", "in_review"), p4.error  # in_review only if the checks held it
+    if p4.status == "scheduled":
+        assert p4.scheduled_at is not None
+
+
+def test_youtube_daily_limit_is_not_a_reconnect():
+    import httpx
+
+    from app.services.content import after_daily_reset
+    from app.services.social.common import PublishError, raise_for
+
+    body = {"error": {"code": 403, "message": "The request cannot be completed because you have exceeded your quota.",
+                      "errors": [{"reason": "quotaExceeded"}]}}
+    r = httpx.Response(403, json=body, request=httpx.Request("POST", "https://x"))
+    with pytest.raises(PublishError) as e:
+        raise_for(r, "YouTube upload")
+    assert e.value.daily_limit and not e.value.reconnect
+    from datetime import UTC, datetime
+    assert after_daily_reset(datetime(2026, 12, 31, 3, 0, tzinfo=UTC)) == datetime(2026, 12, 31, 8, 15, tzinfo=UTC)
+    assert after_daily_reset(datetime(2026, 12, 31, 9, 0, tzinfo=UTC)) == datetime(2027, 1, 1, 8, 15, tzinfo=UTC)

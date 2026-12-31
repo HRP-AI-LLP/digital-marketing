@@ -29,7 +29,7 @@ type Course = {
   outline_status: string | null; outline_error: string | null; created_at: string | null;
   outline?: { modules: { title: string; lessons: { title: string; summary: string; kind?: string }[] }[]; story?: Story }; lessons?: Lesson[];
   story?: Story | null; public_page?: boolean; page_url?: string | null; challenges?: Challenge[];
-  voice_profile?: string; playlists_off?: boolean; playlist_error?: string | null;
+  voice_profile?: string; playlists_off?: boolean; playlist_error?: string | null; auto_publish?: boolean;
   playlists?: { key: string; url: string; count: number; lang: string; format: string }[];
 };
 type LessonPost = { id: string; platform: string; status: string; post_type: string; format: string; lang: string; title: string | null; error: string | null };
@@ -421,6 +421,8 @@ function CourseView() {
         <Alert>Couldn't plan the course: {c.outline_error} {edit && <Button variant="secondary" className="ml-2" onClick={() => replan.mutate()}>Try again</Button>}</Alert>
       )}
 
+      {lessons.length > 0 && can("content.approve") && <PublishCard course={c} onPatch={(b) => patch.mutate(b)} patching={patch.isPending} onDone={() => void refresh()} />}
+
       {lessons.length > 0 && <CourseExtras course={c} edit={edit} onPatch={(b) => patch.mutate(b)} patching={patch.isPending} />}
 
       {lessons.length > 0 && (
@@ -505,5 +507,47 @@ export default function Academy() {
       <Route index element={<CourseList />} />
       <Route path=":id" element={<CourseView />} />
     </Routes>
+  );
+}
+
+
+type FinishOut = { duplicates_removed: number; approved: number; writing: number; restarted: number; already_scheduled: number; failed: string[] };
+
+/** Publishing for the course: the "publish automatically" switch and "Finish and publish everything". */
+function PublishCard({ course: c, onPatch, patching, onDone }: { course: Course; onPatch: (b: object) => void; patching: boolean; onDone: () => void }) {
+  const [res, setRes] = useState<FinishOut | null>(null);
+  const finish = useMutation({ mutationFn: () => api<FinishOut>(`/academy/courses/${c.id}/finish`, { method: "POST" }),
+    onSuccess: (r) => { setRes(r); onDone(); } });
+  const waiting = (c.lessons ?? []).reduce((n, l) => n + Object.entries(l.posts ?? {}).filter(([s]) => !["published", "skipped"].includes(s)).reduce((a, [, k]) => a + k, 0), 0);
+  return (
+    <Card className="p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="max-w-2xl">
+          <div className="font-semibold">Publishing</div>
+          <p className="mt-1 text-sm text-muted">
+            {c.auto_publish
+              ? "Lesson posts publish on their own once they're written and pass the quality checks (in lesson order, spaced out per account)."
+              : "Lesson posts stop as drafts for you to review, then you approve them."}
+            {" "}Videos are built one at a time, and the voice-over needs your computer's voice server to be on.
+          </p>
+          {waiting > 0 && <p className="mt-1 text-sm text-slate-700">{waiting} posts of this course haven't gone out yet.</p>}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" className="h-8 px-3 text-sm" disabled={patching} onClick={() => onPatch({ auto_publish: !c.auto_publish })}>
+            {c.auto_publish ? "Review before publishing" : "Publish automatically"}</Button>
+          <Button className="h-8 px-3 text-sm" disabled={finish.isPending || waiting === 0}
+            onClick={() => { if (confirm("Finish and publish everything made for this course? Each lesson goes out once per account and language: duplicates are set aside, ready drafts are approved, and the rest publishes when it's ready.")) finish.mutate(); }}>
+            {finish.isPending ? "Working…" : "Finish and publish everything"}</Button>
+        </div>
+      </div>
+      {finish.error && <div className="mt-2"><Alert>{(finish.error as Error).message}</Alert></div>}
+      {res && (
+        <div className="mt-3"><Alert tone="info">
+          {res.approved} ready posts approved (they go out about 30 minutes apart per account) · {res.writing} being written ·{" "}
+          {res.restarted} started again · {res.already_scheduled} already scheduled · {res.duplicates_removed} duplicates set aside.
+          {res.failed.length > 0 && <> Not done: {res.failed.join("; ")}</>}
+        </Alert></div>
+      )}
+    </Card>
   );
 }

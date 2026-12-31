@@ -1033,6 +1033,12 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
     raise GenerationError(f"Couldn't create the {label} for this {platform_of(post.platform).label} post: {err}. {hint}")
 
 
+def after_daily_reset(now: datetime) -> datetime:
+    """Just after the next daily-limit reset (YouTube and most Google APIs: midnight US Pacific, about 08:00 UTC)."""
+    reset = now.astimezone(UTC).replace(hour=8, minute=15, second=0, microsecond=0)
+    return reset if reset > now else reset + timedelta(days=1)
+
+
 # ------------------------------------------------------------------ 6. route
 AUTO_APPROVE_DELAY = timedelta(minutes=15)  # posts without a time go out this long after they're ready
 
@@ -1055,7 +1061,7 @@ def route(post: Post, cfg: GenSettings, *, hold_reason: str | None, now: datetim
         set_meta(post, held_from_mode=mode, auto_approved=None)
         post.mode = mode = "approve_first"
     if mode == "full_auto":
-        if post.scheduled_at is None and auto_approve:
+        if post.scheduled_at is None and (auto_approve or (post.meta or {}).get("publish_when_ready")):
             post.scheduled_at = now + AUTO_APPROVE_DELAY
         if post.scheduled_at is not None and post.scheduled_at < now:
             post.scheduled_at = now + timedelta(minutes=1)

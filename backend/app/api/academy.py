@@ -74,6 +74,7 @@ def _out(c: Course, counts: dict | None = None, full: bool = False, page_url: st
         d["public_page"] = academy.public_page_on(c)
         d["voice_profile"] = st.get("voice_profile") or "default"
         d["playlists_off"] = bool(st.get("playlists_off"))
+        d["auto_publish"] = academy.auto_publish_on(c)
         d["playlist_error"] = st.get("playlist_error")
         d["playlists"] = [{"key": k, "url": v.get("url"), "count": len(v.get("items") or {}),
                            "lang": k.split(":")[1] if k.count(":") == 2 else "en",
@@ -124,6 +125,7 @@ class CoursePatch(BaseModel):
     public_page: bool | None = None
     voice_profile: str | None = Field(None, max_length=40)  # a voice id | "standard" | "default"
     playlists_off: bool | None = None
+    auto_publish: bool | None = None
 
 
 async def _clean_accounts(ctx: Context, raw: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -233,6 +235,10 @@ async def update_course(cid: uuid.UUID, body: CoursePatch, ctx: Context = Depend
         c.settings = st
     if body.playlists_off is not None:
         c.settings = {**(c.settings or {}), "playlists_off": bool(body.playlists_off)}
+    if body.auto_publish is not None:
+        if body.auto_publish and "content.approve" not in ctx.permissions:
+            raise _bad("Publishing without review needs the permission to approve posts.", 403)
+        c.settings = {**(c.settings or {}), "auto_publish": bool(body.auto_publish)}
     if body.status is not None:
         if body.status not in ("active", "done"):
             raise _bad("Status must be active or done.")
@@ -282,6 +288,19 @@ async def make_lesson(cid: uuid.UUID, n: int, body: MakeIn | None = None, ctx: C
                  entity_type="course", entity_id=c.id, summary=f"Made lesson {n} of “{c.title}” ({len(posts)} posts)", ip=ctx.ip)
     await ctx.session.commit()
     return {"lesson": n, "post_ids": [str(p.id) for p in posts], "count": len(posts), "next_lesson": c.next_lesson}
+
+
+@router.post("/courses/{cid}/finish")
+async def finish_course(cid: uuid.UUID, ctx: Context = Depends(require("content.approve"))):
+    """Finish and publish everything made for the course (once per lesson × format × account × language)."""
+    c = await _course(ctx, cid)
+    out = await academy.finish_course(ctx.session, c, ctx.user)
+    audit.record(ctx.session, action="academy.course_finished", organization_id=ctx.org_id, actor=ctx.user,
+                 entity_type="course", entity_id=c.id, ip=ctx.ip,
+                 summary=f"Finish and publish “{c.title}”: {out['approved']} approved, {out['restarted']} restarted, "
+                         f"{out['duplicates_removed']} duplicates set aside")
+    await ctx.session.commit()
+    return out
 
 
 @router.get("/courses/{cid}/lessons/{n}")
