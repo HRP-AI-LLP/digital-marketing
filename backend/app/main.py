@@ -91,7 +91,7 @@ TUNNEL_ALLOWED = re.compile(
     r"|/l/[a-z0-9-]+(/go/([0-9a-f-]{36}|s-[a-z]+)|/img/[0-9a-f-]{36})?"
     r"|/r/[A-Za-z0-9]{4,16}"
     r"|/f/[a-z0-9-]{1,42}"
-    r"|/learn/[a-z0-9-]{1,80}/[a-z0-9-]{1,80})$")
+    r"|/learn/[a-z0-9-]{1,80}/[a-z0-9-]{1,80}(/lesson-\d{1,3}\.(py|js|ts|sql|sh|java|c|cpp|go|r|html|css|txt|pdf))?)$")
 
 
 # Read-only cloud copy (READ_ONLY=true): only signing in / out still works.

@@ -21,6 +21,7 @@ from app.services.llm import client as llm
 from app.services.llm import health, pricing
 from app.services.llm import keys
 from app.services.llm.catalog import BY_ID
+from app.services.step_timing import timed
 
 
 class NoProviderError(Exception):
@@ -161,6 +162,7 @@ async def _log_now(cfg: ProviderConfig, model: str, task: str, kind: str, **kw) 
         logging.getLogger("llm").warning("couldn't record AI usage: %s", e)
 
 
+@timed("AI text")
 async def complete(
     session: AsyncSession, task: str, prompt: str | None = None, *, messages: list[dict] | None = None,
     system: str | None = None, json_mode: bool = False, temperature: float = 0.7, max_tokens: int = 1500,

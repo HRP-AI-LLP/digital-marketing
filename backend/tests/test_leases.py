@@ -67,3 +67,60 @@ async def test_waiting_video_gives_its_worker_slot_back():
             if h is not None:
                 await h.release()
     assert media_render.HEAVY_SLOTS == 2  # the laptop renders two at a time (the cloud one)
+
+
+async def test_videos_never_take_every_worker_slot(client):
+    """With enough video builds running, the worker claims other tasks first, whatever the videos' priority."""
+    import uuid as _uuid
+
+    from sqlalchemy import delete
+
+    from app.models import Job
+    from app.services import media_render
+    from app.services.jobs import Worker
+
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status.in_(["queued", "running"])))
+        for _ in range(media_render.HEAVY_SLOTS + 1):
+            s.add(Job(kind="post.generate", payload={"post_id": str(_uuid.uuid4())}, status="running",
+                      locked_at=datetime.now(UTC), locked_by="other:1"))
+        s.add(Job(kind="post.generate", payload={"post_id": str(_uuid.uuid4())}, status="queued", priority=-1000,
+                  run_after=datetime.now(UTC) - timedelta(minutes=1)))
+        s.add(Job(kind="post.voice_audit", payload={}, status="queued", priority=5,
+                  run_after=datetime.now(UTC) - timedelta(minutes=1), progress="Waiting for the videos ahead of it"))
+        await s.commit()
+    job = await Worker()._claim(False)
+    assert job is not None and job.kind == "post.voice_audit" and job.progress is None
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status.in_(["queued", "running"])))
+        await s.commit()
+
+
+async def test_machine_takes_only_its_kinds(client, monkeypatch):
+    """WORKER_SKIP_KINDS / WORKER_ONLY_KINDS: a second machine takes only the work it's suited to; and the slow lane
+    leaves publishing to the publishing lane."""
+    import uuid as _uuid
+
+    from sqlalchemy import delete
+
+    from app.core.config import get_settings
+    from app.models import Job
+    from app.services.jobs import Worker
+
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status.in_(["queued", "running"])))
+        past = datetime.now(UTC) - timedelta(minutes=1)
+        s.add(Job(kind="post.generate", payload={"post_id": str(_uuid.uuid4())}, status="queued", run_after=past, priority=1))
+        s.add(Job(kind="post.publish", payload={"post_id": str(_uuid.uuid4())}, status="queued", run_after=past, priority=0))
+        s.add(Job(kind="intel.crawl", payload={"x": 1}, status="queued", run_after=past, priority=2))
+        await s.commit()
+    monkeypatch.setattr(get_settings(), "worker_skip_kinds", "post.generate")
+    j = await Worker()._claim(False)
+    assert j.kind == "intel.crawl"  # not the video (skipped here), not publishing (the other lane)
+    monkeypatch.setattr(get_settings(), "worker_skip_kinds", "")
+    monkeypatch.setattr(get_settings(), "worker_only_kinds", "post.publish")
+    j = await Worker()._claim(True)
+    assert j.kind == "post.publish" and await Worker()._claim(False) is None
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status.in_(["queued", "running"])))
+        await s.commit()

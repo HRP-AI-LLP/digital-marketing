@@ -35,6 +35,7 @@ from app.models import (
     Organization,
     Post,
     PostActivity,
+    PostMetric,
     Schedule,
     SocialAccount,
 )
@@ -653,6 +654,41 @@ def build_system_prompt(brand: BrandProfile, platform: str, post_type: str, cfg:
     return "\n\n".join(parts)
 
 
+async def what_worked(session: AsyncSession, post: Post, days: int = 90, top: int = 3) -> str:
+    """Lines for the writer about this channel's own results: the openings and titles of the best-watched recent videos
+    (and the weakest, for contrast) on the same account and format, with their views. Empty when there's too little
+    data (fewer than 4 measured videos)."""
+    from sqlalchemy import func as _f
+
+    since = datetime.now(UTC) - timedelta(days=days)
+    latest = (select(PostMetric.post_id, _f.max(PostMetric.fetched_at).label("at"))
+              .group_by(PostMetric.post_id).subquery())
+    rows = (await session.execute(
+        select(Post, PostMetric)
+        .join(latest, latest.c.post_id == Post.id)
+        .join(PostMetric, (PostMetric.post_id == Post.id) & (PostMetric.fetched_at == latest.c.at))
+        .where(Post.status == "published", Post.published_at >= since, Post.post_type == post.post_type,
+               Post.social_account_id == post.social_account_id, Post.id != post.id))).all()
+    measured = []
+    for p_, m_ in rows:
+        views = m_.video_views or m_.impressions or 0
+        if views <= 0:
+            continue
+        scenes = [sc for sc in ((p_.meta or {}).get("video_script") or (p_.meta or {}).get("lesson_script") or [])
+                  if isinstance(sc, dict)]
+        opening = str((scenes[0].get("voiceover") if scenes else "") or (p_.text or "")[:160]).strip()
+        engaged = (m_.likes + m_.comments * 3 + m_.shares * 3 + m_.saves * 2) / max(1, views)
+        measured.append((views, engaged, p_.title or p_.topic or "", opening[:200]))
+    if len(measured) < 4:
+        return ""
+    measured.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    fmt = lambda x: f'- {x[0]:,} views: "{x[2][:90]}" (opens with: "{x[3]}")'  # noqa: E731
+    best = "\n".join(fmt(x) for x in measured[:top])
+    worst = "\n".join(fmt(x) for x in measured[-2:])
+    return ("What has worked on this channel recently (learn from the best openings and titles; don't copy the words, "
+            "and avoid what the weakest ones did):\nBest watched:\n" + best + "\nLeast watched:\n" + worst)
+
+
 async def write_draft(session: AsyncSession, post: Post, brand: BrandProfile, cfg: GenSettings, *,
                       extra_avoid: list[str] | None = None, fix_issues: list[str] | None = None,
                       previous: dict | None = None) -> dict:
@@ -688,6 +724,10 @@ async def write_draft(session: AsyncSession, post: Post, brand: BrandProfile, cf
         lines.append(f"This is a new version. Make it clearly different from the previous one. {meta['regenerate_note']}")
         if meta.get("previous_text"):
             lines.append("Previous version (do not reuse its wording):\n" + str(meta["previous_text"])[:1500])
+    if post.post_type in SCRIPT_TYPES and not fix_issues:
+        worked = await what_worked(session, post)
+        if worked:
+            lines.append(worked)
     if fix_issues and previous:
         lines.append("Rewrite this draft to fix these problems:\n- " + "\n- ".join(fix_issues))
         lines.append("Draft:\n" + full_caption(previous.get("text"), previous.get("hashtags")))
@@ -853,6 +893,19 @@ async def quality_pass(session: AsyncSession, post: Post, brand: BrandProfile, c
     return draft, checks, rewritten
 
 
+# What a reviewer checks in every video script (Shorts, lessons, kids episodes): what keeps people watching.
+VIDEO_RUBRIC = (
+    "For the video, also check and list as issues anything that fails these:\n"
+    "- Hook: the first scene makes a viewer stay in the first 3 seconds (a question, a surprise or a clear promise), "
+    "not a greeting or the channel's name.\n"
+    "- One idea per scene: no scene crams two points; captions are short enough to read in the scene's time.\n"
+    "- Spoken, not written: short sentences that sound natural when read aloud; no symbols, URLs or code read out "
+    "character by character.\n"
+    "- Correct: no wrong facts, wrong code or made-up numbers.\n"
+    "- Ending: the last scene gives one clear next step (follow, comment, try it, the next lesson)."
+)
+
+
 async def judge(session: AsyncSession, post: Post, brand: BrandProfile, draft: dict) -> tuple[float | None, list[str]]:
     """Optional LLM-as-judge. Returns (score 0–10 or None, issues)."""
     if (post.meta or {}).get("course_id"):
@@ -864,17 +917,22 @@ async def judge(session: AsyncSession, post: Post, brand: BrandProfile, draft: d
 
         return await kids.judge(session, post, draft)
     ctx = await company_context(session, max_chars=1500)
+    scenes = [sc for sc in draft.get("video_script") or [] if isinstance(sc, dict)]
+    video = ""
+    if scenes:
+        lines = "\n".join(f"{i + 1}. [{sc.get('caption') or ''}] {sc.get('voiceover') or ''}" for i, sc in enumerate(scenes))
+        video = f"\n\nVideo script (scene: [on-screen caption] what is said):\n{lines[:4000]}\n\n{VIDEO_RUBRIC}\n"
     prompt = (
         f"Review this {platform_of(post.platform).label} post for a company.\n"
         f"Brand voice: {brand.voice or 'professional'}. Audience: {brand.audience or 'business decision makers'}.\n"
         f"Company facts (names not listed here must not appear as clients):\n{ctx or '(none)'}\n\n"
-        f"Post:\n{full_caption(draft.get('text'), draft.get('hashtags'))}\n\n"
+        f"Post:\n{full_caption(draft.get('text'), draft.get('hashtags'))}{video}\n\n"
         "Score 0-10 for clarity, accuracy, brand fit and engagement. List concrete issues (invented facts or client "
         'names, vague claims, weak hook). Return JSON: {"score": <number>, "issues": ["..."]}'
     )
     try:
         data = await llm_router.complete_json(session, "qa", prompt, system="You are a strict social media editor. JSON only.",
-                                              temperature=0.1, max_tokens=500)
+                                              temperature=0.1, max_tokens=1200)
     except llm_router.NoProviderError:
         return None, []
     except Exception as e:  # noqa: BLE001

@@ -27,6 +27,7 @@ os.environ["DB_NULL_POOL"] = "true"
 os.environ["PLATFORM_ADMIN_EMAIL"] = "admin@hrpai.in"
 os.environ["PLATFORM_ADMIN_PASSWORD"] = "Admin12345!"
 os.environ["SINGLE_SESSION"] = "false"  # tests sign one user in many times; test_one_sign_in_at_a_time turns it on
+os.environ["LINK_CHECK"] = "false"  # no live link checks in tests (test_speedups turns it on with a fake web)
 os.environ["SECRET_KEY"] = "test-secret-key-0123456789-abcdefghijklmnop"
 get_settings.cache_clear()
 

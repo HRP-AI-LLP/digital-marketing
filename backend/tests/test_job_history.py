@@ -96,3 +96,42 @@ async def test_running_without_a_lock_is_recovered():
         await s.delete(a)
         await s.delete(b)
         await s.commit()
+
+
+async def test_each_attempt_records_its_steps():
+    """Background tasks shows how long each kind of step took (voice-over, encoding, AI text...) per attempt."""
+    import uuid as _uuid
+
+    from app.core.db import platform_session
+    from app.models import Job
+    from app.services import jobs, step_timing
+
+    @step_timing.timed("voice-over")
+    async def voice():
+        await encode()  # a step inside another counts on its own
+
+    @step_timing.timed("encoding")
+    async def encode():
+        return None
+
+    async def handler(ctx):
+        await voice()
+        await voice()
+        return {"ok": True}
+
+    jobs.HANDLERS["test.steps"] = handler
+    try:
+        async with platform_session() as s:
+            j = Job(kind="test.steps", payload={"x": str(_uuid.uuid4())}, status="running", attempts=1)
+            s.add(j)
+            await s.commit()
+            await s.refresh(j)
+        await jobs.Worker().run_job(j)
+        async with platform_session() as s:
+            j = await s.get(Job, j.id)
+            steps = j.history[-1]["steps"]
+            assert j.status == "done" and steps["voice-over"]["count"] == 2 and steps["encoding"]["count"] == 2
+            await s.delete(j)
+            await s.commit()
+    finally:
+        jobs.HANDLERS.pop("test.steps", None)

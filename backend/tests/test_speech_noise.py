@@ -89,3 +89,64 @@ async def test_published_noisy_videos_are_deleted_and_made_again(client, monkeyp
         assert (await s.get(Post, posts[1].id)).status == "published"
         new = (await s.scalars(select(Post).where(Post.status == "planned"))).one()
         assert new.meta["replaces_post_id"] == str(posts[0].id) and new.meta["voice_profile"] == "standard"
+
+
+async def test_edge_voices_take_turns_and_retry(monkeypatch, tmp_path):
+    """Microsoft's free voices refuse parallel requests ("No audio was received"): they take turns and a refusal is
+    tried again, so a video doesn't fail for it."""
+    import asyncio as _asyncio
+
+    from app.services import tts
+
+    calls = {"n": 0, "at_once": 0, "max": 0}
+
+    async def once(text, voice, out, rate, pitch):
+        calls["n"] += 1
+        calls["at_once"] += 1
+        calls["max"] = max(calls["max"], calls["at_once"])
+        await _asyncio.sleep(0.01)
+        calls["at_once"] -= 1
+        if calls["n"] in (1, 3):
+            raise RuntimeError("No audio was received. Please verify that your parameters are correct.")
+        out.write_bytes(b"x")
+        return []
+
+    monkeypatch.setattr(tts, "_edge_once", once)
+    async def instant(_s):
+        return None
+
+    monkeypatch.setattr(tts, "_pause", instant)
+    outs = [tmp_path / f"{i}.mp3" for i in range(3)]
+    await _asyncio.gather(*[tts._edge("hello", "en-US-AriaNeural", o) for o in outs])
+    assert all(o.exists() for o in outs) and calls["max"] == 1 and calls["n"] == 5
+
+
+
+def test_voice_over_compared_with_the_script():
+    from app.services import speech_match
+
+    script = "Close the REPL and your code is gone. Save it in a py file and run it again."
+    assert speech_match.match(script, "close the repl and your code is gone, save it in a py file and run it again") == 1.0
+    assert speech_match.match(script, "close the and your gone") < 0.6  # garbled / skipped
+    assert speech_match.script_text({"video_script": [{"voiceover": "Hello."}, {"voiceover": "World."}], "lang": "en"}) == ("Hello. World.", "en")
+    assert speech_match.script_text({"kids_episode_id": "e", "video_script": [{"voiceover": "x"}]}) is None
+    hi = "Variables की आम गलतियाँ और उनसे बचाव"
+    assert speech_match.match(hi, "variables की आम गलतियाँ और उनसे बचाव") == 1.0
+
+
+async def test_voice_over_mismatch_is_a_problem(monkeypatch, tmp_path):
+    from app.services import speech_match
+
+    async def heard(path, lang):
+        return "something else entirely"
+
+    monkeypatch.setattr(speech_match, "transcribe", heard)
+    meta = {"video_script": [{"voiceover": "Python keeps your code safe in files you can run again."}], "lang": "en"}
+    p = await speech_match.problem(tmp_path / "v.mp4", meta)
+    assert p and "doesn't say what the script says" in p
+
+    async def good(path, lang):
+        return "python keeps your code safe in files you can run again"
+
+    monkeypatch.setattr(speech_match, "transcribe", good)
+    assert await speech_match.problem(tmp_path / "v.mp4", meta) is None

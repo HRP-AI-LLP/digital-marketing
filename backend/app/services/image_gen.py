@@ -30,6 +30,7 @@ from app.core.crypto import decrypt_json
 from app.models import LlmUsage, ProviderConfig, TaskRoute
 from app.services.llm.catalog import BY_ID
 from app.services.llm.client import LOCAL_GPU_LOCK
+from app.services.step_timing import timed
 
 log = logging.getLogger("media.image")
 
@@ -636,6 +637,7 @@ async def _openai_ref(cfg, model, prompt, ref: bytes, ref_mime: str, width, heig
     raise ImageGenError(f"{cfg.name}: no image in the response")
 
 
+@timed("AI pictures")
 async def generate_from_reference(session: AsyncSession, scene: str, ref: bytes, ref_mime: str, width: int, height: int,
                                   *, task: str = "image") -> GeneratedImage:
     """A NEW photo of the person in `ref` (a team photo) in the given scene: the reference is only used for the face
@@ -712,6 +714,7 @@ async def _log_usage(session: AsyncSession, cfg: ProviderConfig, model: str, tas
         log.warning("couldn't record image usage: %s", e)
 
 
+@timed("AI pictures")
 async def generate(session: AsyncSession, prompt: str, width: int, height: int, *, negative: str | None = None,
                    task: str = "image", seed: int | None = None, check_people: bool | None = None) -> GeneratedImage:
     """Generate one image with the first provider in the chain that succeeds. Raises ImageGenError.

@@ -237,11 +237,13 @@ async def publish(ctx: JobContext) -> dict | None:
     except ImportError:
         return await _to_manual(ctx, post, account, "Automatic publishing isn't set up yet.")
 
-    # The evaluator looks at the media files once more right before they go out (a silent or broken video is held).
-    if post.media_ids and not (post.meta or {}).get("media_check_ok_by"):
-        from app.services import media_check
+    # The evaluator looks at the media files once more right before they go out (a silent or broken video is held),
+    # and opens every link in the text (a dead link is held too).
+    if not (post.meta or {}).get("media_check_ok_by"):
+        from app.services import link_check, media_check
 
-        problems = await media_check.check_post(s, post)
+        problems = await media_check.check_post(s, post) if post.media_ids else []
+        problems += await link_check.dead_links(post.text, post.first_comment)
         if problems:
             post.status = "in_review"
             post.error = "Held before publishing: " + "; ".join(problems) + "."
@@ -363,6 +365,15 @@ async def publish(ctx: JobContext) -> dict | None:
     await _notify(org_id, "post_published", f"Published on {account.name}",
                   (post.title or post.text or "")[:300], link=external_url or f"/posts/{post.id}")
     await _hook("post.published", post, account_name=account.name)
+    if (post.meta or {}).get("course_format") == "lesson":  # a companion blog article for the lesson
+        try:
+            from app.services import academy
+
+            if await academy.companion_article(s, post):
+                await s.commit()
+        except Exception:  # noqa: BLE001 - never a reason for the publish to fail
+            log.exception("companion article for %s failed", post.id)
+            await s.rollback()
     if (post.meta or {}).get("replaces_post_id"):  # a corrected version is live: the old one goes
         try:
             from app.services import post_audit
@@ -634,6 +645,55 @@ async def step_cache_prune() -> None:
         orgs = [str(o) for o in (await s.scalars(select(Organization.id))).all()]
     for org in orgs:
         await asyncio.to_thread(step_cache.prune, org)
+
+
+@periodic(120, "helper_watchdog")
+async def helper_watchdog() -> dict:
+    """Laptop: restart the voice server when it hangs; tell the admins when ComfyUI does."""
+    from app.services import helper_watchdog as wd
+
+    return await wd.check()
+
+
+@periodic(600, "queue_by_deadline")
+async def queue_by_deadline() -> int:
+    """Videos due to go out soonest are made first: every video not placed by hand in the Video queue gets its place
+    from its post's publish time (hours from now), so tomorrow's videos don't wait behind next week's."""
+    from app.core.db import platform_session
+    from app.models import Job
+
+    now = datetime.now(UTC)
+    changed = 0
+    async with platform_session() as s:
+        jobs = (await s.scalars(select(Job).where(Job.kind == "post.generate", Job.status == "queued"))).all()
+        ids = {}
+        for j in jobs:
+            if (j.payload or {}).get("placed"):
+                continue
+            try:
+                ids[j.id] = uuid.UUID(str((j.payload or {}).get("post_id")))
+            except (TypeError, ValueError):
+                continue
+        posts = {p.id: p for p in (await s.scalars(select(Post).where(Post.id.in_(list(ids.values()))))).all()} if ids else {}
+        for j in jobs:
+            p = posts.get(ids.get(j.id))
+            if p is None:
+                continue
+            when = p.scheduled_at
+            hours = 900 if when is None else max(0, min(800, int((when - now).total_seconds() // 3600)))
+            if j.priority != 100 + hours:
+                j.priority = 100 + hours
+                changed += 1
+        await s.commit()
+    return changed
+
+
+@periodic(120, "voice_prefetch")
+async def voice_prefetch() -> None:
+    """Laptop: speak the next videos' custom voice-overs ahead, so each build starts with its voice ready."""
+    from app.services import prefetch
+
+    await prefetch.run()
 
 
 @periodic(1800, "task_tidy")

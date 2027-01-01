@@ -122,7 +122,17 @@ async def check_post(session: AsyncSession, post: Post) -> list[str]:
             out.append("the video file is missing")
             continue
         try:
-            out += await check_video(path, voice=expects_voice(post, asset), voice_meta=asset.meta or {})
+            voiced = expects_voice(post, asset)
+            found = await check_video(path, voice=voiced, voice_meta=asset.meta or {})
+            out += found
+            if voiced and not found and not (asset.meta or {}).get("voice_heard_ok"):  # sound fine: what does it say?
+                from app.services import speech_match
+
+                p = await speech_match.problem(path, post.meta or {})
+                if p:
+                    out.append(p)
+                elif speech_match.enabled():
+                    asset.meta = {**(asset.meta or {}), "voice_heard_ok": True}  # listened once: not again at publishing
         except Exception as e:  # noqa: BLE001 - an evaluator problem never blocks on its own
             log.warning("media check failed for %s: %s", mid, e)
     return out

@@ -34,6 +34,7 @@ from app.services.media_render import (  # noqa: F401
     probe,
     run_ffmpeg,
 )
+from app.services.step_timing import timed
 
 log = logging.getLogger("media.video")
 
@@ -305,6 +306,7 @@ async def video_chain(session: AsyncSession) -> list[tuple[ProviderConfig, str]]
     return chain
 
 
+@timed("AI clips")
 async def replicate_generate(session: AsyncSession, prompt: str, out: Path, *, aspect_ratio: str = "9:16",
                              timeout_s: float = 900, poll_s: float = 5) -> Path:
     """AI clip from the first video model that works; falls back along the chain on limits or errors."""

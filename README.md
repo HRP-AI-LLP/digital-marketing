@@ -69,6 +69,27 @@ Nothing scheduled is ever dropped or marked as missed.
 Downtime is recorded in `downtime_periods`, and the worker heartbeat is in `system_state`. `GET /api/v1/system/status`
 powers the banner.
 
+## Laptop and cloud on one copy; extra machines
+
+The laptop does the work and the cloud takes over only while the laptop is off. Both use the cloud database (Neon)
+and media bucket (R2), so nothing is copied or merged (`backend/app/cloud_sync.py`):
+
+- `python -m app.cli cloud-setup` then `python -m app.cli use-cloud-data` on the laptop (once), then restart.
+- `infra/gcp/cloud-standby.ps1` puts Cloud Run in standby. Videos made in the cloud wait for the laptop.
+
+**Extra machines.** Any other Windows PC can add capacity:
+1. Copy the project folder.
+2. Run `start.ps1` once, then `cloud-setup` and `use-cloud-data` with the same values, and set `AUTOMATION_ENABLED=true`.
+3. Its worker takes jobs from the same queue. Leases stop two machines from rendering the same slot or using the GPU at once.
+4. Voice-overs and AI pictures still come from the main laptop's GPU through `voice.hrpai.in` and `comfy.hrpai.in`.
+
+To choose what a machine takes, set these in its `.env`:
+- `WORKER_SKIP_KINDS=post.generate` (no videos there), or
+- `WORKER_ONLY_KINDS=post.generate,media.generate` (only videos there).
+
+Other settings: `WORKER_CONCURRENCY` (tasks at once; default 6 on a laptop), `HEAVY_SLOTS` (videos rendered at once;
+default 2 on a laptop) and `GPU_ENCODING=auto|off` (NVIDIA NVENC encoding).
+
 ## Backups and restoring
 
 The worker backs up the database every night (default **02:30**, laptop time; if the laptop was off then, as soon

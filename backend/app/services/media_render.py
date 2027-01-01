@@ -25,6 +25,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from app.core.config import get_settings
+from app.services.step_timing import timed
 
 log = logging.getLogger("media.render")
 
@@ -179,6 +180,7 @@ def _check_size(width: int, height: int) -> None:
         raise RenderError("Size must be between 16 and 4096 pixels.")
 
 
+@timed("frame capture")
 async def render_png(html: str, width: int, height: int, *, transparent: bool = False, timeout_s: float = 20,
                      at: float | None = None, require_ok: bool = False, assets: dict | None = None) -> bytes:
     """PNG of the composed state (or the state at `at` seconds). require_ok: raise when the page reports a
@@ -234,6 +236,7 @@ async def _capture(cdp, fmt: str = "jpeg") -> bytes:
     return base64.b64decode(r["data"])
 
 
+@timed("frame capture")
 async def capture_frames(html: str, width: int, height: int, duration: float, fps: int, sink, *, alpha: bool = False,
                          flatten: bool = True, timeout_s: float = 30, max_frames: int = 3600, require_ok: bool = False,
                          assets: dict | None = None) -> int:
@@ -548,8 +551,60 @@ async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
         return proc.returncode or 0, buf.decode(errors="ignore")
 
 
+_NVENC: dict[str, bool] = {}
+
+
+async def gpu_encoder_ready() -> bool:
+    """The laptop's NVIDIA video encoder (NVENC) can be used: GPU_ENCODING=auto (default) tries it once and remembers;
+    "off" never; the cloud never (it has no GPU)."""
+    mode = (get_settings().gpu_encoding or "auto").lower()
+    if get_settings().cloud or mode == "off":
+        return False
+    if "ok" not in _NVENC:
+        code, _ = await _exec([ffmpeg_exe(), "-hide_banner", "-nostdin", "-f", "lavfi", "-i",
+                               "color=c=black:s=256x256:d=0.3", "-c:v", "h264_nvenc", "-f", "null", "-"], 30)
+        _NVENC["ok"] = code == 0
+        log.info("NVIDIA video encoder %s", "in use" if _NVENC["ok"] else "not available: encoding on the processor")
+    return _NVENC["ok"]
+
+
+def nvenc_args(args: list[str]) -> list[str] | None:
+    """The same ffmpeg arguments with x264 (processor) swapped for NVENC (graphics card): several times faster for
+    the same look. None when the command doesn't encode H.264 with x264."""
+    if "libx264" not in args:
+        return None
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else None
+        if a in ("-c:v", "-vcodec") and nxt == "libx264":
+            out += [a, "h264_nvenc"]
+            i += 2
+        elif a == "-preset" and nxt is not None:
+            out += ["-preset", "p4"]
+            i += 2
+        elif a == "-crf" and nxt is not None:
+            out += ["-rc", "vbr", "-cq", str(int(float(nxt)) + 2), "-b:v", "0"]
+            i += 2
+        elif a in ("-tune", "-x264-params", "-x264opts") and nxt is not None:
+            i += 2
+        else:
+            out.append(a)
+            i += 1
+    return out
+
+
+@timed("encoding")
 async def run_ffmpeg(args: list[str], timeout_s: float = 300) -> str:
-    """Run ffmpeg; returns stderr text. Raises RenderError on failure."""
+    """Run ffmpeg; returns stderr text. Raises RenderError on failure. On the laptop, H.264 encodes use the graphics
+    card's encoder when it works, and go back to the processor for that run if it doesn't."""
+    fast = nvenc_args(args) if await gpu_encoder_ready() else None
+    if fast is not None:
+        code, text = await _exec([ffmpeg_exe(), "-hide_banner", "-nostdin", "-y", *fast], timeout_s)
+        if code == 0:
+            return text
+        log.info("NVENC run failed, encoding on the processor instead: %s", text.strip().splitlines()[-1:] or "")
     code, text = await _exec([ffmpeg_exe(), "-hide_banner", "-nostdin", "-y", *args], timeout_s)
     if code != 0:
         tail = "\n".join(line for line in text.splitlines()[-12:] if line.strip())
@@ -623,6 +678,14 @@ def _pngs_to_pdf(pngs: list[bytes], dpi: int = 144) -> bytes:
     buf = io.BytesIO()
     imgs[0].save(buf, format="PDF", save_all=True, append_images=imgs[1:], resolution=dpi, quality=92)
     return buf.getvalue()
+
+
+async def html_to_pdf(html: str, *, timeout_s: float = 30) -> bytes:
+    """A printable A4 PDF of a self-contained HTML page (offline page: nothing is fetched from the network)."""
+    async with _page(794, 1123) as page:
+        await page.set_content(html, wait_until="load", timeout=timeout_s * 1000)
+        return await page.pdf(format="A4", print_background=True,
+                              margin={"top": "16mm", "bottom": "16mm", "left": "14mm", "right": "14mm"})
 
 
 async def pngs_to_pdf(pngs: list[bytes]) -> bytes:

@@ -314,7 +314,7 @@ async def video_queue_action(body: QueueAction, ctx: Context = Depends(get_conte
         for k, j in enumerate(rows):
             j.priority = -999 + k
         job.priority, job.status, job.run_after = -1000, "queued", datetime.now(UTC)
-        job.payload = {**(job.payload or {}), "by_hand": True}
+        job.payload = {**(job.payload or {}), "by_hand": True, "placed": True}
         add_activity(s, post, "queue_now", "Started by hand from the video queue", user=ctx.user)
         from app.services import wake
 
@@ -341,6 +341,7 @@ async def video_queue_action(body: QueueAction, ctx: Context = Depends(get_conte
         order.insert(to, job)
         for k, j in enumerate(order):
             j.priority = -1000 + k
+        job.payload = {**(job.payload or {}), "placed": True}  # placed by hand: the deadline ordering leaves it
         if a == "top":
             job.run_after = min(job.run_after or datetime.now(UTC), datetime.now(UTC))
     await s.commit()

@@ -168,7 +168,7 @@ async def check_script(session: AsyncSession, series: KidsSeries, script: dict, 
                   "owned by someone else, or wrong facts. Return JSON: "
                   '{"ok": true|false, "problems": ["..."], "score": <0-10 for how good it is for children>}')
         try:
-            data = await llm_router.complete_json(session, "qa", prompt, temperature=0.0, max_tokens=500,
+            data = await llm_router.complete_json(session, "qa", prompt, temperature=0.0, max_tokens=1200,
                                                   system="You are a strict children's-media safety reviewer. JSON only.")
             if isinstance(data, dict):
                 if not data.get("ok", True):

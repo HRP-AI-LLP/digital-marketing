@@ -169,6 +169,14 @@ async def test_story_practice_solution_and_public_page(client, teach):
     assert "Count the cups in lesson 1" in r.text and "solution 1" in r.text  # lesson 2 is out: lesson 1's solution shows
     assert "Count the cups in lesson 2" in r.text and "solution 2" not in r.text  # lesson 3 isn't out yet
     assert "https://youtu.be/1" in r.text and "Chai Point Express" in r.text and "Project" in r.text
+    # each published lesson offers its code as a file and its notes as a PDF
+    assert "lesson-1.py" in r.text and "lesson-1.pdf" in r.text
+    code = await client.get(url + "/lesson-1.py")
+    assert code.status_code == 200 and "print(42)" in code.text and "attachment" in code.headers["content-disposition"]
+    pdf = await client.get(url + "/lesson-1.pdf")
+    assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
+    assert (await client.get(url + "/lesson-9.py")).status_code == 404  # not published
+    assert (await client.get(url + "/lesson-1.exe")).status_code == 404
 
     # switch it off → 404; unknown course → 404; other tenants' slugs don't leak
     await client.patch(f"/academy/courses/{cid}", headers=o["h"], json={"public_page": False})
@@ -245,3 +253,33 @@ async def test_monthly_challenge_by_button(client, teach):
     page = c["page_url"].split("/learn/")[1]
     r = await client.get(f"{ROOT}/learn/{page}")
     assert "Chai sales sprint" in r.text and "Loop and add" not in r.text
+
+
+async def test_companion_article_per_published_lesson(client, teach):
+    """A full lesson going live queues one companion blog article (once per lesson and language) that links to the
+    video and the lesson page; shorts don't; the course can switch it off."""
+    from app.models import SeoArticle
+
+    o = await new_org(client)
+    yt = await mk_account(o["id"], "youtube")
+    r = await client.post("/academy/courses", headers=o["h"], json={
+        "title": "Python programming", "topic": "Python from zero", "languages": ["en"],
+        "formats": {"short": False, "lesson": True, "carousel": False}, "account_ids": {"lesson": [str(yt.id)]}})
+    cid = r.json()["id"]
+    await run_inline("academy.outline", o["id"], {"course_id": cid})
+    await client.post(f"/academy/courses/{cid}/lessons/1", headers=o["h"], json={"formats": ["lesson"]})
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        p = (await s.scalars(select(Post))).one()
+        p.status, p.external_url = "published", "https://youtu.be/abc"
+        await s.commit()
+        aid = await academy.companion_article(s, p)
+        await s.commit()
+        assert aid and await academy.companion_article(s, p) is None  # once per lesson
+        a = await s.get(SeoArticle, aid)
+        from app.services import seo
+
+        notes = seo.article_meta(a).get("notes") or ""
+        assert a.status == "queued" and "https://youtu.be/abc" in notes and "#lesson-1" in notes
+        p.meta = {**p.meta, "course_format": "short", "lesson": 2}
+        assert await academy.companion_article(s, p) is None  # shorts don't get one

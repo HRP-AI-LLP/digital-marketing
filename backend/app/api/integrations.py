@@ -368,6 +368,60 @@ async def set_routes(body: RoutesIn, ctx: Context = Depends(require("integration
     return await get_routes(ctx)
 
 
+# Claude for every text task: which Claude family does each task (writing and judging need the stronger model; reading
+# pages and describing pictures are light work). Each task falls back to the other family of the same key.
+CLAUDE_TASKS = {"write": "sonnet", "plan": "sonnet", "qa": "sonnet", "longform": "sonnet",
+                "extract": "haiku", "image_prompt": "haiku"}
+CLAUDE_DEFAULT = {"sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+
+
+def _claude_model(cfg: ProviderConfig, family: str) -> str:
+    """The newest model of a family that this key lists (claude-sonnet-5-5 over claude-sonnet-4-5), else the default."""
+    import re as _re
+
+    models = [m for m in (cfg.settings or {}).get("models") or [] if f"-{family}-" in m or m.startswith(f"claude-{family}")]
+
+    def version(m: str) -> tuple:
+        nums = [int(x) for x in _re.findall(r"\d+", m.split(family, 1)[-1])[:2] if len(x) < 4]
+        return tuple(nums) + (0,) * (2 - len(nums))
+
+    return max(models, key=version) if models else CLAUDE_DEFAULT[family]
+
+
+@router.post("/routes/claude-everywhere")
+async def claude_everywhere(ctx: Context = Depends(require("integration.manage"))):
+    """Every text task uses Claude (your Anthropic key); the other text models are switched off, not removed, so
+    nothing falls back to them. Embeddings have no Claude model: duplicate checks use text matching instead."""
+    cfgs = (await ctx.session.scalars(select(ProviderConfig).where(ProviderConfig.kind == "llm"))).all()
+    claude = next((c for c in cfgs if c.provider == "anthropic" and c.enabled), None) or \
+        next((c for c in cfgs if c.provider == "anthropic"), None)
+    if claude is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Add your Anthropic key first (Add integration → Anthropic Claude).")
+    claude.enabled = True
+    existing = {r.task: r for r in (await ctx.session.scalars(select(TaskRoute))).all()}
+    chosen = {}
+    for task, family in CLAUDE_TASKS.items():
+        other = "haiku" if family == "sonnet" else "sonnet"
+        chain = [{"provider_id": str(claude.id), "model": _claude_model(claude, family)},
+                 {"provider_id": str(claude.id), "model": _claude_model(claude, other)}]
+        chosen[task] = chain[0]["model"]
+        if task in existing:
+            existing[task].chain = chain
+        else:
+            ctx.session.add(TaskRoute(organization_id=ctx.org_id, task=task, chain=chain))
+    if "embed" in existing:
+        existing["embed"].chain = []
+    off = []
+    for c in cfgs:
+        if c.id != claude.id and c.enabled:
+            c.enabled = False
+            off.append(c.name)
+    audit.record(ctx.session, action="integration.routes", organization_id=ctx.org_id, actor=ctx.user,
+                 summary="Claude for every text task" + (f"; switched off {', '.join(off)}" if off else ""), ip=ctx.ip)
+    await ctx.session.commit()
+    return {"models": chosen, "switched_off": off}
+
+
 # ------------------------------------------------------------------ usage & playground
 KIND_NAMES = {"chat": "Text", "embed": "Embeddings", "image": "Images", "tts": "Voice", "video": "Video"}
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from app.services.llm import keys as _keys
+import asyncio
 import logging
 import re
 import uuid
@@ -21,6 +22,7 @@ from app.core.crypto import decrypt_json
 from app.models import LlmUsage, ProviderConfig
 from app.services.image_gen import http_client
 from app.services.llm.catalog import BY_ID
+from app.services.step_timing import timed
 
 log = logging.getLogger("media.tts")
 
@@ -106,7 +108,37 @@ def _estimate_words(text: str, duration: float) -> list[Word]:
     return out
 
 
+_EDGE_LOCK: dict[int, asyncio.Semaphore] = {}
+EDGE_TRIES = 4
+_pause = asyncio.sleep  # tests make the waits instant
+
+
+def _edge_lock() -> asyncio.Semaphore:
+    loop = id(asyncio.get_running_loop())
+    if loop not in _EDGE_LOCK:
+        if len(_EDGE_LOCK) > 8:
+            _EDGE_LOCK.clear()
+        _EDGE_LOCK[loop] = asyncio.Semaphore(1)
+    return _EDGE_LOCK[loop]
+
+
 async def _edge(text: str, voice: str, out: Path, rate: str = "+0%", pitch: str = "+0Hz") -> list[Word]:
+    """Microsoft's free voices refuse ("No audio was received") when one computer sends several requests at once,
+    so they take turns here, and a refused request is tried again after a short pause."""
+    last: Exception | None = None
+    for attempt in range(EDGE_TRIES):
+        async with _edge_lock():
+            try:
+                return await _edge_once(text, voice, out, rate, pitch)
+            except TtsError:
+                raise
+            except Exception as e:  # noqa: BLE001  (edge_tts.exceptions.NoAudioReceived, connection resets)
+                last = e
+        await _pause(2 + 4 * attempt)
+    raise TtsError(f"{last}") from last
+
+
+async def _edge_once(text: str, voice: str, out: Path, rate: str, pitch: str) -> list[Word]:
     try:
         import edge_tts
     except ImportError as e:  # pragma: no cover
@@ -124,7 +156,7 @@ async def _edge(text: str, voice: str, out: Path, rate: str = "+0%", pitch: str 
                 start = chunk["offset"] / 10_000_000
                 words.append(Word(round(start, 3), round(start + chunk["duration"] / 10_000_000, 3), chunk.get("text", "")))
     if out.stat().st_size == 0:
-        raise TtsError("The voice service returned no audio.")
+        raise RuntimeError("The voice service returned no audio.")  # tried again by _edge
     return words
 
 
@@ -190,6 +222,7 @@ def _cfg_voice(cfg: ProviderConfig) -> str:
     return _edge_voice(st.get("voice") or st.get("default_model"))
 
 
+@timed("voice-over")
 async def synthesize(session: AsyncSession, text: str, out_path: Path, *, voice: str | None = None,
                      provider: str | None = None, rate: str = "+0%", custom=None) -> TtsResult:
     """Voice-over with automatic fallback: if a voice service fails or hits its limit, the next one is used,

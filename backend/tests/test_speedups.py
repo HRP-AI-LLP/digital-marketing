@@ -1,0 +1,253 @@
+"""Speed-ups: NVENC encoding on the laptop (with the processor as fallback)."""
+
+from app.core.config import get_settings
+from app.services import media_render
+from tests.test_content import add, mk_account, new_org
+
+
+def test_nvenc_arguments():
+    args = ["-i", "in.mp4", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-tune", "film",
+            "-pix_fmt", "yuv420p", "out.mp4"]
+    fast = media_render.nvenc_args(args)
+    assert fast == ["-i", "in.mp4", "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0",
+                    "-pix_fmt", "yuv420p", "out.mp4"]
+    assert media_render.nvenc_args(["-i", "a.wav", "-c:a", "aac", "b.m4a"]) is None  # nothing to swap
+
+
+async def test_gpu_encoding_falls_back_to_the_processor(monkeypatch):
+    runs = []
+
+    async def fake_exec(cmd, timeout_s):
+        runs.append("h264_nvenc" if "h264_nvenc" in cmd else "libx264")
+        return (1, "No NVENC capable devices found") if "h264_nvenc" in cmd else (0, "ok")
+
+    monkeypatch.setattr(media_render, "_exec", fake_exec)
+    monkeypatch.setattr(media_render, "_NVENC", {"ok": True})
+    monkeypatch.setattr(get_settings(), "gpu_encoding", "auto")
+    await media_render.run_ffmpeg(["-i", "x", "-c:v", "libx264", "-crf", "20", "y.mp4"])
+    assert runs == ["h264_nvenc", "libx264"]
+    runs.clear()
+    monkeypatch.setattr(get_settings(), "deploy_mode", "cloud")  # the cloud has no GPU: straight to x264
+    await media_render.run_ffmpeg(["-i", "x", "-c:v", "libx264", "-crf", "20", "y.mp4"])
+    assert runs == ["libx264"]
+
+
+async def test_custom_voice_overs_are_made_ahead(client, monkeypatch):
+    """The next queued videos get their custom voice-over spoken into the cache, with exactly the lines the build
+    speaks; standard voices and kids episodes are left to the build."""
+    import uuid
+
+    from app.core.db import platform_session
+    from app.models import Job, Post
+    from app.services import prefetch, tts, voice_clone
+
+    o = await new_org(client)
+    acc = await mk_account(o["id"], "youtube")
+    script = [{"caption": "Hook", "voiceover": "Hello there."}, {"caption": "Two", "voiceover": "Second line."}]
+    mk = lambda meta: Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform="youtube",  # noqa: E731
+                           status="planned", post_type="video", text="x", hashtags=[], media_ids=[], qa={}, meta=meta)
+    short = await add(o["id"], mk({"video_script": script}))
+    kids = await add(o["id"], mk({"video_script": script, "kids_episode_id": "e1"}))
+    async with platform_session() as s:
+        from sqlalchemy import delete
+
+        await s.execute(delete(Job).where(Job.status == "queued", Job.kind == "post.generate"))
+        for p in (kids, short):
+            s.add(Job(kind="post.generate", organization_id=o["id"], payload={"post_id": str(p.id)}, status="queued"))
+        await s.commit()
+
+    class Voice:
+        name = "Prashant"
+
+    spoken = []
+
+    async def choice(session, post):
+        return Voice()
+
+    async def lines(session, ls, work, *, voice=None, custom=None):
+        spoken.append((ls, custom.name))
+        return [None] * len(ls)
+
+    monkeypatch.setattr(voice_clone, "choice_for", choice)
+    monkeypatch.setattr(tts, "synthesize_lines", lines)
+    assert await prefetch.run() == 1
+    assert spoken == [(["Hello there.", "Second line."], "Prashant")]
+
+    async def standard(session, post):
+        return "standard"
+
+    spoken.clear()
+    monkeypatch.setattr(voice_clone, "choice_for", standard)
+    assert await prefetch.run() == 0 and spoken == []
+    async with platform_session() as s:
+        from sqlalchemy import delete
+
+        await s.execute(delete(Job).where(Job.status == "queued", Job.kind == "post.generate"))
+        await s.commit()
+
+
+async def test_soonest_videos_first(client):
+    """Videos due soonest are made first; a video placed by hand keeps its place."""
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import delete
+
+    from app.core.db import platform_session
+    from app.models import Job, Post
+    from app.modules.content import queue_by_deadline
+
+    o = await new_org(client)
+    acc = await mk_account(o["id"], "youtube")
+    now = datetime.now(UTC)
+    mk = lambda h: Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform="youtube",  # noqa: E731
+                        status="planned", post_type="video", text="x", hashtags=[], media_ids=[], qa={}, meta={},
+                        scheduled_at=now + timedelta(hours=h))
+    week, tomorrow, placed = await add(o["id"], mk(170)), await add(o["id"], mk(20)), await add(o["id"], mk(300))
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status == "queued", Job.kind == "post.generate"))
+        jobs = {}
+        for p, extra in ((week, {}), (tomorrow, {}), (placed, {"placed": True})):
+            j = Job(kind="post.generate", organization_id=o["id"], payload={"post_id": str(p.id), **extra},
+                    status="queued", priority=-1000 if extra else 5)
+            s.add(j)
+            jobs[p.id] = j
+        await s.commit()
+        ids = {k: v.id for k, v in jobs.items()}
+    await queue_by_deadline()
+    async with platform_session() as s:
+        pr = {k: (await s.get(Job, v)).priority for k, v in ids.items()}
+        assert pr[placed.id] == -1000 < pr[tomorrow.id] < pr[week.id]
+        await s.execute(delete(Job).where(Job.status == "queued", Job.kind == "post.generate"))
+        await s.commit()
+
+
+def test_idle_polling_backs_off():
+    from datetime import UTC, datetime
+
+    from app.services.jobs import idle_wait
+
+    assert [idle_wait(2, n) for n in (1, 3, 4, 5, 6, 20)] == [2, 2, 4, 8, 16, 30]
+    assert idle_wait(2, 20, until=datetime.now(UTC)) == 2  # a cloud tick keeps its pace
+
+
+async def test_keep_awake_only_while_busy(client, monkeypatch):
+    import sys
+    import types
+    import uuid
+
+    from sqlalchemy import delete
+
+    from app.core.db import platform_session
+    from app.models import Job
+    from app.services import keep_awake
+
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status.in_(["queued", "running"])))
+        await s.commit()
+    assert await keep_awake.busy() is False
+    async with platform_session() as s:
+        s.add(Job(kind="post.generate", payload={"post_id": str(uuid.uuid4())}, status="queued"))
+        await s.commit()
+    assert await keep_awake.busy() is True
+    calls = []
+    fake = types.SimpleNamespace(windll=types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        SetThreadExecutionState=lambda f: calls.append(f) or 1)))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "ctypes", fake)
+    keep_awake.set_awake(True)
+    keep_awake.set_awake(False)
+    assert calls == [0x80000001, 0x80000000]
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status.in_(["queued", "running"])))
+        await s.commit()
+
+
+async def test_helper_watchdog(monkeypatch):
+    """A helper that was running and then stops answering 3 checks in a row: the voice server is restarted (once per
+    20 minutes), ComfyUI's admins are told; a helper that was never running is left alone."""
+    from app.services import helper_watchdog as wd
+
+    alive = {"voice": True, "comfy": False}
+
+    async def fake_alive(urls):
+        return alive["voice"] if wd.VOICE_URL in urls else alive["comfy"]
+
+    restarts, told = [], []
+    monkeypatch.setattr(wd, "_alive", fake_alive)
+    monkeypatch.setattr(wd, "restart_voice_server", lambda: restarts.append(1) or True)
+
+    async def tell(title, body):
+        told.append(title)
+
+    monkeypatch.setattr(wd, "_tell_admins", tell)
+    monkeypatch.setattr(wd, "_state", {"voice": {}, "comfy": {}})
+    assert (await wd.check(1000))["comfy"] == "not running"
+    alive["voice"] = False
+    for t in (1120, 1240):
+        assert "no answer" in (await wd.check(t))["voice"]
+    assert (await wd.check(1360))["voice"] == "restarted" and restarts == [1]
+    for t in (1480, 1600, 1720):
+        await wd.check(t)
+    assert restarts == [1]  # not again within 20 minutes
+    assert told == ["The voice server was restarted"]
+
+
+async def test_scripts_learn_from_the_channels_results(client):
+    """The writer is told which recent videos on the same account were watched most and least, with their openings."""
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.db import SessionLocal, set_tenant
+    from app.models import Post, PostMetric
+    from app.services.content import what_worked
+
+    o = await new_org(client)
+    acc = await mk_account(o["id"], "youtube")
+    now = datetime.now(UTC)
+    made = []
+    for i, views in enumerate([12000, 300, 5000, 40, 900]):
+        p = await add(o["id"], Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform="youtube",
+                                    status="published", post_type="video", text="x", hashtags=[], media_ids=[], qa={},
+                                    title=f"Video {i}", published_at=now - timedelta(days=i + 1),
+                                    meta={"video_script": [{"caption": "c", "voiceover": f"Opening line {i}?"}]}))
+        await add(o["id"], PostMetric(organization_id=o["id"], post_id=p.id, video_views=views, likes=views // 50))
+        made.append(p)
+    new = await add(o["id"], Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform="youtube",
+                                  status="planned", post_type="video", text="", hashtags=[], media_ids=[], qa={}, meta={}))
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        text = await what_worked(s, await s.get(Post, new.id))
+    best, worst = text.split("Least watched:")
+    assert '12,000 views: "Video 0"' in best and "Opening line 0?" in best and "Video 3" in worst
+
+
+async def test_dead_links_are_found(monkeypatch):
+    import httpx
+
+    from app.core.config import get_settings
+    from app.services import link_check
+
+    monkeypatch.setattr(get_settings(), "link_check", True)
+    monkeypatch.setattr(link_check, "_seen", {})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host, path = request.url.host, request.url.path
+        if host == "gone.example":
+            raise httpx.ConnectError("[Errno -2] Name or service not known")
+        if host == "shy.example":
+            return httpx.Response(403)  # refuses robots: not dead
+        return httpx.Response(404 if path == "/missing" else 200)
+
+    real = httpx.AsyncClient
+
+    def client(**kw):
+        return real(transport=httpx.MockTransport(handler), **{k: v for k, v in kw.items() if k != "transport"})
+
+    monkeypatch.setattr(link_check.httpx, "AsyncClient", client)
+    text = ("Read more: https://ok.example/page. Also https://ok.example/missing, https://gone.example/x and "
+            "https://shy.example/y")
+    dead = await link_check.dead_links(text, None)
+    assert dead == ["the link https://ok.example/missing is broken: the page isn't there (404)",
+                    "the link https://gone.example/x is broken: the site doesn't exist"]
+    assert link_check.links_in("see https://a.example/b.") == ["https://a.example/b"]

@@ -9,7 +9,8 @@ import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, EmptyState, PageHeader } from "../components/ui";
 import { ListFooter } from "../components/ListFooter";
 
-type Attempt = { n: number; started: string; ended: string; seconds: number; outcome: string; note: string };
+type Attempt = { n: number; started: string; ended: string; seconds: number; outcome: string; note: string;
+  steps?: Record<string, { seconds: number; count: number }> };
 type Job = {
   id: string; kind: string; label: string; link: string | null; status: string; error: string | null;
   attempts: number; created_at: string; finished_at: string | null; run_after: string | null; progress?: string | null;
@@ -274,7 +275,11 @@ export default function Tasks() {
                                 <td className="whitespace-nowrap py-1 pr-3">{fmt(h.ended, tz)}</td>
                                 <td className="py-1 pr-3 text-right tabular-nums">{dur(h.seconds)}</td>
                                 <td className={`whitespace-nowrap py-1 pr-3 font-medium ${OUTCOME_TONE[h.outcome] ?? ""}`}>{h.outcome}</td>
-                                <td className="py-1 text-muted [overflow-wrap:anywhere]">{h.note ? summary(h.note) : ""}</td>
+                                <td className="py-1 text-muted [overflow-wrap:anywhere]">{h.note ? summary(h.note) : ""}
+                                  {h.steps && Object.keys(h.steps).length > 0 && (
+                                    <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs" title="Time spent on each kind of step in this attempt">
+                                      {Object.entries(h.steps).map(([k, v]) => <span key={k}>{k}: <span className="tabular-nums text-ink">{dur(v.seconds)}</span>{v.count > 1 ? ` (${v.count}×)` : ""}</span>)}
+                                    </div>)}</td>
                               </tr>
                             ))}
                             {j.status === "running" && (

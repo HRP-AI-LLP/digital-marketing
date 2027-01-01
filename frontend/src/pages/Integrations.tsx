@@ -504,6 +504,10 @@ function Routing({ providers, catalog, statuses }: { providers: ProviderCfg[]; c
     mutationFn: (s: Step) => api("/integrations/model-status/reset", { method: "POST", json: s }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["int-status"] }),
   });
+  const claude = useMutation({
+    mutationFn: () => api<{ models: Record<string, string>; switched_off: string[] }>("/integrations/routes/claude-everywhere", { method: "POST" }),
+    onSuccess: () => { setDraft(null); qc.invalidateQueries({ queryKey: ["int-routes"] }); qc.invalidateQueries({ queryKey: ["int-providers"] }); },
+  });
   const update = (task: string, steps: Step[]) => setDraft({ ...routes, [task]: steps });
   const status = (s: Step) => statuses.find((x) => x.provider_id === s.provider_id && x.model === s.model);
   const listOf = (p?: ProviderCfg): ModelList | undefined => p ? { models: p.settings.models ?? [], types: p.settings.model_types ?? {}, source: p.settings.models_source } : undefined;
@@ -517,6 +521,11 @@ function Routing({ providers, catalog, statuses }: { providers: ProviderCfg[]; c
           provider and refresh every 6 hours.
         </p>
         {canManage && (
+          <Button onClick={() => { if (confirm("Use Claude (your Anthropic key) for every text task? The other text models are switched off (not removed). Claude is billed through your Anthropic account.")) claude.mutate(); }} disabled={claude.isPending}>
+            {claude.isPending ? "Switching…" : "Use Claude for every task"}
+          </Button>
+        )}
+        {canManage && (
           <Button variant="secondary" onClick={() => refreshAll.mutate()} disabled={refreshAll.isPending}>
             <RefreshCw size={14} className={refreshAll.isPending ? "animate-spin" : ""} /> {refreshAll.isPending ? "Refreshing…" : "Refresh model lists"}
           </Button>
@@ -524,6 +533,9 @@ function Routing({ providers, catalog, statuses }: { providers: ProviderCfg[]; c
       </div>
       {save.error && <Alert>{(save.error as Error).message}</Alert>}
       {refreshAll.error && <Alert>{(refreshAll.error as Error).message}</Alert>}
+      {claude.error && <Alert>{(claude.error as Error).message}</Alert>}
+      {claude.data && <Alert tone="info">Every text task now uses Claude ({[...new Set(Object.values(claude.data.models))].join(", ")}).
+        {claude.data.switched_off.length ? ` Switched off: ${claude.data.switched_off.join(", ")}.` : ""} Embeddings have no Claude model, so duplicate checks use text matching.</Alert>}
       {Object.entries(catalog.route_tasks).map(([task, rt]) => {
         const steps = routes[task] ?? [];
         const pool = providers.filter((p) => p.kind === rt.kind && p.enabled);

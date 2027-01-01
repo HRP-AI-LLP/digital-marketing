@@ -93,6 +93,15 @@ class Settings(BaseSettings):
     # Tasks the worker runs at once besides publishing (0 = 6 on the laptop, 3 in the cloud). A video waiting for its
     # turn gives its slot back, so this is about text posts, checks and analyses running beside the videos.
     worker_concurrency: int = 0
+    # Laptop: encode videos on the NVIDIA graphics card (NVENC) when it works: auto | off. The cloud never does.
+    gpu_encoding: str = "auto"
+    keep_awake: bool = True
+    voice_check: bool = True
+    link_check: bool = True  # open every link in a post before publishing; dead links hold the post  # laptop: listen to each voice-over (faster-whisper) and compare it with the script  # laptop: Windows doesn't sleep while tasks are queued or running
+    # Job kinds this machine doesn't take (comma separated, e.g. "post.generate" on a machine without a GPU), or the
+    # only kinds it takes. Other machines on the same database take the rest (see "Extra machines" in the README).
+    worker_skip_kinds: str = ""
+    worker_only_kinds: str = ""
     playwright_chromium_path: str = ""  # optional explicit Chromium path for media rendering
     # Webhooks: allow http://localhost / 127.0.0.1 addresses (for testing a local n8n). Private and internal
     # addresses are always refused.

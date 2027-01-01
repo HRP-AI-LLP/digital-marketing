@@ -54,10 +54,11 @@ EVENTS: dict[str, str] = {
     "experiment_done": "A/B test finished",
     "backup_failed": "Database backup failed (platform administrators)",
     "launch_due": "Launch day: listings ready to submit (Product Hunt, Hacker News, directories…)",
+    "helper_issue": "The laptop's voice server or ComfyUI stopped answering",
 }
 DEFAULT_EXTERNAL = ["post_review", "post_failed", "catch_up", "account_issue", "manual_publish", "job_failed", "ai_issue",
                     "inbox_urgent", "listening_spike", "listening_digest", "siteaudit_drop", "webhook_disabled", "backup_failed",
-                    "launch_due"]
+                    "launch_due", "helper_issue"]
 # Sent by email (not Telegram) unless the user picked their own events.
 DEFAULT_EMAIL_ONLY = ["mention"]
 URGENT = {"post_failed", "account_issue", "job_failed", "backup_failed"}

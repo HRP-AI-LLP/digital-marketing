@@ -714,6 +714,11 @@ async def write_draft(session: AsyncSession, post: Post, *, fix_issues: list[str
     system = system_prompt(post, "YouTube (long-form video)" if fmt == "lesson" else p.label, p.max_chars,
                            p.max_hashtags, p.title_chars)
     user = f"Write lesson {m.get('lesson')}: {post.topic}."
+    from app.services.content import what_worked
+
+    worked = await what_worked(session, post)
+    if worked:
+        user += "\n\n" + worked
     if m.get("regenerate_note"):
         user += f" This is a new version, clearly different from the previous one: {m['regenerate_note']}"
     from app.services.content import clean_ai
@@ -820,7 +825,7 @@ def solution_slide(sol: dict, lang: str) -> dict:
 
 async def judge(session: AsyncSession, post: Post, draft: dict) -> tuple[float | None, list[str]]:
     """Reviewer for lessons: correct, simple, well taught (instead of the company-post reviewer)."""
-    from app.services.content import full_caption
+    from app.services.content import VIDEO_RUBRIC, full_caption
 
     m = post.meta or {}
     body = full_caption(draft.get("text"), draft.get("hashtags"))
@@ -830,10 +835,11 @@ async def judge(session: AsyncSession, post: Post, draft: dict) -> tuple[float |
               f"lesson {m.get('lesson')}: {post.topic}; language: {LANGS.get(m.get('lang') or 'en', LANGS['en'])['name']}.\n\n"
               f"Caption:\n{body}\n\nWhat is said / shown:\n{said or '(none)'}\n\n"
               "Score 0-10 for technical correctness, simplicity, clear teaching and engagement. List concrete issues "
-              '(wrong facts or code, unexplained jargon, confusing order). Return JSON: {"score": <number>, "issues": ["..."]}')
+              '(wrong facts or code, unexplained jargon, confusing order).\n\n' + VIDEO_RUBRIC +
+              '\n\nReturn JSON: {"score": <number>, "issues": ["..."]}')
     try:
         data = await llm_router.complete_json(session, "qa", prompt, system="You are a strict teacher and editor. JSON only.",
-                                              temperature=0.1, max_tokens=600)
+                                              temperature=0.1, max_tokens=1200)
     except Exception as e:  # noqa: BLE001
         log.info("lesson judge skipped: %s", e)
         return None, []
@@ -927,6 +933,50 @@ def course_url(org_slug: str, course: Course) -> str:
     from app.services.linkinbio import public_base
 
     return f"{public_base()}/learn/{org_slug}/{course_slug(course)}"
+
+
+# ============================================================================ companion article per lesson
+async def companion_article(session: AsyncSession, post: Post) -> uuid.UUID | None:
+    """When a full lesson goes live, a companion blog article for it is written (Company → SEO articles), once per
+    lesson and language: it teaches the same topic in writing and links to the video and the course page (code,
+    notes PDF, quiz). Off with the course setting companion_article = false. Returns the article id, or None."""
+    from app.models import Organization, SeoArticle
+    from app.services import seo
+    from app.services.jobs import enqueue
+
+    m = post.meta or {}
+    if m.get("course_format") != "lesson" or not m.get("course_id") or not m.get("lesson"):
+        return None
+    course = await session.get(Course, uuid.UUID(str(m["course_id"])))
+    if course is None or (course.settings or {}).get("companion_article", True) is False:
+        return None
+    key = f"{m['lesson']}:{m.get('lang') or 'en'}"
+    made = dict((course.settings or {}).get("articles") or {})
+    if key in made:
+        return None
+    org = await session.get(Organization, post.organization_id)
+    page = f"{course_url(org.slug, course)}#lesson-{m['lesson']}" if org is not None and public_page_on(course) else None
+    keyword = " ".join(f"{post.topic or post.title or ''} {course.topic or course.title or ''}".split())[:190]
+    if not keyword:
+        return None
+    a = SeoArticle(organization_id=post.organization_id, title=(post.title or keyword)[:300], keyword=keyword,
+                   slug=await seo.unique_slug(session, seo.slugify(keyword)), secondary_keywords=[],
+                   audience="beginners learning " + (course.topic or course.title or "this subject"), status="queued",
+                   outline=[])
+    notes = (f"Companion article for lesson {m['lesson']} of the course \"{course.title}\". Teach the same topic in "
+             f"writing for beginners, with the same running example. Link to the video lesson: {post.external_url}. ")
+    if page:
+        notes += f"Link to the lesson page with the code file, PDF notes and quiz: {page}. "
+    if (m.get("lang") or "en") != "en":
+        notes += f"Write it in {LANGS.get(m.get('lang'), LANGS['en'])['name']}."
+    seo.set_article_meta(a, notes=notes)
+    session.add(a)
+    await session.flush()
+    await enqueue(session, "seo.write", post.organization_id, {"article_id": str(a.id)}, dedupe_key=f"seo.write:{a.id}",
+                  max_attempts=2)
+    made[key] = str(a.id)
+    course.settings = {**(course.settings or {}), "articles": made}
+    return a.id
 
 
 # ============================================================================ monthly challenges (made by a button)

@@ -78,7 +78,7 @@ MAX_HISTORY = 60
 
 
 def attempt_history(current: list | None, started: tuple[datetime, int], values: dict,
-                    ended: datetime | None = None) -> list:
+                    ended: datetime | None = None, steps: dict | None = None) -> list:
     """The task's history with this attempt added: when it started and ended, how long it ran, how it ended."""
     start, n = started
     end = ended or datetime.now(UTC)
@@ -97,6 +97,8 @@ def attempt_history(current: list | None, started: tuple[datetime, int], values:
     entry = {"n": n, "started": start.isoformat(), "ended": end.isoformat(),
              "seconds": round(max(0.0, (end - start).total_seconds()), 1), "outcome": outcome,
              "note": str(note)[:300]}
+    if steps:
+        entry["steps"] = steps  # how long each kind of step took in this attempt (step_timing.py)
     return (list(current or []) + [entry])[-MAX_HISTORY:]
 
 
@@ -317,6 +319,27 @@ def tick_worker() -> "Worker":
     return _TICK_WORKER
 
 
+IDLE_MAX_S = 30.0
+
+
+def idle_wait(poll: float, idle: int, until: datetime | None = None) -> float:
+    """How long to wait after `idle` empty polls in a row: 2 s at first, doubling up to 30 s once the queue has been
+    empty for a while (a new task then starts within half a minute). The cloud's short ticks keep polling quickly."""
+    if until is not None or idle <= 3:
+        return poll
+    return min(IDLE_MAX_S, poll * 2 ** (idle - 3))
+
+
+def machine_kinds() -> tuple[list[str], list[str]]:
+    """(kinds this machine never takes, the only kinds it takes) from WORKER_SKIP_KINDS / WORKER_ONLY_KINDS: several
+    machines can work on the same database, each taking the work it's suited to."""
+    from app.core.config import get_settings
+
+    st = get_settings()
+    split = lambda v: [k.strip() for k in (v or "").split(",") if k.strip()]  # noqa: E731
+    return split(st.worker_skip_kinds), split(st.worker_only_kinds)
+
+
 class Worker:
     def __init__(self, concurrency: int | None = None, poll_seconds: float = 2.0):
         from app.core.config import get_settings
@@ -342,6 +365,7 @@ class Worker:
 
     async def _lane(self, fast: bool, sem: asyncio.Semaphore, until: datetime | None = None,
                     track: set | None = None) -> None:
+        idle = 0  # empty polls in a row: the wait grows so an idle laptop doesn't keep the cloud database awake
         while not self._stop.is_set():
             if until is not None and datetime.now(UTC) >= until:
                 return  # tick mode: stop claiming; jobs already started finish on their own
@@ -363,11 +387,13 @@ class Worker:
                 sem.release()
                 if until is not None and not any(not t.done() for t in (track or ())):
                     return  # tick mode, nothing queued and nothing of ours still running: end early (pay per second)
+                idle += 1
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=self.poll_seconds)
+                    await asyncio.wait_for(self._stop.wait(), timeout=idle_wait(self.poll_seconds, idle, until))
                 except TimeoutError:
                     pass
                 continue
+            idle = 0
 
             async def _go(j=job, sm=sem):
                 try:
@@ -435,15 +461,34 @@ class Worker:
     async def _claim(self, fast: bool | None = None) -> Job | None:
         """Next due job. fast=True: only FAST_KINDS (publishing lane); False: everything else; None: any."""
         lane = ""
+        params: dict = {}
         if fast is not None:
-            lane = f" AND kind {'=' if fast else '<>'} ANY(:fast)"
+            # (the slow lane once had "<> ANY", which is true for every kind, so it took publishing jobs too)
+            lane = " AND kind = ANY(:fast)" if fast else " AND kind <> ALL(:fast)"
+            params["fast"] = list(FAST_KINDS)
+        skip, only = machine_kinds()
+        if skip:
+            lane += " AND kind <> ALL(:skip)"
+            params["skip"] = skip
+        if only:
+            lane += " AND kind = ANY(:only)"
+            params["only"] = only
         async with platform_session() as s:
+            if fast is not True:
+                # Videos build a few at a time (render slots + 1 preparing). Once that many are running, the other
+                # slots go to everything else, so a long line of videos can't take every slot and starve the checks,
+                # text posts and analyses queued behind them.
+                from app.services.media_render import HEAVY_SLOTS
+
+                busy = await s.scalar(text("SELECT count(*) FROM jobs WHERE status = 'running' AND kind = 'post.generate'"))
+                if (busy or 0) >= HEAVY_SLOTS + 1:
+                    lane += " AND kind <> 'post.generate'"
             row = await s.execute(
                 text(
                     "SELECT id FROM jobs WHERE status = 'queued' AND run_after <= now()" + lane +
                     " ORDER BY priority, run_after LIMIT 1 FOR UPDATE SKIP LOCKED"
                 ),
-                {"fast": list(FAST_KINDS)} if fast is not None else {},
+                params,
             )
             job_id = row.scalar()
             if job_id is None:
@@ -452,6 +497,8 @@ class Worker:
             job = await s.get(Job, job_id)
             job.status, job.locked_at, job.locked_by = "running", datetime.now(UTC), self.name
             job.attempts += 1
+            if (job.progress or "").startswith("Waiting"):
+                job.progress = None  # an old "waiting…" note isn't true any more once it runs
             await s.commit()
             return job
 
@@ -459,8 +506,10 @@ class Worker:
         async with platform_session() as s:
             started = getattr(self, "_started", {}).pop(job_id, None)
             if started is not None:  # this attempt goes into the task's history (Background tasks shows it)
+                from app.services import step_timing
+
                 cur = await s.scalar(select(Job.history).where(Job.id == job_id))
-                values["history"] = attempt_history(cur, started, values)
+                values["history"] = attempt_history(cur, started, values, steps=step_timing.current())
             await s.execute(update(Job).where(Job.id == job_id).values(**values))
             await s.commit()
 
@@ -468,6 +517,9 @@ class Worker:
         if not hasattr(self, "_started"):
             self._started = {}
         self._started[job.id] = (datetime.now(UTC), job.attempts)
+        from app.services import step_timing
+
+        step_timing.begin()  # this task runs in its own asyncio task, so the tally is its own
         fn = HANDLERS.get(job.kind)
         if fn is None:
             await self._finish(job.id, status="failed", error=f"No handler for {job.kind}", finished_at=datetime.now(UTC))
@@ -676,6 +728,9 @@ class Worker:
             self.watchdog.online = True
         self._tasks.add(asyncio.create_task(self._recovery_loop()))
         self._tasks.add(asyncio.create_task(self._watchdog_loop()))
+        from app.services import keep_awake
+
+        self._tasks.add(asyncio.create_task(keep_awake.loop(self._stop)))
         log.info("worker %s started with %d handlers, %d periodic tasks", self.name, len(HANDLERS), len(PERIODIC))
         for i, (name, seconds, fn) in enumerate(PERIODIC):
             self._tasks.add(asyncio.create_task(self._periodic_loop(name, seconds, fn, i)))

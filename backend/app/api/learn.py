@@ -73,7 +73,49 @@ def _output(live: dict, runs: dict) -> str:
     return str(live.get("expected_output") or "")[:3000]
 
 
-def _lesson_html(info: dict, mat: dict | None, ex: dict | None, lang: str) -> str:
+CODE_EXT = {"python": "py", "javascript": "js", "typescript": "ts", "sql": "sql", "bash": "sh", "shell": "sh",
+            "java": "java", "c": "c", "cpp": "cpp", "go": "go", "r": "r", "html": "html", "css": "css"}
+COMMENT = {"py": "#", "sh": "#", "r": "#", "sql": "--", "html": None, "css": None}
+FILE_RE = re.compile(r"^lesson-(\d{1,3})\.(py|js|ts|sql|sh|java|c|cpp|go|r|html|css|txt|pdf)$")
+
+
+def lesson_code(mat: dict) -> tuple[str, str] | None:
+    """(file extension, the lesson's code as one file with a comment above each part), or None without code."""
+    from app.services.media_templates.ide import code_of
+
+    parts, ext = [], None
+    for sc in mat.get("script") or []:
+        if isinstance(sc.get("live"), dict):
+            lv = sc["live"]
+            ext = ext or CODE_EXT.get(str(lv.get("language") or "python").lower(), "txt")
+            parts.append((str(sc.get("heading") or ""), code_of(lv)))
+        elif isinstance(sc.get("code"), dict) and sc["code"].get("text"):
+            parts.append((str(sc.get("heading") or ""), str(sc["code"]["text"])))
+    if not parts:
+        return None
+    ext = ext or "txt"
+    mark = COMMENT.get(ext, "//")
+    out = []
+    for heading, code in parts:
+        if heading and mark:
+            out.append(f"{mark} {heading}")
+        out.append(code.rstrip() + "\n")
+    return ext, "\n".join(out)
+
+
+def _downloads(n: int, mat: dict, base: str | None) -> str:
+    if not base:
+        return ""
+    links = []
+    code = lesson_code(mat)
+    if code:
+        links.append(f"<a href='{e(base)}/lesson-{n}.{code[0]}' download>⬇ Code (lesson-{n}.{code[0]})</a>")
+    if mat.get("script"):
+        links.append(f"<a href='{e(base)}/lesson-{n}.pdf'>⬇ Notes (PDF)</a>")
+    return f"<p class='links'>{' '.join(links)}</p>" if links else ""
+
+
+def _lesson_html(info: dict, mat: dict | None, ex: dict | None, lang: str, base: str | None = None) -> str:
     from app.services.media_templates.ide import code_of
 
     n = info["n"]
@@ -83,6 +125,9 @@ def _lesson_html(info: dict, mat: dict | None, ex: dict | None, lang: str) -> st
     if mat is None:
         return f"<section class='lesson soon'>{head}<p class='muted'>Coming soon.</p></section>"
     parts = [head, f"<p class='muted'>{e(info.get('summary'))}</p>"]
+    dl = _downloads(n, mat, base)
+    if dl:
+        parts.append(dl)
     if mat["links"]:
         parts.append("<p class='links'>" + " ".join(
             f"<a href='{e(x['url'])}' rel='noopener' target='_blank'>▶ {e(PLATFORM_NAME.get(x['platform'], x['platform'].replace('_', ' ').title()))}"
@@ -135,7 +180,7 @@ def _lesson_html(info: dict, mat: dict | None, ex: dict | None, lang: str) -> st
 
 
 def render_page(course: Course, org: Organization, by_lesson: dict[int, list[Post]], lang: str,
-                challenge_posts: dict[str, dict[str, bool]]) -> str:
+                challenge_posts: dict[str, dict[str, bool]], base: str | None = None) -> str:
     items = academy.lessons(course)
     story = (course.outline or {}).get("story")
     exercises = (course.settings or {}).get("exercises") or {}
@@ -157,7 +202,7 @@ def render_page(course: Course, org: Organization, by_lesson: dict[int, list[Pos
         # a lesson's solution is only revealed once the next lesson is out (it opens with it)
         if ex and (it["n"] + 1) not in materials:
             ex = {k: v for k, v in ex.items() if k not in ("solution", "solution_live")}
-        body.append(_lesson_html(it, materials.get(it["n"]), ex, lang))
+        body.append(_lesson_html(it, materials.get(it["n"]), ex, lang, base))
     if mod is not None:
         road.append("</ol></li>")
     chal = []
@@ -225,19 +270,77 @@ async def _find(org_slug: str, course_slug: str) -> Organization | None:
     return org
 
 
-@public.get("/learn/{org_slug}/{course_slug}")
-async def course_page(org_slug: str, course_slug: str, request: Request):
+async def _load(org_slug: str, course_slug: str):
+    """(organization, course, its posts) for a public course page, or None."""
     org = await _find(org_slug, course_slug)
     if org is None:
-        return HTMLResponse(NOT_FOUND, status_code=404, headers=SECURITY_HEADERS)
-    slug = course_slug
+        return None
     async with SessionLocal() as s:
         set_tenant(s, org.id)
         courses = (await s.scalars(select(Course))).all()
-        course = next((c for c in courses if (c.settings or {}).get("slug") == slug), None)
+        course = next((c for c in courses if (c.settings or {}).get("slug") == course_slug), None)
         if course is None or not academy.public_page_on(course) or not (course.outline or {}).get("modules"):
-            return HTMLResponse(NOT_FOUND, status_code=404, headers=SECURITY_HEADERS)
+            return None
         posts = (await s.scalars(select(Post).where(Post.meta["course_id"].as_string() == str(course.id)))).all()
+    return org, course, posts
+
+
+@public.get("/learn/{org_slug}/{course_slug}/{fname}")
+async def lesson_file(org_slug: str, course_slug: str, fname: str, request: Request):
+    """A published lesson's code as a file (lesson-12.py) or its notes as a PDF (lesson-12.pdf)."""
+    from fastapi.responses import Response
+
+    m = FILE_RE.match(fname or "")
+    found = await _load(org_slug, course_slug) if m else None
+    if found is None:
+        return HTMLResponse(NOT_FOUND, status_code=404, headers=SECURITY_HEADERS)
+    org, course, posts = found
+    n, ext = int(m.group(1)), m.group(2)
+    lesson_posts = [p for p in posts if _is_live(p) and not (p.meta or {}).get("challenge_month")
+                    and str((p.meta or {}).get("lesson") or "") == str(n)]
+    if not lesson_posts:
+        return HTMLResponse(NOT_FOUND, status_code=404, headers=SECURITY_HEADERS)
+    lang = request.query_params.get("lang")
+    if lang not in (course.languages or ["en"]):
+        lang = (course.languages or ["en"])[0]
+    mat = lesson_material(lesson_posts, lang)
+    cache = {**SECURITY_HEADERS, "Cache-Control": "public, max-age=3600"}
+    if ext != "pdf":
+        code = lesson_code(mat)
+        if code is None or code[0] != ext:
+            return HTMLResponse(NOT_FOUND, status_code=404, headers=SECURITY_HEADERS)
+        return Response(code[1], media_type="text/plain; charset=utf-8",
+                        headers={**cache, "Content-Disposition": f'attachment; filename="lesson-{n}.{ext}"'})
+    info = next((it for it in academy.lessons(course) if it["n"] == n), {"n": n, "title": mat.get("title") or ""})
+    per = ((course.settings or {}).get("exercises") or {}).get(str(n)) or {}
+    ex = per.get(lang) or (next(iter(per.values()), None) if per else None)
+    if ex:
+        ex = {k: v for k, v in ex.items() if k not in ("solution", "solution_live")}  # the solution stays on the page
+    body = _lesson_html(info, mat, ex, lang)
+    doc = (f"<!doctype html><html lang='{e(lang)}'><head><meta charset='utf-8'><style>{PDF_CSS}</style></head><body>"
+           f"<p class='course'>{e(course.title)} · {e(org.name)}</p>{body}</body></html>")
+    from app.services.media_render import html_to_pdf
+
+    pdf = await html_to_pdf(doc)
+    return Response(pdf, media_type="application/pdf",
+                    headers={**cache, "Content-Disposition": f'inline; filename="lesson-{n}.pdf"'})
+
+
+PDF_CSS = ("body{font-family:'Noto Sans','Noto Sans Devanagari',system-ui,sans-serif;color:#0f172a;margin:0;"
+           "font-size:12pt;line-height:1.5}.course{color:#64748b;font-size:10pt}h3{font-size:18pt;margin:4pt 0}"
+           "h3 .n{display:inline-block;background:#0ea5e9;color:#fff;border-radius:6px;padding:0 8px;margin-right:6px}"
+           "h4{margin:14pt 0 4pt}pre{background:#0f172a;color:#e2e8f0;padding:8pt;border-radius:6px;white-space:pre-wrap;"
+           "font-size:9.5pt}pre.out{background:#f1f5f9;color:#0f172a}.muted{color:#64748b}.links{display:none}"
+           "details{display:block}details>summary{font-weight:600}.quiz,.turn{border:1px solid #e2e8f0;border-radius:6px;"
+           "padding:6pt 8pt;margin:6pt 0}figure{margin:6pt 0}figcaption{font-size:9.5pt;color:#475569}")
+
+
+@public.get("/learn/{org_slug}/{course_slug}")
+async def course_page(org_slug: str, course_slug: str, request: Request):
+    found = await _load(org_slug, course_slug)
+    if found is None:
+        return HTMLResponse(NOT_FOUND, status_code=404, headers=SECURITY_HEADERS)
+    org, course, posts = found
     lang = request.query_params.get("lang")
     if lang not in (course.languages or ["en"]):
         lang = (course.languages or ["en"])[0]
@@ -256,5 +359,5 @@ async def course_page(org_slug: str, course_slug: str, request: Request):
             continue
         if n:
             by_lesson.setdefault(n, []).append(p)
-    page = render_page(course, org, by_lesson, lang, challenge_posts)
+    page = render_page(course, org, by_lesson, lang, challenge_posts, base=f"/learn/{org_slug}/{course_slug}")
     return HTMLResponse(page, headers={**SECURITY_HEADERS, "Cache-Control": "public, max-age=300"})

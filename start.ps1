@@ -122,6 +122,14 @@ if (-not (Test-Path $stamp) -or (Get-Content $stamp) -ne $reqHash) {
   if ($LASTEXITCODE -ne 0) { Fail "Installing Python packages failed." }
   Set-Content $stamp $reqHash
 }
+# Optional: the speech-to-text model that listens to each voice-over before publishing (backend/app/services/
+# speech_match.py). Installed once; if it can't be installed the studio runs without that check.
+$fwStamp = Join-Path $Venv "faster-whisper.ok"
+if (-not (Test-Path $fwStamp)) {
+  Write-Host "Installing the voice-over listener (faster-whisper, one time)..."
+  & $Py -m pip install -q "faster-whisper>=1.1,<2"
+  if ($LASTEXITCODE -eq 0) { Set-Content $fwStamp "ok" } else { Write-Host "[!] faster-whisper couldn't be installed: voice-overs are published without the transcript check." -ForegroundColor Yellow }
+}
 $pwStamp = Join-Path $Venv "playwright-chromium.ok"
 if (-not (Test-Path $pwStamp)) {
   Write-Host "Installing the Chromium browser used to render images and videos (one time, ~150 MB)..."

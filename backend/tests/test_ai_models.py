@@ -1,5 +1,6 @@
 """Model lists, automatic fallback with cooldowns, and per-model usage."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -468,3 +469,46 @@ async def test_anthropic_models_that_refuse_temperature(monkeypatch):
     assert r.text == "ok" and seen == [True, False]
     await llm_client.chat(c, "claude-x", [{"role": "user", "content": "hi"}])
     assert seen == [True, False, False]
+
+
+async def test_claude_for_every_text_task(client, a, monkeypatch, no_discovery):
+    """One button: every text task goes to Claude (newest Sonnet for writing/judging, Haiku for light work, each with
+    the other as fallback); other text models are switched off, not removed; requests really go to Claude."""
+    async def models(cfg):
+        return [("claude-sonnet-4-5", {}), ("claude-sonnet-5-5", {}), ("claude-haiku-5-5", {}), ("claude-opus-5-5", {})]
+
+    monkeypatch.setattr(discovery, "_anthropic", models)
+    r = await client.post("/integrations/routes/claude-everywhere", headers=auth(a))
+    assert r.status_code == 400 and "Anthropic" in r.json()["detail"]  # no key yet
+    local = (await client.post("/integrations/providers", headers=auth(a), json={"provider": "lmstudio", "name": "local",
+             "settings": {"default_model": "good"}})).json()["id"]
+    claude = (await client.post("/integrations/providers", headers=auth(a), json={"provider": "anthropic", "name": "Claude",
+              "secrets": {"api_key": "sk-ant-x"}})).json()["id"]
+    r = await client.post("/integrations/routes/claude-everywhere", headers=auth(a))
+    assert r.status_code == 200 and r.json()["switched_off"] == ["local"]
+    assert r.json()["models"]["write"] == "claude-sonnet-5-5" and r.json()["models"]["extract"] == "claude-haiku-5-5"
+    routes = (await client.get("/integrations/routes", headers=auth(a))).json()["routes"]
+    assert [s["model"] for s in routes["qa"]] == ["claude-sonnet-5-5", "claude-haiku-5-5"]
+    assert all(s["provider_id"] == claude for t in ("write", "plan", "qa", "extract", "longform", "image_prompt") for s in routes[t])
+    provs = (await client.get("/integrations/providers", headers=auth(a))).json()
+    items = provs if isinstance(provs, list) else provs.get("items", provs.get("providers", []))
+    assert next(p for p in items if p["id"] == local)["enabled"] is False  # kept, switched off
+    seen = []
+
+    async def fake_chat(conn, model, messages, **kw):
+        seen.append((conn.style, model))
+        return llm.ChatResult("hello", 5, 3, 10, model)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = await client.post("/integrations/playground", headers=auth(a), json={"task": "write", "prompt": "hi"})
+    assert r.status_code == 200 and seen == [("anthropic", "claude-sonnet-5-5")]
+    # leave nothing behind for the next tests (they share the platform admin's organisation)
+    from sqlalchemy import delete
+
+    from app.core.db import platform_session
+    from app.models import ProviderConfig, TaskRoute
+
+    async with platform_session() as s:
+        await s.execute(delete(TaskRoute))
+        await s.execute(delete(ProviderConfig).where(ProviderConfig.id.in_([uuid.UUID(local), uuid.UUID(claude)])))
+        await s.commit()
