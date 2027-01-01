@@ -18,14 +18,19 @@ export default function CopyBanner() {
     enabled: copy === "cloud",
     staleTime: 300_000,
   });
-  if (copy !== "cloud") return null;
+  if (copy !== "cloud" || !q.data) return null;
   const made = q.data?.made_at;
   return (
     <div className="mb-4">
       <Alert tone="warn">
-        <span className="font-semibold">The studio's laptop is off.</span> You're seeing the read-only copy
-        {made ? ` from ${when(made)}` : " from the last daily sync"}. Changes, new videos and posting wait until the
-        laptop is back on.
+        {q.data && !q.data.read_only ? (
+          <><span className="font-semibold">The studio's laptop is off</span>, so you're working in the cloud. Everything
+          works; new videos wait in the Video queue and are made as soon as the laptop is back.</>
+        ) : (
+          <><span className="font-semibold">The studio's laptop is off.</span> You're seeing the read-only copy
+          {made ? ` from ${when(made)}` : " from the last daily sync"}. Changes, new videos and posting wait until the
+          laptop is back on.</>
+        )}
       </Alert>
     </div>
   );

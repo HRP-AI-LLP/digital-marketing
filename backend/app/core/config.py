@@ -145,6 +145,12 @@ class Settings(BaseSettings):
     # tunnel to this laptop. Usually kept sealed in storage/_cloud by "python -m app.cli cloud-setup" instead.
     laptop_verify_secret: str = ""
     cloud_sync_hour: int = 3  # laptop local time: the daily copy to the cloud runs once a day from this hour on
+    # Cloud: videos are made only on the laptop (its GPU); in the cloud a video waits in the queue until the laptop
+    # is back. Posts, pictures and everything else still work in the cloud.
+    videos_on_laptop: bool = True
+    # Laptop: true once "python -m app.cli use-cloud-data" was run: the laptop works on the cloud's database (Neon)
+    # and files (R2), so laptop and cloud share one copy of everything (set from storage/_cloud, not .env).
+    shared_data: bool = False
     # Laptop as the main copy: the studio's website (e.g. https://uat-dm.hrpai.in), used for sign-in callbacks and
     # links instead of localhost, so people working elsewhere get working links. Defaults to storage/_cloud/laptop.json.
     site_url: str = ""
@@ -198,6 +204,38 @@ def _laptop_json(storage_dir: str) -> dict:
         return {}
 
 
+def _use_shared_data(s: Settings) -> None:
+    """Laptop with shared data (storage/_cloud/laptop.json "shared_data": true): use the cloud's database, media
+    bucket and keys, kept sealed in storage/_cloud/shared.sealed (sealed with this laptop's own key)."""
+    import json
+    import logging
+
+    if s.cloud or not _laptop_json(s.storage_dir).get("shared_data"):
+        return
+    try:
+        from app.core.crypto import current_key_text, open_sealed_with
+
+        token = (Path(s.storage_dir) / "_cloud" / "shared.sealed").read_text().strip()
+        d = json.loads(open_sealed_with(s, token, "cloud-shared"))
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).warning("shared cloud data is switched on but can't be opened: %s", e)
+        return
+    laptop_key = current_key_text(s)
+    if d.get("encryption_key"):
+        s.encryption_keys_old = ",".join(k for k in (laptop_key, s.encryption_keys_old) if k)
+        s.encryption_key = d["encryption_key"]
+    if d.get("secret_key"):
+        s.secret_key = d["secret_key"]  # sign-ins made in the cloud stay valid on the laptop and the other way round
+    s.database_url = asyncpg_url(d["database_url"])
+    s.migration_database_url = asyncpg_url(d.get("migration_database_url") or d["database_url"])
+    s.s3_endpoint, s.s3_bucket = d["s3_endpoint"], d["s3_bucket"]
+    s.s3_access_key_id, s.s3_secret_access_key = d["s3_access_key_id"], d["s3_secret_access_key"]
+    s.s3_region = "auto"
+    s.shared_data = True
+
+
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    s = Settings()
+    _use_shared_data(s)
+    return s

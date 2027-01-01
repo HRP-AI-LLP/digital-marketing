@@ -14,6 +14,7 @@
   python -m app.cli back-to-laptop          once: copy the cloud's database and media files to the laptop (backs up first)
   python -m app.cli sync-to-cloud           copy the laptop's database and new files to the cloud now (also runs daily)
   python -m app.cli cloud-status            when the last copy to the cloud ran and how it went
+  python -m app.cli use-cloud-data          laptop and cloud share one copy: the laptop uses Neon and R2 (off: own data)
 
 Uses MIGRATION_DATABASE_URL (the database owner).
 """
@@ -159,6 +160,10 @@ def main(argv: list[str]) -> None:
         from app.cloud_sync import sync_main
 
         sync_main()
+    elif cmd == "use-cloud-data":
+        from app.cloud_sync import use_cloud_data_main
+
+        use_cloud_data_main(off=len(argv) > 1 and argv[1] == "off")
     elif cmd == "cloud-status":
         from app.cloud_sync import status_main
 

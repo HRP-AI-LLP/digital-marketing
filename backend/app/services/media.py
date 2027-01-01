@@ -1604,6 +1604,14 @@ async def generate_for_post(session: AsyncSession, post: Post, brand: BrandProfi
         if kind == "video":
             # one video build at a time on this server: two or three at once (each a browser plus ffmpeg at full
             # size) run a small cloud instance out of memory, and the crash takes every user's request with it
+            from app.core.config import get_settings as _gs
+
+            if _gs().cloud and _gs().videos_on_laptop:
+                from app.services.jobs import WaitForNetwork
+
+                # Videos are made on the studio's laptop (its GPU). The cloud answers only while the laptop is off,
+                # so the video keeps its place in the queue and the laptop makes it as soon as it's back.
+                raise WaitForNetwork(900, "Waiting for the studio's laptop: videos are made there")
             org = await session.get(Organization, post.organization_id)
             if (org.publishing or {}).get("video_queue_paused") if org else False:
                 from app.services.jobs import WaitForNetwork

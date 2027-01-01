@@ -50,7 +50,12 @@ def _material(fernet_key: str) -> bytes:
 @lru_cache
 def _keys() -> tuple[_Key, ...]:
     """The current key first, then the old ones (read only)."""
-    s = get_settings()
+    return keys_for(get_settings())
+
+
+def keys_for(s) -> tuple[_Key, ...]:
+    """The keys of one Settings object (config.py opens storage/_cloud/shared.sealed with these while it builds
+    the settings, before get_settings() exists)."""
     if s.encryption_key:
         current = _material(s.encryption_key)
     else:
@@ -82,6 +87,33 @@ def seal(data: bytes, context: str = "") -> str:
     nonce = os.urandom(12)
     ct = k.gcm.encrypt(nonce, data, context.encode() or None)
     return f"{PREFIX}{k.kid}.{base64.urlsafe_b64encode(nonce + ct).decode().rstrip('=')}"
+
+
+def current_key_text(s) -> str:
+    """The current key of a Settings object as a Fernet key string (derived from SECRET_KEY when not set)."""
+    if s.encryption_key:
+        return s.encryption_key.strip()
+    return base64.urlsafe_b64encode(hashlib.sha256(("dm-secrets:" + s.secret_key).encode()).digest()).decode()
+
+
+def seal_with(s, data: bytes, context: str = "") -> str:
+    """seal() with the current key of the given Settings object."""
+    k = keys_for(s)[0]
+    nonce = os.urandom(12)
+    ct = k.gcm.encrypt(nonce, data, context.encode() or None)
+    return f"{PREFIX}{k.kid}.{base64.urlsafe_b64encode(nonce + ct).decode().rstrip('=')}"
+
+
+def open_sealed_with(s, token: str, context: str = "") -> bytes:
+    """open_sealed() with the keys of the given Settings object."""
+    _, kid, body = token.split(".", 2)
+    blob = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    for k in sorted(keys_for(s), key=lambda k: k.kid != kid):
+        try:
+            return k.gcm.decrypt(blob[:12], blob[12:], context.encode() or None)
+        except InvalidTag:
+            continue
+    raise ValueError("can't be decrypted with these keys")
 
 
 def open_sealed(token: str, context: str = "") -> bytes:

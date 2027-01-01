@@ -147,7 +147,7 @@ def upload_tree(folder: Path) -> None:
 
 def prune_cache(max_bytes: int = 400 * 1024 * 1024, keep: tuple[str, ...] = ("music",)) -> int:
     """Cloud: the container's disk lives in memory, so keep the local cache small (oldest files go first)."""
-    if not remote():
+    if not remote() or not get_settings().cloud:  # the laptop keeps its files
         return 0
     files = [f for f in (root() / "orgs").rglob("*") if f.is_file()] if (root() / "orgs").exists() else []
     files += [f for f in (root() / "seo").rglob("*") if f.is_file()] if (root() / "seo").exists() else []

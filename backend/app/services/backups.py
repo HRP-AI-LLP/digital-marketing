@@ -152,6 +152,18 @@ def choose_command() -> tuple[str, list[str], dict | None]:
         return "pg_dump", [pg_dump, "-h", db["host"], "-p", db["port"], "-U", db["user"], "-Fc", "--no-password",
                            db["db"]], env
     podman = shutil.which("podman")
+    if db["host"] not in ("localhost", "127.0.0.1", "::1"):
+        # laptop on the cloud's database (use-cloud-data): Neon runs PostgreSQL 17, so dump it with a PostgreSQL 17
+        # client in a throwaway container; the password reaches it through the environment, not the command line
+        env = {**os.environ, "PGPASSWORD": db["password"], "PGSSLMODE": "require"}
+        if podman:
+            return "podman", [podman, "run", "--rm", "-e", "PGPASSWORD", "-e", "PGSSLMODE", "docker.io/library/postgres:17",
+                              "pg_dump", "-h", db["host"], "-p", db["port"], "-U", db["user"], "-Fc", "--no-password",
+                              db["db"]], env
+        pg_dump = _find_pg_dump()
+        if pg_dump:
+            return "pg_dump", [pg_dump, "-h", db["host"], "-p", db["port"], "-U", db["user"], "-Fc", "--no-password",
+                               db["db"]], env
     if podman and _container_running(podman):
         return "podman", [podman, "exec", CONTAINER, "pg_dump", "-U", db["user"], "-Fc", db["db"]], None
     pg_dump = _find_pg_dump()

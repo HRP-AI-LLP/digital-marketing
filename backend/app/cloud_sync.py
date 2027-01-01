@@ -71,11 +71,19 @@ def load() -> dict | None:
         return None
 
 
+def _laptop_settings():
+    """This laptop's own settings from .env, without the shared cloud keys: files in storage/_cloud are sealed with
+    its own key, so they open before (and whether or not) the cloud's keys are in use."""
+    from app.core.config import Settings
+
+    return Settings()
+
+
 def save(cfg: dict) -> None:
-    from app.core.crypto import seal
+    from app.core.crypto import seal_with
 
     cloud_dir().mkdir(parents=True, exist_ok=True)
-    _sealed_path().write_text(seal(json.dumps(cfg).encode(), "cloud-sync"))
+    _sealed_path().write_text(seal_with(_laptop_settings(), json.dumps(cfg).encode(), "cloud-sync"))
     laptop_secret.cache_clear()
 
 
@@ -297,6 +305,8 @@ async def sync_to_cloud(reason: str = "daily") -> dict:
         raise SyncError("Not set up yet: run python -m app.cli cloud-setup on the laptop.")
     if get_settings().cloud:
         raise SyncError("This runs on the laptop only.")
+    if get_settings().shared_data:
+        return {"skipped": "the laptop works on the cloud's own database and files: nothing to copy"}
     if _running.locked():
         return {"skipped": "a copy is already running"}
     async with _running:
@@ -394,12 +404,15 @@ def pull_files(cfg: dict) -> dict:
             s3.download_file(cfg["r2_bucket"], key, str(dest))
             got["files"] += 1
             got["bytes"] += size
+            if got["files"] % 200 == 0:
+                _say(f"    {got['files']:,}/{len(todo):,} files, {got['bytes'] / 1e9:.2f} GB")
         except Exception as e:  # noqa: BLE001
             got["errors"] += 1
             log.warning("couldn't download %s: %s", key, str(e)[:200])
 
     from concurrent.futures import ThreadPoolExecutor
 
+    _say(f"    {len(todo):,} files to download")
     with ThreadPoolExecutor(8) as ex:
         list(ex.map(get, todo))
     return got
@@ -497,6 +510,8 @@ def back_to_laptop_main() -> None:
     cfg = load()
     if not cfg:
         raise SystemExit("Run python -m app.cli cloud-setup first.")
+    if get_settings().shared_data:
+        raise SystemExit("The laptop already works on the cloud's database and files (use-cloud-data): nothing to copy.")
     _say("This replaces the laptop's database with the cloud's (UAT) and downloads the media files the laptop lacks.")
     _say("The laptop's current database is backed up first (storage/backups).")
     if input("Type PULL to start: ").strip() != "PULL":
@@ -530,3 +545,112 @@ def sync_main() -> None:
 def status_main() -> None:
     st = asyncio.run(_state())
     _say(json.dumps({"set_up": bool(load()), **st}, indent=1, default=str))
+
+
+# ------------------------------------------------------------------ one shared copy (laptop and cloud)
+SECRETS = {  # Secret Manager name (dm-<env>-...) -> key in shared.sealed
+    "database-url": "database_url", "migrator-url": "migration_database_url", "secret-key": "secret_key",
+    "encryption-key": "encryption_key", "r2-access-key-id": "s3_access_key_id",
+    "r2-secret-access-key": "s3_secret_access_key",
+}
+
+
+def _shared_path() -> Path:
+    return cloud_dir() / "shared.sealed"
+
+
+def _set_public(**values) -> None:
+    try:
+        info = json.loads(_public_path().read_text())
+    except (OSError, ValueError):
+        info = {}
+    info.update(values)
+    cloud_dir().mkdir(parents=True, exist_ok=True)
+    _public_path().write_text(json.dumps(info, indent=1))
+    from app.core.config import _laptop_json
+
+    _laptop_json.cache_clear()
+
+
+def _from_secret_manager(env: str) -> dict:
+    from app.move_to_cloud import gcloud
+
+    gc = gcloud()
+    out: dict = {}
+    if not gc:
+        return out
+    for name, key in SECRETS.items():
+        r = subprocess.run([gc, "secrets", "versions", "access", "latest", "--secret", f"dm-{env}-{name}",
+                            "--project", "hrp-digital-marketing"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", shell=sys.platform == "win32")
+        if r.returncode == 0 and r.stdout.strip():
+            out[key] = r.stdout.strip()
+    return out
+
+
+async def _check_shared(d: dict) -> tuple[int, int, int]:
+    """(users, readable, total sealed values) in the cloud database, read with the cloud's key."""
+    from types import SimpleNamespace
+
+    from app.core.crypto import keys_for
+    from app.move_to_cloud import sql
+
+    rows = await sql(d["database_url"], ["SELECT count(*) AS n FROM users"])
+    users = rows[0][0]["n"]
+    sample = await sql(d["migration_database_url"], [
+        "SELECT tokens_enc AS v FROM social_accounts WHERE tokens_enc LIKE 'v2.%' LIMIT 20"])
+    keys = keys_for(SimpleNamespace(encryption_key=d.get("encryption_key", ""), secret_key=d.get("secret_key", ""),
+                                    encryption_keys_old=""))
+    ok = 0
+    for r in sample[0]:
+        _, kid, body = r["v"].split(".", 2)
+        import base64
+
+        blob = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+        for k in keys:
+            try:
+                k.gcm.decrypt(blob[:12], blob[12:], None)
+                ok += 1
+                break
+            except Exception:  # noqa: BLE001
+                continue
+    return users, ok, len(sample[0])
+
+
+def use_cloud_data_main(off: bool = False, env: str = "uat") -> None:
+    """Laptop and cloud on one copy: the laptop uses the cloud's database (Neon), media bucket (R2) and keys."""
+    if off:
+        _set_public(shared_data=False)
+        _say("The laptop uses its own database and files again (restart the studio). Nothing was deleted.")
+        return
+    cfg = load()
+    if not cfg:
+        raise SystemExit("Run python -m app.cli cloud-setup first.")
+    _say("The laptop will work on the cloud's database (Neon) and media files (R2): laptop and cloud share one copy,")
+    _say("so whatever is made in the cloud while the laptop is off is there when it's back, and the other way round.")
+    _say("\n==> Reading the cloud's settings from Google Secret Manager (gcloud)")
+    d = _from_secret_manager(env)
+    d.setdefault("migration_database_url", cfg.get("neon_owner_url", ""))
+    d.setdefault("s3_access_key_id", cfg.get("r2_key_id", ""))
+    d.setdefault("s3_secret_access_key", cfg.get("r2_secret", ""))
+    for key, label in (("database_url", f"dm-{env}-database-url (the dm_app connection string)"),
+                       ("secret_key", f"dm-{env}-secret-key"), ("encryption_key", f"dm-{env}-encryption-key")):
+        if not d.get(key):
+            d[key] = getpass.getpass(f"    {label} (hidden): ").strip()
+    missing = [k for k in ("database_url", "migration_database_url", "secret_key", "encryption_key",
+                           "s3_access_key_id", "s3_secret_access_key") if not d.get(k)]
+    if missing:
+        raise SystemExit("Missing: " + ", ".join(missing) + ". Nothing was changed.")
+    d.update(s3_endpoint=f"https://{cfg['r2_account']}.r2.cloudflarestorage.com", s3_bucket=cfg["r2_bucket"])
+    _say("    got them")
+    _say("\n==> Checking the cloud database with them")
+    users, ok, total = asyncio.run(_check_shared(d))
+    _say(f"    {users} users; {ok} of {total} saved connections readable")
+    if total and ok < total:
+        raise SystemExit("The cloud's key doesn't open its saved connections. Nothing was changed.")
+    from app.core.crypto import seal_with
+
+    _shared_path().write_text(seal_with(_laptop_settings(), json.dumps(d).encode(), "cloud-shared"))
+    _set_public(shared_data=True)
+    _say("\nDone. Restart the studio (.\\stop.ps1, .\\start.ps1): it now works on the cloud's data.")
+    _say("The daily copy is no longer needed and stops by itself. To go back: python -m app.cli use-cloud-data off")

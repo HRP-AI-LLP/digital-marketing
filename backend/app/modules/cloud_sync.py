@@ -12,7 +12,7 @@ log = logging.getLogger(__name__)
 async def cloud_daily_sync() -> None:
     from app import cloud_sync
 
-    if get_settings().cloud or not cloud_sync.load():
+    if get_settings().cloud or get_settings().shared_data or not cloud_sync.load():
         return
     st = await cloud_sync._state()
     if not cloud_sync.due(st):

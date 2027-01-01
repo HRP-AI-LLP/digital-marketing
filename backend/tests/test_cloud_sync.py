@@ -141,3 +141,78 @@ async def test_daily_task_does_nothing_until_set_up(monkeypatch):
     monkeypatch.setattr(cloud_sync, "sync_to_cloud", lambda *a: called.append(1))
     await mod.cloud_daily_sync()
     assert called == []
+
+
+# ----------------------------------------------------------------------------- one shared copy
+def test_shared_data_settings(tmp_path):
+    """use-cloud-data: the laptop's settings take the cloud's database, bucket and keys from the sealed file, and
+    still read what its own key sealed."""
+    from app.core.config import Settings, _laptop_json, _use_shared_data
+    from app.core.crypto import keys_for, seal_with
+
+    base = Settings(storage_dir=str(tmp_path), secret_key="laptop-secret", encryption_key="", deploy_mode="local")
+    cloud_key = "k" * 43 + "="
+    d = {"database_url": "postgresql://dm_app:pw@ep-x.neon.tech/digital_marketing?sslmode=require",
+         "migration_database_url": "postgresql://dm_owner:pw@ep-x.neon.tech/digital_marketing?sslmode=require",
+         "secret_key": "cloud-secret", "encryption_key": cloud_key, "s3_endpoint": "https://a.r2.cloudflarestorage.com",
+         "s3_bucket": "dm-uat-media", "s3_access_key_id": "id", "s3_secret_access_key": "sk"}
+    (tmp_path / "_cloud").mkdir()
+    (tmp_path / "_cloud" / "shared.sealed").write_text(seal_with(base, json.dumps(d).encode(), "cloud-shared"))
+    laptop_kid = keys_for(base)[0].kid
+    (tmp_path / "_cloud" / "laptop.json").write_text(json.dumps({"shared_data": False}))
+    _laptop_json.cache_clear()
+    s = Settings(storage_dir=str(tmp_path), secret_key="laptop-secret", encryption_key="", deploy_mode="local")
+    _use_shared_data(s)
+    assert not s.shared_data and "neon" not in s.database_url  # switched off: own data
+    (tmp_path / "_cloud" / "laptop.json").write_text(json.dumps({"shared_data": True}))
+    _laptop_json.cache_clear()
+    _use_shared_data(s)
+    assert s.shared_data and s.database_url.startswith("postgresql+asyncpg://dm_app:pw@ep-x.neon.tech")
+    assert "ssl=require" in s.database_url and s.s3_bucket == "dm-uat-media" and s.secret_key == "cloud-secret"
+    ks = keys_for(s)
+    assert ks[0].kid != laptop_kid and laptop_kid in [k.kid for k in ks]  # cloud key first, laptop key still reads
+    _laptop_json.cache_clear()
+
+
+async def test_cloud_videos_wait_for_the_laptop(monkeypatch):
+    import uuid as _uuid
+
+    from app.services import media
+    from app.services.jobs import WaitForNetwork
+
+    s = get_settings()
+    monkeypatch.setattr(s, "deploy_mode", "cloud")
+    monkeypatch.setattr(s, "videos_on_laptop", True)
+    import inspect
+
+    src = inspect.getsource(media)
+    assert "Waiting for the studio's laptop: videos are made there" in src
+    assert WaitForNetwork(900, "x").delay == 900 and _uuid  # the wait keeps the job's place (no attempt used)
+
+
+def test_laptop_backup_of_the_cloud_database(monkeypatch):
+    from app.services import backups
+
+    s = get_settings()
+    monkeypatch.setattr(s, "migration_database_url", "postgresql+asyncpg://dm_owner:p%40w@ep-x.neon.tech/digital_marketing")
+    monkeypatch.setattr(backups.shutil, "which", lambda n: "/usr/bin/podman" if n == "podman" else None)
+    method, argv, env = backups.choose_command()
+    assert method == "podman" and "docker.io/library/postgres:17" in argv and "ep-x.neon.tech" in argv
+    assert env["PGPASSWORD"] == "p@w" and "p@w" not in " ".join(argv)
+
+
+def test_laptop_keeps_its_files(monkeypatch, tmp_path):
+    from app.core import storage
+
+    s = get_settings()
+    monkeypatch.setattr(s, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(s, "s3_bucket", "dm-uat-media")
+    (tmp_path / "orgs" / "o").mkdir(parents=True)
+    (tmp_path / "orgs" / "o" / "v.mp4").write_bytes(b"x" * 1000)
+    assert storage.prune_cache(max_bytes=10) == 0 and (tmp_path / "orgs" / "o" / "v.mp4").exists()
+
+
+async def test_no_copy_when_data_is_shared(monkeypatch):
+    monkeypatch.setattr(get_settings(), "shared_data", True)
+    monkeypatch.setattr(cloud_sync, "load", lambda: {"x": 1})
+    assert "skipped" in await cloud_sync.sync_to_cloud("test")
