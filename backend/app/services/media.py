@@ -56,7 +56,8 @@ from app.services.platforms import PLATFORMS
 log = logging.getLogger("media")
 
 
-TRANSIENT_VOICE = ("524", "timed out", "timeout", "isn't answering", "can't be reached", "busy", "502", "503", "504")
+TRANSIENT_VOICE = ("524", "timed out", "timeout", "isn't answering", "can't be reached", "busy", "502", "503", "504",
+                   "no audio was received")  # Microsoft's free voices refusing for a while: wait, don't fail
 
 
 def voice_failed(e: BaseException) -> Exception:

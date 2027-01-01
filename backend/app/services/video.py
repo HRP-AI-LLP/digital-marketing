@@ -153,6 +153,67 @@ async def _join_scenes(segs: list[Path], scenes: list[Scene], xf: float, w: int,
     return joined
 
 
+def _calm_inputs(args: list[str]) -> list[str]:
+    """ffmpeg arguments with a bigger queue before every input and one filter thread: an ffmpeg run with several
+    inputs read at different speeds could otherwise freeze partway (seen on the laptop: the frame count stopped)."""
+    out: list[str] = []
+    for a in args:
+        if a == "-i":
+            out += ["-thread_queue_size", "4096"]
+        out.append(a)
+    return ["-filter_complex_threads", "1", *out]
+
+
+async def _mix_audio(work: Path, total: float, voice_clips: list[tuple[Path, float]] | None, music: Path | None,
+                     music_volume: float) -> Path:
+    """The video's whole sound track as one WAV of exactly `total` seconds: voice lines at their start times, the
+    music looped just long enough, faded and ducked under the voice (or silence when there's neither)."""
+    out = work / "mix.wav"
+    clips = [(p, st) for p, st in (voice_clips or []) if p and Path(p).exists() and st < total]
+    args: list[str] = []
+    parts: list[str] = []
+    for p, _ in clips:
+        args += ["-i", str(p)]
+    labels = []
+    for k, (_, st) in enumerate(clips):
+        ms = int(st * 1000)
+        parts.append(f"[{k}:a]aformat=sample_rates=44100:channel_layouts=stereo,adelay={ms}|{ms}[vo{k}]")
+        labels.append(f"[vo{k}]")
+    has_voice = bool(labels)
+    if has_voice:
+        if len(labels) == 1:
+            parts.append(f"{labels[0]}apad,atrim=0:{total:.3f}[voice]")
+        else:
+            parts.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:dropout_transition=0,apad,"
+                         f"atrim=0:{total:.3f}[voice]")
+    mi = len(clips)
+    if music is not None and Path(music).exists():
+        try:
+            mdur = float((await probe(music)).get("duration") or 0)
+        except Exception:  # noqa: BLE001
+            mdur = 0.0
+        loops = max(0, math.ceil(total / mdur)) if mdur > 1 else 60  # never an endless loop
+        args += ["-stream_loop", str(loops), "-i", str(music)]
+        fade_out = max(0.0, total - 1.5)
+        parts.append(f"[{mi}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
+                     f"volume={music_volume:.2f},afade=t=in:st=0:d=1,afade=t=out:st={fade_out:.3f}:d=1.5[mus]")
+        if has_voice:
+            parts.append("[voice]asplit=2[vmain][vkey]")
+            parts.append("[mus][vkey]sidechaincompress=threshold=0.03:ratio=12:attack=20:release=400:makeup=1[duck]")
+            parts.append("[vmain][duck]amix=inputs=2:normalize=0:duration=first[aout]")
+        else:
+            parts.append("[mus]apad,atrim=0:" + f"{total:.3f}" + "[aout]")
+    elif has_voice:
+        parts.append("[voice]anull[aout]")
+    else:
+        args += ["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
+        parts.append(f"[{mi}:a]anull[aout]")
+    args += ["-filter_complex", ";".join(parts), "-map", "[aout]", "-t", f"{total:.3f}",
+             "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2", str(out)]
+    await run_ffmpeg(_calm_inputs(args), timeout_s=600)
+    return out
+
+
 async def _complete_output(out: Path, expected: float) -> bool:
     """The finished file exists, plays to (almost) its full length and has sound."""
     try:
@@ -223,51 +284,19 @@ async def build_video(scenes: list[Scene], out: Path, width: int, height: int, *
         n += 1
     else:
         parts.append("[vov]format=yuv420p[vout]")
-    voice_clips = [(p, st) for p, st in (voice_clips or []) if p and Path(p).exists() and st < total]
-    for p, _ in voice_clips:
-        args += ["-i", str(p)]
-    vlabels = []
-    for k, (_, st) in enumerate(voice_clips):
-        ms = int(st * 1000)
-        parts.append(f"[{n + k}:a]aformat=sample_rates=44100:channel_layouts=stereo,adelay={ms}|{ms}[vo{k}]")
-        vlabels.append(f"[vo{k}]")
-    has_voice = bool(vlabels)
-    if has_voice:
-        if len(vlabels) == 1:
-            parts.append(f"{vlabels[0]}apad,atrim=0:{total:.3f}[voice]")
-        else:
-            parts.append(f"{''.join(vlabels)}amix=inputs={len(vlabels)}:normalize=0:dropout_transition=0,apad,atrim=0:{total:.3f}[voice]")
-    mi = n + len(voice_clips)
-    if music is not None and Path(music).exists():
-        # loop the music just enough times, never endlessly: with an endless input (-stream_loop -1) ffmpeg on
-        # Windows finished the video and then never exited
-        try:
-            mdur = float((await probe(music)).get("duration") or 0)
-        except Exception:  # noqa: BLE001
-            mdur = 0.0
-        loops = max(0, math.ceil(total / mdur)) if mdur > 1 else 60
-        args += ["-stream_loop", str(loops), "-i", str(music)]
-        fade_out = max(0.0, total - 1.5)
-        parts.append(f"[{mi}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
-                     f"volume={music_volume:.2f},afade=t=in:st=0:d=1,afade=t=out:st={fade_out:.3f}:d=1.5[mus]")
-        if has_voice:
-            parts.append("[voice]asplit=2[vmain][vkey]")
-            parts.append("[mus][vkey]sidechaincompress=threshold=0.03:ratio=12:attack=20:release=400:makeup=1[duck]")
-            parts.append("[vmain][duck]amix=inputs=2:normalize=0:duration=first[aout]")
-        else:
-            parts.append("[mus]anull[aout]")
-    elif has_voice:
-        parts.append("[voice]anull[aout]")
-    else:
-        args += ["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
-        parts.append(f"[{mi}:a]anull[aout]")
-    args += ["-filter_complex", ";".join(parts), "-map", "[vout]", "-map", "[aout]",
+    # The audio (every voice line at its time, the music looped just long enough and ducked under the voice) is mixed
+    # in its own short ffmpeg run into one file; the video run then has a single ready audio input. One run with all
+    # of these inputs at once sometimes froze partway on the laptop's ffmpeg (Windows), whichever encoder it used.
+    mixed = await _mix_audio(work, total, voice_clips, music, music_volume)
+    args += ["-i", str(mixed)]
+    parts_v = ";".join(parts)
+    args += ["-filter_complex", parts_v, "-map", "[vout]", "-map", f"{n}:a",
              "-c:v", "libx264", "-preset", FINAL_PRESET, "-crf", str(crf), "-maxrate", "12M", "-bufsize", "24M",
              "-profile:v", "high", "-level:v", "4.2", "-pix_fmt", "yuv420p",
              "-r", str(fps), "-g", str(fps * 2), "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
              "-t", f"{min(total, max_seconds):.3f}", "-movflags", "+faststart", str(out)]
     try:
-        await run_ffmpeg(args, timeout_s=1800 if total > 120 else 600)
+        await run_ffmpeg(_calm_inputs(args), timeout_s=1800 if total > 120 else 600)
     except Exception as e:
         # ffmpeg that hangs after writing the whole file (seen on Windows) is stopped; a complete file is still good
         done = await _complete_output(out, min(total, max_seconds))

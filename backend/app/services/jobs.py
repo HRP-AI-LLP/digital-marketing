@@ -790,6 +790,9 @@ class Worker:
         from app.services import keep_awake, speech_match
 
         self._tasks.add(asyncio.create_task(self._stuck_loop()))
+        from app.services import ops_restart
+
+        self._tasks.add(asyncio.create_task(ops_restart.loop(self._stop)))
         self._tasks.add(asyncio.create_task(keep_awake.loop(self._stop)))
         if speech_match.enabled():
             await speech_match.ready()  # starts loading the listener in the background (downloaded once)

@@ -93,8 +93,9 @@ class Settings(BaseSettings):
     # Tasks the worker runs at once besides publishing (0 = 6 on the laptop, 3 in the cloud). A video waiting for its
     # turn gives its slot back, so this is about text posts, checks and analyses running beside the videos.
     worker_concurrency: int = 0
+    heavy_slots: int = 0  # videos rendered at once (0 = 2 on the laptop, 1 in the cloud); HEAVY_SLOTS env wins
     # Laptop: encode videos on the NVIDIA graphics card (NVENC) when it works: auto | off. The cloud never does.
-    gpu_encoding: str = "auto"
+    gpu_encoding: str = "off"  # "auto" tries NVENC; off by default: it sometimes stalls on Windows and encoding is a small share
     keep_awake: bool = True
     voice_check: bool = True
     link_check: bool = True  # open every link in a post before publishing; dead links hold the post  # laptop: listen to each voice-over (faster-whisper) and compare it with the script  # laptop: Windows doesn't sleep while tasks are queued or running
@@ -246,8 +247,32 @@ def _use_shared_data(s: Settings) -> None:
     s.shared_data = True
 
 
+OPS_KEYS = {"heavy_slots": int, "worker_concurrency": int, "gpu_encoding": str, "voice_check": bool,
+            "link_check": bool, "keep_awake": bool}
+
+
+def _ops_overrides(s: Settings) -> None:
+    """Laptop: a few tuning settings can be set in storage/_ops/settings.json (read at start-up) without editing
+    .env, e.g. {"heavy_slots": 1}. Only the keys in OPS_KEYS; anything else is ignored."""
+    import json
+
+    if s.cloud:
+        return
+    try:
+        data = json.loads((Path(s.storage_dir) / "_ops" / "settings.json").read_text())
+    except (OSError, ValueError):
+        return
+    for k, typ in OPS_KEYS.items():
+        if k in data:
+            try:
+                setattr(s, k, typ(data[k]))
+            except (TypeError, ValueError):
+                pass
+
+
 @lru_cache
 def get_settings() -> Settings:
     s = Settings()
     _use_shared_data(s)
+    _ops_overrides(s)
     return s

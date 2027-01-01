@@ -381,6 +381,8 @@ def _heavy_slots() -> int:
     raw = os.environ.get("HEAVY_SLOTS", "")
     if raw.strip():
         return max(1, int(raw))
+    if get_settings().heavy_slots:
+        return max(1, get_settings().heavy_slots)
     return 1 if get_settings().cloud else 2
 
 

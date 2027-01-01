@@ -330,8 +330,10 @@ async def test_music_loops_a_set_number_of_times(monkeypatch, tmp_path):
     out.write_bytes(b"x" * 20000)  # ffmpeg had written the whole file before it was stopped
     scenes = [video.Scene(duration=22.5), video.Scene(duration=22.5)]
     info = await video.build_video(scenes, out, 720, 1280, work=tmp_path, music=music)
+    mix = next(a for a in seen if str(a[-1]).endswith("mix.wav"))  # the sound track is mixed in its own run
+    assert mix[mix.index("-stream_loop") + 1] == "3" and info["duration"] == 45.0  # ceil(45/20), not -1
     final = seen[-1]
-    assert final[final.index("-stream_loop") + 1] == "3" and info["duration"] == 45.0  # ceil(45/20), not -1
+    assert "-stream_loop" not in final and str(tmp_path / "mix.wav") in final  # the video run has one audio input
 
 
 def test_laptop_uploads_dont_freeze_the_worker(monkeypatch, tmp_path):
@@ -363,3 +365,80 @@ def test_laptop_uploads_dont_freeze_the_worker(monkeypatch, tmp_path):
     monkeypatch.setattr(get_settings(), "deploy_mode", "cloud")
     storage._upload(tmp_path / "v.mp4", "orgs/x/w.mp4")
     assert calls and not calls[0][0].startswith("r2-upload")
+
+
+def test_ops_settings_file_overrides(tmp_path):
+    import json
+
+    from app.core.config import Settings, _ops_overrides
+
+    s = Settings(storage_dir=str(tmp_path), deploy_mode="local")
+    (tmp_path / "_ops").mkdir()
+    (tmp_path / "_ops" / "settings.json").write_text(json.dumps({"heavy_slots": 1, "gpu_encoding": "off",
+                                                                 "database_url": "nope"}))
+    _ops_overrides(s)
+    assert s.heavy_slots == 1 and s.gpu_encoding == "off" and "nope" not in s.database_url
+
+
+async def test_restart_request_runs_stop_and_start(monkeypatch, tmp_path):
+    import asyncio
+    import sys
+
+    from app.services import ops_restart
+
+    monkeypatch.setattr(get_settings(), "storage_dir", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ops_restart, "CHECK_S", 0.05)
+    ran = []
+    monkeypatch.setattr(ops_restart, "restart_now", lambda: ran.append(1) or True)
+    (tmp_path / "_ops").mkdir()
+    (tmp_path / "_ops" / "restart.request").write_text("apply fix")
+    stop = asyncio.Event()
+    task = asyncio.create_task(ops_restart.loop(stop))
+    await asyncio.sleep(0.3)
+    stop.set()
+    await task
+    assert ran == [1] and not (tmp_path / "_ops" / "restart.request").exists()
+    assert "apply fix" in (tmp_path / "_ops" / "restart.log").read_text()
+
+
+async def test_retry_failed_videos_on_request(client):
+    import uuid
+    from datetime import UTC, datetime
+
+    from sqlalchemy import delete
+
+    from app.core.db import platform_session
+    from app.models import Job, Post
+    from app.services import ops_restart
+
+    o = await new_org(client)
+    acc = await mk_account(o["id"], "youtube")
+    mk = lambda st, ext=None: Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id,  # noqa: E731
+                                   platform="youtube", status=st, post_type="video", text="x", hashtags=[],
+                                   media_ids=[], qa={}, meta={}, external_id=ext)
+    bad, live = await add(o["id"], mk("failed")), await add(o["id"], mk("published", "yt1"))
+    async with platform_session() as s:
+        await s.execute(delete(Job).where(Job.status == "failed", Job.kind == "post.generate"))
+        ids = []
+        for p in (bad, live):
+            j = Job(kind="post.generate", organization_id=o["id"], payload={"post_id": str(p.id)}, status="failed",
+                    attempts=3, error="ffmpeg stopped", finished_at=datetime.now(UTC))
+            s.add(j)
+            ids.append(j)
+        await s.commit()
+        jid = [j.id for j in ids]
+    assert await ops_restart.retry_failed() == 1
+    async with platform_session() as s:
+        a, b = await s.get(Job, jid[0]), await s.get(Job, jid[1])
+        assert a.status == "queued" and a.attempts == 0 and b.status == "failed"
+        await s.execute(delete(Job).where(Job.id.in_(jid)))
+        await s.commit()
+
+
+def test_edge_refusing_waits_instead_of_failing():
+    from app.services.jobs import WaitForNetwork
+    from app.services.media import voice_failed
+
+    e = voice_failed(Exception("All voice-over services failed. edge_tts (x): No audio was received. Please verify"))
+    assert isinstance(e, WaitForNetwork)
