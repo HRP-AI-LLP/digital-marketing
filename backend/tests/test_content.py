@@ -1029,3 +1029,34 @@ async def test_notes_left_after_three_rounds_need_a_person(client, fake, monkeyp
     assert len(post.qa["improvements"]) == 3 and fake.count("qa") == 4
     assert res["status"] == "in_review"
     assert "still open after 3 automatic improvements" in (post.meta.get("hold_reason") or str(post.meta))
+
+
+async def test_interrupted_media_build_keeps_the_written_post(client, fake, monkeypatch):
+    """The post is saved before its media is built: when the build is interrupted (a restart, a stuck step), the
+    retry goes straight to the media instead of writing everything with the AI again."""
+    o = await new_org(client)
+    acc = await mk_account(o["id"], "linkedin_person")
+    p = await mk_post(o["id"], acc, post_type="image")
+    builds = []
+
+    async def interrupted(session, post, brand):
+        builds.append("cut")
+        raise RuntimeError("the laptop restarted")
+
+    monkeypatch.setattr(svc, "build_media", interrupted)
+    try:
+        await generate(o["id"], p.id)
+    except Exception:  # noqa: BLE001
+        pass
+    post = await get_post(o["id"], p.id)
+    writes = fake.count("write")
+    assert post.text and "media_pending" in (post.meta or {}) and writes >= 1
+
+    async def ok(session, post, brand):
+        builds.append("ok")
+
+    monkeypatch.setattr(svc, "build_media", ok)
+    await generate(o["id"], p.id)
+    post = await get_post(o["id"], p.id)
+    assert builds == ["cut", "ok"] and fake.count("write") == writes  # no second writing
+    assert "media_pending" not in (post.meta or {})

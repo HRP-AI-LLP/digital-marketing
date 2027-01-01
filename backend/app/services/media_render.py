@@ -524,8 +524,16 @@ async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
         started = time.monotonic()
         cpu0 = _cpu_usec()
         buf = bytearray()
+        moved_at, last_mark = started, None  # ffmpeg keeps printing its status line even when stuck: watch the numbers
         try:
             while True:
+                mark = _progress_mark(buf)
+                if mark != last_mark:
+                    moved_at, last_mark = time.monotonic(), mark
+                elif mark is not None and time.monotonic() - moved_at > stall:
+                    raise RenderError(f"ffmpeg stopped making progress for {int(stall)} seconds (its frame count didn't "
+                                      f"move) and was stopped{_last_progress(buf.decode(errors='ignore'))}."
+                                      f"{_cpu_note(cpu0, started)}")
                 left = hard - (time.monotonic() - started)
                 if left <= 0:
                     raise RenderError(f"ffmpeg ran for {int(hard // 60)} minutes and was stopped"
@@ -549,6 +557,15 @@ async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
                 proc.kill()
             raise
         return proc.returncode or 0, buf.decode(errors="ignore")
+
+
+_MARK_RE = re.compile(rb"(?:frame=\s*\d+|size=\s*\d+\w*|time=\s*[\d:.]+)")
+
+
+def _progress_mark(buf: bytearray) -> bytes | None:
+    """The latest frame / size / time numbers ffmpeg printed (None before the first status line)."""
+    found = _MARK_RE.findall(bytes(buf[-600:]))
+    return b"|".join(found[-3:]) if found else None
 
 
 _NVENC: dict[str, bool] = {}
@@ -601,7 +618,12 @@ async def run_ffmpeg(args: list[str], timeout_s: float = 300) -> str:
     card's encoder when it works, and go back to the processor for that run if it doesn't."""
     fast = nvenc_args(args) if await gpu_encoder_ready() else None
     if fast is not None:
-        code, text = await _exec([ffmpeg_exe(), "-hide_banner", "-nostdin", "-y", *fast], timeout_s)
+        try:
+            code, text = await _exec([ffmpeg_exe(), "-hide_banner", "-nostdin", "-y", *fast], timeout_s)
+        except RenderError as e:  # the GPU encoder got stuck: this laptop encodes on the processor from now on
+            _NVENC["ok"] = False
+            log.warning("NVENC got stuck (%s): switching to the processor for this run and the next ones", str(e)[:200])
+            code, text = 1, str(e)
         if code == 0:
             return text
         log.info("NVENC run failed, encoding on the processor instead: %s", text.strip().splitlines()[-1:] or "")

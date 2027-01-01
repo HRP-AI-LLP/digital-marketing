@@ -1291,12 +1291,17 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
         else:
             hold.append(f"the reviewer model scored it {score:g}/10")
 
-    # 5. media
+    # 5. media. The written post is saved first: if the build is interrupted (a restart, a stuck step, the laptop
+    # going off), the retry goes straight to the media (media_pending above) instead of writing everything again.
+    if post.post_type in NEEDS_MEDIA:
+        set_meta(post, media_pending={"hold": "; ".join(hold)})
+        await session.commit()
     try:
         await build_media(session, post, brand)
     except WaitForNetwork:
         set_meta(post, media_pending={"hold": "; ".join(hold)})  # keep the text; the handler commits it
         raise
+    post.meta = {k: v for k, v in (post.meta or {}).items() if k != "media_pending"}
 
     # 6. route
     route(post, cfg, hold_reason="; ".join(hold) or None, now=now, auto_approve=auto_approve_posts(org))

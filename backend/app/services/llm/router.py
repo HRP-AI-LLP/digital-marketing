@@ -193,11 +193,15 @@ async def _complete(session: AsyncSession, task: str, prompt: str | None, *, mes
             waits.append(None)
             continue
         await release(session)  # in a job: don't hold an idle database connection through a slow AI call
+        spec = BY_ID.get(cfg.provider)
+        # Claude writes fuller answers than small local models and bills only what it writes: give it room up front
+        # instead of cutting it off and asking again (a second full request).
+        room = max(max_tokens, CLAUDE_MIN_TOKENS) if spec is not None and spec.style == "anthropic" else max_tokens
         try:
             try:
                 r = await keys.with_keys(cfg, lambda: llm.chat(conn_from(cfg), model, msgs, system=system,
                                                                json_mode=json_mode, temperature=temperature,
-                                                               max_tokens=max_tokens))
+                                                               max_tokens=room))
             except Exception as e:  # noqa: BLE001
                 if max_tokens <= SMALLER or not health.too_large(health.describe(e)):
                     raise
@@ -259,7 +263,7 @@ async def complete_json(session: AsyncSession, task: str, prompt: str, *, system
     if r.output_tokens and r.output_tokens >= max_tokens * 0.97:
         # The answer was cut off at the length limit (a long lesson script, say): the JSON never closed. Ask again with
         # twice the room rather than for "valid JSON", which would be cut off in the same place.
-        bigger = min(max_tokens * 2, MAX_ANSWER_TOKENS)
+        bigger = min(max(max_tokens, r.output_tokens) * 2, MAX_ANSWER_TOKENS)
         logging.getLogger("llm").info("AI answer for %s was cut off at %s tokens: asking again with %s", task,
                                       max_tokens, bigger)
         r = await complete(session, task, prompt + "\n\nKeep every field as short as it can be while complete. "
@@ -275,6 +279,7 @@ async def complete_json(session: AsyncSession, task: str, prompt: str, *, system
 
 
 MAX_ANSWER_TOKENS = 32000
+CLAUDE_MIN_TOKENS = 8000
 
 
 async def embed_texts(session: AsyncSession, texts: list[str]) -> tuple[list[list[float]] | None, str | None]:

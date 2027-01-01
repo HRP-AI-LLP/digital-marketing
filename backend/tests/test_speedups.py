@@ -263,3 +263,31 @@ def test_z_image_gets_the_qwen3_text_encoder():
                                  "VAELoader": ["ae.safetensors", "qwen_image_vae.safetensors"]},
                                 None, "a cat", "", 768, 1024, 1)
     assert wf["2"]["inputs"]["clip_name"] == "qwen_3_4b.safetensors" and wf["3"]["inputs"]["vae_name"] == "ae.safetensors"
+
+
+async def test_stuck_ffmpeg_is_caught_even_while_it_keeps_printing(monkeypatch, tmp_path):
+    """ffmpeg that keeps printing the same status line (frame count not moving) is stopped after the stall time;
+    if it was the GPU encoder, the run goes back to the processor and NVENC is off from then on."""
+    import sys
+
+    from app.services import media_render
+
+    script = tmp_path / "fake_ffmpeg.py"
+    script.write_text("import sys, time\n"
+                      "nv = 'h264_nvenc' in sys.argv\n"
+                      "for i in range(400 if nv else 3):\n"
+                      "    sys.stderr.write('frame=  120 fps=0 size=  1024kB time=00:00:05.00 speed=0x\\r'); sys.stderr.flush()\n"
+                      "    time.sleep(0.05)\n"
+                      "sys.exit(0)\n")
+    monkeypatch.setattr(media_render, "ffmpeg_exe", lambda: sys.executable)
+    monkeypatch.setattr(media_render, "STALL_S", 1)
+    monkeypatch.setattr(media_render, "_NVENC", {"ok": True})
+    monkeypatch.setattr(get_settings(), "gpu_encoding", "auto")
+    real = media_render._exec
+
+    async def exec_(cmd, timeout_s):
+        return await real([sys.executable, str(script), *cmd[1:]], timeout_s)
+
+    monkeypatch.setattr(media_render, "_exec", exec_)
+    await media_render.run_ffmpeg(["-i", "x", "-c:v", "libx264", "-crf", "20", "y.mp4"], timeout_s=1)
+    assert media_render._NVENC["ok"] is False  # stuck on the GPU: processor from now on

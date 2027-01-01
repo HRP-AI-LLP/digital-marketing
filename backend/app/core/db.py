@@ -20,7 +20,10 @@ engine = (
     create_async_engine(_s.database_url, poolclass=NullPool)
     if _s.db_null_pool
     else create_async_engine(_s.database_url, pool_pre_ping=True, pool_size=_s.db_pool_size, max_overflow=5,
-                             pool_recycle=1800)
+                             pool_recycle=1800,
+                             # a query to a remote database whose connection dropped silently would otherwise wait
+                             # for ever (seen with Neon): give up after 3 minutes and let the task retry
+                             connect_args={"command_timeout": 180} if "asyncpg" in _s.database_url else {})
 )
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
