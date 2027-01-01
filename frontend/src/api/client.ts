@@ -104,6 +104,23 @@ async function parseError(res: Response): Promise<ApiError> {
   return new ApiError(res.status, msg);
 }
 
+// Which copy of the studio answered (the Worker's X-Studio-Copy): "laptop" (the main copy) or "cloud" (the
+// read-only copy used while the laptop is off). CopyBanner shows a notice for "cloud".
+let lastCopy = "";
+const copyListeners = new Set<(copy: string) => void>();
+function noteCopy(res: Response) {
+  const c = res.headers.get("X-Studio-Copy") || "";
+  if (c && c !== lastCopy) {
+    lastCopy = c;
+    copyListeners.forEach((f) => f(c));
+  }
+}
+export function onStudioCopy(f: (copy: string) => void): () => void {
+  copyListeners.add(f);
+  if (lastCopy) f(lastCopy);
+  return () => { copyListeners.delete(f); };
+}
+
 let refreshing: Promise<boolean> | null = null;
 
 export async function refreshSession(): Promise<boolean> {
@@ -114,6 +131,7 @@ export async function refreshSession(): Promise<boolean> {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ refresh_token: rt }),
     });
+    noteCopy(res);
     if (!res.ok) {
       // Signed in somewhere else (one sign-in at a time): keep the reason for the sign-in page.
       try {
@@ -150,6 +168,7 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
   const res = await fetch(`${API}${path}`, {
     ...init, headers, body: init.json !== undefined ? JSON.stringify(init.json) : init.body,
   });
+  noteCopy(res);
   if (res.status === 401 && retry && (await refreshSession())) return api<T>(path, init, false);
   if (!res.ok) throw await parseError(res);
   if (res.status === 204) return undefined as T;

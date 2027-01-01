@@ -103,7 +103,14 @@ if (-not $SkipFrontend) {
   try {
     if (-not (Test-Path "node_modules")) { Run npm @("ci") }
     Run npm @("run", "build")
-    Run npx @("--yes", "wrangler@4", "deploy", "--env", $WranglerEnv, "--var", "API_ORIGIN:$apiUrl")
+    # Laptop = the main copy (backend/app/cloud_sync.py): the Worker sends requests to the laptop's tunnel first.
+    $laptopOrigin = ""
+    $lj = Join-Path $Root "storage\_cloud\laptop.json"
+    if ($Target -eq "uat" -and (Test-Path $lj)) { $laptopOrigin = (Get-Content $lj -Raw | ConvertFrom-Json).laptop_origin }
+    if ($laptopOrigin) { Write-Host "Requests go to the laptop first ($laptopOrigin); the cloud copy is the read-only fallback." }
+    $wargs = @("--yes", "wrangler@4", "deploy", "--env", $WranglerEnv, "--var", "API_ORIGIN:$apiUrl")
+    if ($laptopOrigin) { $wargs += @("--var", "LAPTOP_ORIGIN:$laptopOrigin") }
+    Run npx $wargs
   } finally { Pop-Location }
 }
 

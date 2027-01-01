@@ -8,6 +8,12 @@
 // To keep the API and the database asleep, public pages (GET /r, /l, /f and signed media) are kept in Cloudflare's
 // cache for PUBLIC_CACHE_SECONDS: only the first visit of a day reaches the API. Only /api, /r, /l and /f run this
 // Worker at all (wrangler.jsonc run_worker_first); the app's files are served as static assets.
+//
+// Laptop = the main copy (backend/app/cloud_sync.py). With LAPTOP_ORIGIN (the laptop's tunnel, e.g.
+// https://studio.hrpai.in) and the secret LAPTOP_VERIFY_SECRET set, every request goes to the laptop first, so
+// people working elsewhere use the laptop's studio (videos and all jobs run there). When the laptop is off (the tunnel
+// answers 502/530 or not at all), requests go to the cloud's read-only copy instead, and the laptop isn't tried again
+// for LAPTOP_RETRY_SECONDS (so a switched-off laptop costs nothing extra). X-Studio-Copy says which copy answered.
 
 const API_PREFIXES = ["/api/", "/r/", "/l/", "/f/", "/learn/"];
 
@@ -24,27 +30,78 @@ function withHeaders(res, extra) {
   return out;
 }
 
-async function forward(request, env, url) {
-  const origin = (env.API_ORIGIN || "").replace(/\/+$/, "");
-  if (!origin || !env.ORIGIN_VERIFY_SECRET) {
-    return new Response("The API isn't configured for this environment yet.", { status: 503 });
-  }
-  const target = origin + url.pathname + url.search;
+function proxyInit(request, url, body) {
   const headers = new Headers(request.headers);
-  headers.set("X-Origin-Verify", env.ORIGIN_VERIFY_SECRET);
   headers.set("X-Forwarded-Host", url.host);
   headers.set("X-Forwarded-Proto", "https");
   const ip = request.headers.get("CF-Connecting-IP");
   if (ip) headers.set("X-Forwarded-For", ip);
   headers.delete("Host");
+  headers.delete("X-Laptop-Verify");
+  headers.delete("X-Origin-Verify");
   const init = { method: request.method, headers, redirect: "manual" };
-  if (!["GET", "HEAD"].includes(request.method)) init.body = request.body;
+  if (!["GET", "HEAD"].includes(request.method)) init.body = body === undefined ? request.body : body;
+  return init;
+}
+
+function tagged(res, url, copy) {
+  const extra = { "X-Studio-Copy": copy };
+  if (url.pathname.startsWith("/api/")) extra["X-Robots-Tag"] = "noindex";
+  return withHeaders(res, extra);
+}
+
+// The cloud's copy (Cloud Run): read-only while the laptop is the main copy (READ_ONLY=true there).
+async function forwardCloud(request, env, url, body) {
+  const origin = (env.API_ORIGIN || "").replace(/\/+$/, "");
+  if (!origin || !env.ORIGIN_VERIFY_SECRET) {
+    return new Response("The studio's laptop is off and there is no cloud copy. Please try again later.", { status: 503 });
+  }
+  const init = proxyInit(request, url, body);
+  init.headers.set("X-Origin-Verify", env.ORIGIN_VERIFY_SECRET);
   try {
-    const res = await fetch(target, init);
-    return withHeaders(res, url.pathname.startsWith("/api/") ? { "X-Robots-Tag": "noindex" } : {});
+    return tagged(await fetch(origin + url.pathname + url.search, init), url, "cloud");
   } catch (e) {
     return new Response("The studio's API didn't answer. Please try again in a moment.", { status: 502 });
   }
+}
+
+const LAPTOP_DOWN = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
+const DOWN_KEY = "https://laptop-status.invalid/down";
+const MAX_BUFFER = 8 * 1024 * 1024; // bodies up to this size are kept, so a sign-in still reaches the cloud copy
+
+async function laptopMarkedDown() {
+  return !!(await caches.default.match(DOWN_KEY));
+}
+
+function markLaptopDown(env, ctx) {
+  const ttl = parseInt(env.LAPTOP_RETRY_SECONDS || "60", 10);
+  const res = new Response("down", { headers: { "Cache-Control": `public, max-age=${ttl}` } });
+  ctx.waitUntil(caches.default.put(DOWN_KEY, res));
+}
+
+async function forward(request, env, url, ctx) {
+  const laptop = (env.LAPTOP_ORIGIN || "").replace(/\/+$/, "");
+  if (!laptop || !env.LAPTOP_VERIFY_SECRET || (await laptopMarkedDown())) return forwardCloud(request, env, url);
+  let body;
+  if (!["GET", "HEAD"].includes(request.method)) {
+    const size = parseInt(request.headers.get("Content-Length") || "-1", 10);
+    if (size >= 0 && size <= MAX_BUFFER) body = await request.arrayBuffer();
+  }
+  const init = proxyInit(request, url, body);
+  init.headers.set("X-Laptop-Verify", env.LAPTOP_VERIFY_SECRET);
+  let res = null;
+  try {
+    res = await fetch(laptop + url.pathname + url.search, init);
+  } catch (e) {
+    res = null;
+  }
+  if (res && !LAPTOP_DOWN.has(res.status)) return tagged(res, url, "laptop");
+  markLaptopDown(env, ctx);
+  if (body === undefined && !["GET", "HEAD"].includes(request.method)) {
+    const msg = { detail: "The studio's laptop is off. Please try again when it's back on.", read_only: true };
+    return new Response(JSON.stringify(msg), { status: 503, headers: { "Content-Type": "application/json", "X-Studio-Copy": "cloud" } });
+  }
+  return forwardCloud(request, env, url, body);
 }
 
 const CACHEABLE = /^\/(r|l|f|learn)\/|^\/api\/v1\/media\/public\//;
@@ -52,12 +109,12 @@ const CACHE_STATUSES = new Set([200, 301, 302, 303, 307, 308]);
 
 async function forwardCached(request, env, url, ctx) {
   const ttl = parseInt(env.PUBLIC_CACHE_SECONDS || "0", 10);
-  if (!ttl || request.method !== "GET" || !CACHEABLE.test(url.pathname)) return forward(request, env, url);
+  if (!ttl || request.method !== "GET" || !CACHEABLE.test(url.pathname)) return forward(request, env, url, ctx);
   const cache = caches.default;
   const key = new Request(url.toString(), { method: "GET" });
   const hit = await cache.match(key);
   if (hit) return hit;
-  const res = await forward(request, env, url);
+  const res = await forward(request, env, url, ctx);
   if (!CACHE_STATUSES.has(res.status) || res.headers.has("Set-Cookie")) return res;
   const out = new Response(res.body, res);
   out.headers.set("Cache-Control", `public, max-age=${ttl}`);

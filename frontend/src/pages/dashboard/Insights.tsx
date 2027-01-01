@@ -23,7 +23,7 @@ type Diagnosis = { summary: string; findings: string[]; actions: { text: string;
 type Advice = { key: string; diagnosis: string; plan: { title: string; why: string; how: string }[]; post_ideas: string[] };
 export type Insights = {
   diagnosis?: Record<string, Diagnosis>;
-  period: { start: string; end: string; days: number; previous_start: string; previous_end: string; timezone: string };
+  period: { start: string; end: string; days: number; hours?: number | null; previous_start: string; previous_end: string; timezone: string };
   kpis: Kpi[]; daily: Day[];
   followers: { total: (number | null)[]; by_platform: { platform: string; label: string; values: (number | null)[] }[]; now: number | null; change: number | null };
   by_platform: Row[]; by_post_type: Row[]; by_pillar: Row[];
@@ -53,7 +53,7 @@ function channelColours(platforms: string[]) {
 }
 
 const PERIODS = [
-  { id: "7", label: "7 days" }, { id: "30", label: "30 days" }, { id: "90", label: "90 days" }, { id: "180", label: "6 months" }, { id: "365", label: "12 months" },
+  { id: "today", label: "Today" }, { id: "24h", label: "Last 24 hours" }, { id: "7", label: "7 days" }, { id: "30", label: "30 days" }, { id: "90", label: "90 days" }, { id: "180", label: "6 months" }, { id: "365", label: "12 months" },
 ];
 const METRICS: { key: keyof Day; label: string; format: (v: number) => string }[] = [
   { key: "impressions", label: "Impressions", format: fmtNum }, { key: "engagements", label: "Engagements", format: fmtNum },
@@ -88,7 +88,10 @@ function useFilters() {
 export default function DashboardInsights() {
   const { f, set, active, reset } = useFilters();
   const qs = new URLSearchParams();
-  if (f.start && f.end) { qs.set("start", f.start); qs.set("end", f.end); } else qs.set("days", f.days);
+  if (f.start && f.end) { qs.set("start", f.start); qs.set("end", f.end); }
+  else if (f.days === "today") qs.set("days", "1");  // since midnight (the organisation's time zone)
+  else if (f.days === "24h") { qs.set("days", "1"); qs.set("hours", "24"); }  // a rolling 24 hours
+  else qs.set("days", f.days);
   if (f.platforms.length) qs.set("platforms", f.platforms.join(","));
   if (f.account) qs.set("account_id", f.account);
   if (f.type) qs.set("post_type", f.type);
@@ -160,7 +163,8 @@ function FilterBar({ f, set, active, reset, d, loading }: {
           </button>
         )}
         <span className="ml-auto text-xs text-muted">
-          {loading ? "Updating…" : d ? `${fmtDay(d.period.start)} – ${fmtDay(d.period.end)} vs the ${d.period.days} days before` : ""}
+          {loading ? "Updating…" : d ? (d.period.hours ? `The last ${d.period.hours} hours vs the ${d.period.hours} hours before`
+            : d.period.days === 1 ? `Today (${fmtDay(d.period.start)}) vs yesterday` : `${fmtDay(d.period.start)} – ${fmtDay(d.period.end)} vs the ${d.period.days} days before`) : ""}
         </span>
       </div>
       {opts && opts.platforms.length > 0 && (
@@ -247,7 +251,7 @@ function Body({ d, f, set, qs }: { d: Insights; f: ReturnType<typeof useFilters>
     ...(fRest.length ? [{ key: "other", name: `Other channels (${fRest.map((x) => x.label).join(", ")})`, color: OTHER,
       values: d.daily.map((_, i) => fRest.reduce((a, x) => a + (x.values[i] ?? 0), 0)) }] : []),
   ];
-  const prevLabel = `${d.period.days}d`;
+  const prevLabel = d.period.hours ? `${d.period.hours}h` : d.period.days === 1 ? "day" : `${d.period.days}d`;
   const radarSeries = d.by_platform.slice(0, 3).map((r) => ({
     key: r.key, name: r.label, color: colours.map[r.key],
     values: { posts: r.posts, impressions: r.impressions, engagements: r.engagements, rate: r.engagement_rate,
@@ -280,8 +284,8 @@ function Body({ d, f, set, qs }: { d: Insights; f: ReturnType<typeof useFilters>
 
       {/* performance over time + posts per channel */}
       <section className="grid gap-5 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
-        <div ref={chartRef} className="min-w-0 scroll-mt-4">
-        <Panel title="Performance over time" sub={metric === "followers" ? "Total followers each day, across the filtered channels" : `${m.label} per day, across the filtered channels`}
+        <div ref={chartRef} className="flex min-w-0 scroll-mt-4 flex-col">
+        <Panel className="flex-1" title="Performance over time" sub={metric === "followers" ? "Total followers each day, across the filtered channels" : `${m.label} per day, across the filtered channels`}
           action={<div className="flex flex-wrap justify-end gap-1">
             {CHART_METRICS.map((x) => (
               <button key={x.key} type="button" onClick={() => setMetric(x.key)} aria-pressed={metric === x.key}

@@ -594,9 +594,26 @@ async def post_audit_job(ctx: JobContext) -> dict | None:
     return await post_audit_for(ctx.org_id, manual=True)
 
 
+@handler("post.voice_audit")
+async def voice_audit_job(ctx: JobContext) -> dict | None:
+    """Find published videos with noisy voice-overs (breaths, pops, hiss between the words), delete them and make them
+    again with the default voice."""
+    from app.services import post_audit
+
+    org = await ctx.session.get(Organization, ctx.org_id)
+    if org is None:
+        return None
+    await ctx.progress("Listening to the published videos…")
+    return await post_audit.noisy_voice_sweep(ctx.session, org, replace_them=bool((ctx.payload or {}).get("replace", True)))
+
+
 @periodic(3 * 3600, name="post_audit")
 async def post_audit_run() -> None:
-    """Only for organisations that turned the automatic check on (off by default)."""
+    """Every few hours, on the laptop only (on by default; an organisation can turn it off)."""
+    from app.core.config import get_settings
+
+    if get_settings().cloud:
+        return
     for org_id in await org_ids_active():
         try:
             await post_audit_for(org_id)

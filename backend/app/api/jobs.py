@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import status as http_status
@@ -29,7 +29,7 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 # What each task does, in words people use (unknown kinds fall back to the technical name)
 LABELS = {
     "post.generate": "Write a post (text and media)", "post.publish": "Publish a post", "post.metrics": "Refresh post results",
-    "media.generate": "Create an image or video", "demos.capture": "Capture product demo screens", "academy.outline": "Plan a course's lessons", "voice.preview": "Speak a voice preview", "media.model3d": "Make a 3D model", "kids.plan": "Plan kids episodes", "kids.write": "Write a kids episode", "kids.character_picture": "Draw a kids character", "post.audit": "Check published posts", "products.analyse": "Analyse a product from its demo", "products.ideas": "Write post ideas for a product", "offerings.discover": "Find offerings on the website", "offerings.analyse": "Analyse an offering", "offerings.ideas": "Write post ideas for an offering", "launches.write": "Write a launch listing", "launches.daily": "Launch reminders and numbers", "privacy.sweep": "Delete personal data past its retention", "privacy.rekey": "Re-encrypt stored data", "account.refresh": "Refresh a connected account",
+    "media.generate": "Create an image or video", "demos.capture": "Capture product demo screens", "academy.outline": "Plan a course's lessons", "voice.preview": "Speak a voice preview", "media.model3d": "Make a 3D model", "kids.plan": "Plan kids episodes", "kids.write": "Write a kids episode", "kids.character_picture": "Draw a kids character", "post.audit": "Check published posts", "post.voice_audit": "Find noisy voice-overs", "products.analyse": "Analyse a product from its demo", "products.ideas": "Write post ideas for a product", "offerings.discover": "Find offerings on the website", "offerings.analyse": "Analyse an offering", "offerings.ideas": "Write post ideas for an offering", "launches.write": "Write a launch listing", "launches.daily": "Launch reminders and numbers", "privacy.sweep": "Delete personal data past its retention", "privacy.rekey": "Re-encrypt stored data", "account.refresh": "Refresh a connected account",
     "inbox.sync": "Fetch new comments and messages", "inbox.listen": "Listen for mentions",
     "intel.crawl": "Read the company website", "intel.competitor_crawl": "Read a competitor's website",
     "intel.competitors": "Find competitors", "intel.extract": "Build the company profile", "intel.ideas": "Suggest topics",
@@ -66,10 +66,53 @@ def job_link(j: Job) -> str | None:
     return None
 
 
-def job_out(j: Job) -> dict:
+def timing(j: Job, estimate: float | None = None) -> dict:
+    """How long a task ran: this attempt, all attempts together, when it last ran, and (from how long this kind of
+    task usually takes) about how long is left."""
+    now = datetime.now(UTC)
+    hist = [h for h in (j.history or []) if isinstance(h, dict)]
+    done_secs = sum(float(h.get("seconds") or 0) for h in hist)
+    running = j.status == "running" and j.locked_at is not None
+    current = (now - j.locked_at).total_seconds() if running else None
+    if not hist and not running and j.locked_at and j.finished_at:  # tasks from before the history was kept
+        done_secs = max(0.0, (j.finished_at - j.locked_at).total_seconds())
+        last = done_secs
+    else:
+        last = float(hist[-1].get("seconds") or 0) if hist else None
+    total = done_secs + (current or 0)
+    last_ran = j.locked_at if running else (hist[-1].get("ended") if hist else (j.finished_at or j.locked_at))
+    remaining = None
+    if estimate:
+        if running:
+            remaining = max(0.0, estimate - (current or 0))
+        elif j.status in ("queued", "paused"):
+            remaining = estimate
+    starts_in = max(0.0, (j.run_after - now).total_seconds()) if j.status == "queued" and j.run_after else None
+    return {"started_at": j.locked_at, "elapsed_seconds": round(current, 1) if current is not None else last,
+            "total_seconds": round(total, 1) if (total or hist or running) else None, "last_ran": last_ran,
+            "estimate_seconds": round(estimate, 1) if estimate else None,
+            "remaining_seconds": round(remaining, 1) if remaining is not None else None,
+            "starts_in_seconds": round(starts_in, 1) if starts_in is not None else None,
+            "history": hist, "max_attempts": j.max_attempts}
+
+
+async def estimates(session, kinds: set[str]) -> dict[str, float]:
+    """How long each kind of task usually takes (the median of its successful runs in the last two weeks)."""
+    if not kinds:
+        return {}
+    from sqlalchemy import text
+
+    rows = (await session.execute(text(
+        "SELECT kind, percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at - locked_at)) "
+        "FROM jobs WHERE status = 'done' AND kind = ANY(:k) AND locked_at IS NOT NULL AND finished_at > locked_at "
+        "AND finished_at > now() - interval '14 days' GROUP BY kind"), {"k": list(kinds)})).all()
+    return {k: float(v) for k, v in rows if v}
+
+
+def job_out(j: Job, estimate: float | None = None) -> dict:
     return {"id": j.id, "kind": j.kind, "label": job_label(j.kind), "link": job_link(j), "status": j.status,
             "progress": j.progress, "error": j.error, "result": j.result, "attempts": j.attempts, "payload": j.payload,
-            "created_at": j.created_at, "finished_at": j.finished_at, "run_after": j.run_after}
+            "created_at": j.created_at, "finished_at": j.finished_at, "run_after": j.run_after, **timing(j, estimate)}
 
 
 @router.get("")
@@ -89,7 +132,8 @@ async def list_jobs(kind: str | None = None, status_: str | None = None, status:
     from app.services import duplicates
 
     hide = await duplicates.hidden_failed_job_ids(ctx.session, rows)  # failed, but the post is live now
-    return [job_out(j) for j in rows if _allowed(ctx, j.kind, AREA_PERMS) and j.id not in hide]
+    est = await estimates(ctx.session, {j.kind for j in rows if j.status in ("running", "queued", "paused")})
+    return [job_out(j, est.get(j.kind)) for j in rows if _allowed(ctx, j.kind, AREA_PERMS) and j.id not in hide]
 
 
 @router.post("/tidy")
@@ -214,7 +258,7 @@ async def video_queue(ctx: Context = Depends(get_context)):
 
 
 class QueueAction(BaseModel):
-    action: str = Field(pattern="^(top|up|down|bottom|pause|resume|stop|retry)$")
+    action: str = Field(pattern="^(top|up|down|bottom|pause|resume|stop|retry|now)$")
     job_id: uuid.UUID
 
 
@@ -253,12 +297,30 @@ async def video_queue_action(body: QueueAction, ctx: Context = Depends(get_conte
             raise HTTPException(http_status.HTTP_400_BAD_REQUEST, str(e)) from None
         await s.commit()
         return {"ok": True, "message": msg}
+    stuck_waiting = job.status == "running" and (job.progress or "").startswith("Waiting") and \
+        (job.locked_at is None or job.locked_at < datetime.now(UTC) - timedelta(minutes=10))
+    if a == "now" and stuck_waiting:
+        job.status, job.locked_at, job.locked_by = "queued", None, None  # stuck in line: take it out of the wait
     if job.status == "running":
         raise HTTPException(http_status.HTTP_400_BAD_REQUEST,
                             "This video is being made right now: it can't be moved or stopped midway. It finishes in a "
                             "few minutes (or fails, and the next one starts).")
     if job.status not in ("queued", "paused"):
         raise HTTPException(http_status.HTTP_400_BAD_REQUEST, "That video isn't waiting in the queue any more.")
+    if a == "now":
+        # Make it next, right away: first in line, due now, un-paused; the laptop's worker picks it up within seconds.
+        rows = (await s.scalars(select(Job).where(Job.kind == "post.generate", Job.status.in_(["queued", "paused"]),
+                                                  Job.id != job.id).order_by(Job.priority, Job.run_after))).all()
+        for k, j in enumerate(rows):
+            j.priority = -999 + k
+        job.priority, job.status, job.run_after = -1000, "queued", datetime.now(UTC)
+        job.payload = {**(job.payload or {}), "by_hand": True}
+        add_activity(s, post, "queue_now", "Started by hand from the video queue", user=ctx.user)
+        from app.services import wake
+
+        wake.note_queued()  # cloud: run it in a wake-up right after this request
+        await s.commit()
+        return {"ok": True, "message": "Starting it now: it's first in line."}
     if a == "pause":
         job.status = "paused"
         add_activity(s, post, "queue_paused", "Paused in the video queue", user=ctx.user)

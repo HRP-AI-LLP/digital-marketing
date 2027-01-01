@@ -138,6 +138,25 @@ class Settings(BaseSettings):
     # laptop once the cloud environment has taken over, so the same accounts are never driven twice.
     automation_enabled: bool = True
     cloud_nightly_backup: bool = False  # cloud: nightly pg_dump to R2 (off for now; Back up now still works)
+    # ---- laptop = the main copy, the cloud = a read-only copy refreshed once a day (app/cloud_sync.py).
+    # READ_ONLY (cloud): refuse every change except signing in; the banner says the laptop is off. Nothing is removed.
+    read_only: bool = False
+    # Laptop: the secret the Cloudflare Worker adds (X-Laptop-Verify) when it sends the studio's requests through the
+    # tunnel to this laptop. Usually kept sealed in storage/_cloud by "python -m app.cli cloud-setup" instead.
+    laptop_verify_secret: str = ""
+    cloud_sync_hour: int = 3  # laptop local time: the daily copy to the cloud runs once a day from this hour on
+    # Laptop as the main copy: the studio's website (e.g. https://uat-dm.hrpai.in), used for sign-in callbacks and
+    # links instead of localhost, so people working elsewhere get working links. Defaults to storage/_cloud/laptop.json.
+    site_url: str = ""
+
+    @property
+    def laptop_site(self) -> str:
+        """The website that fronts this laptop (laptop = main copy), or "" (cloud, or not set up)."""
+        if self.cloud:
+            return ""
+        if self.site_url:
+            return self.site_url.rstrip("/")
+        return _laptop_json(self.storage_dir).get("site_url", "").rstrip("/")
 
     @property
     def daily(self) -> bool:
@@ -152,13 +171,13 @@ class Settings(BaseSettings):
     def api_base_url(self) -> str:
         if self.cloud and self.public_base_url:
             return self.public_base_url.rstrip("/").removesuffix("/api/v1")
-        return f"http://localhost:{self.api_port}"
+        return self.laptop_site or f"http://localhost:{self.api_port}"
 
     @property
     def web_base_url(self) -> str:
         if self.cloud and (self.app_url or self.public_base_url):
             return (self.app_url or self.public_base_url).rstrip("/")
-        return f"http://localhost:{self.web_port}"
+        return self.laptop_site or f"http://localhost:{self.web_port}"
 
     @property
     def sign_in_url(self) -> str:
@@ -167,6 +186,16 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+
+@lru_cache
+def _laptop_json(storage_dir: str) -> dict:
+    import json
+
+    try:
+        return json.loads((Path(storage_dir) / "_cloud" / "laptop.json").read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 @lru_cache

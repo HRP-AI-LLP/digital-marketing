@@ -69,7 +69,9 @@ export default function VideoQueue() {
         {d.waiting.length === 0 ? <p className="mt-2 text-sm text-muted">No videos waiting.</p> : (
           <ul className="divide-y divide-line">{d.waiting.map((r) => (
             <Line key={r.job_id} r={r} tools={d.can_control && <>
-              <T r={r} a="top" title="Make it next" icon={<ChevronsUp size={15} />} />
+              <Button variant="secondary" className="h-7 px-2 text-xs" title="Start making this video now" disabled={act.isPending}
+                onClick={() => act.mutate({ action: "now", job_id: r.job_id })}><Play size={13} /> Make now</Button>
+              <T r={r} a="top" title="Move to the front of the line" icon={<ChevronsUp size={15} />} />
               <T r={r} a="up" title="Move up" icon={<ArrowUp size={15} />} />
               <T r={r} a="down" title="Move down" icon={<ArrowDown size={15} />} />
               <T r={r} a="bottom" title="Move to the end" icon={<ChevronsDown size={15} />} />

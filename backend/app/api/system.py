@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app.core.deps import Context, require
+from app.core.deps import Context, get_context, require
 from app.models import Organization, Post
 from app.services import audit, uptime
 from app.services import content_actions as actions
@@ -69,7 +69,7 @@ class PublishingIn(BaseModel):
     blog_autopilot: BlogAutopilotIn | None = None
     approve_waiting: bool = False  # with auto_approve_posts: also approve the posts already waiting
     post_audit_hours: int | None = Field(None, ge=1, le=336)  # the check looks at posts published this recently
-    post_audit_auto: bool | None = None  # also run the check on its own every few hours (off by default)
+    post_audit_auto: bool | None = None  # also run the check on its own every few hours (on by default, laptop only)
 
 
 async def _waiting(ctx: Context) -> list[Post]:
@@ -83,6 +83,24 @@ async def waiting_summary(ctx: Context = Depends(require("content.view"))):
     rows = await _waiting(ctx)
     ok = [p for p in rows if not hold_reasons(p, ctx.org)]
     return {"waiting": len(rows), "would_approve": len(ok)}
+
+
+class NoisyIn(BaseModel):
+    replace: bool = True  # make them again with the default voice after deleting them
+
+
+@router.post("/organization/publishing/noisy-voices")
+async def start_noisy_voice_sweep(body: NoisyIn | None = None, ctx: Context = Depends(require("content.approve"))):
+    """Find published videos whose voice-over has noises between the words, delete them on their platforms and make
+    them again with the default voice (a background task; its result lists them)."""
+    import uuid as _uuid
+
+    from app.services.jobs import enqueue
+
+    job = await enqueue(ctx.session, "post.voice_audit", ctx.org_id, {"replace": (body or NoisyIn()).replace},
+                        dedupe_key=f"voice-audit:{_uuid.uuid4().hex[:10]}", created_by=ctx.user.id)
+    await ctx.session.commit()
+    return {"job_id": str(job.id)}
 
 
 @router.post("/organization/publishing/audit")
@@ -160,3 +178,19 @@ async def update_publishing(body: PublishingIn, ctx: Context = Depends(require("
                          + (f"; approved {approved} waiting post(s)" if approved else ""))
     await ctx.session.commit()
     return {**uptime.publishing_settings(org), "approved": approved, "still_waiting": held}
+
+
+@router.get("/system/copy")
+async def copy_status(ctx: Context = Depends(get_context)):
+    """Which copy of the studio answered: the laptop (the main copy) or the cloud's read-only copy, and when the
+    last daily copy was made (shown in the banner)."""
+    from sqlalchemy import text
+
+    from app.core.config import get_settings
+
+    st = get_settings()
+    key = "cloud_copy" if st.cloud else "cloud_sync"
+    v = (await ctx.session.execute(text("SELECT value FROM system_state WHERE key = :k"), {"k": key})).scalar() or {}
+    if st.cloud:
+        return {"copy": "cloud", "read_only": st.read_only, "made_at": v.get("made_at")}
+    return {"copy": "laptop", "read_only": False, "last_sync": v.get("last_ok"), "last_error": v.get("last_error")}

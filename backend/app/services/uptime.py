@@ -87,7 +87,7 @@ def publishing_settings(org: Organization | None) -> dict:
             "auto_publish_articles": bool(cfg.get("auto_publish_articles", False)),
             "publish_held_posts": bool(cfg.get("publish_held_posts", False)),
             "post_audit_hours": _audit_hours(org),
-            "post_audit_auto": bool(cfg.get("post_audit_auto", False)),
+            "post_audit_auto": bool(cfg.get("post_audit_auto", True)),
             "blog_autopilot": {k: v for k, v in blog_settings(org).items() if k != "last_run"}}
 
 

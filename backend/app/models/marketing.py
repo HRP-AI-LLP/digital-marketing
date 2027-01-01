@@ -450,3 +450,5 @@ class Job(IdMixin, Base):
     created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # every attempt: [{"n", "started", "ended", "seconds", "outcome", "note"}] (see jobs.attempt_history)
+    history: Mapped[list] = mapped_column(JSON, default=list)

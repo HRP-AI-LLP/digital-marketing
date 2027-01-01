@@ -94,6 +94,20 @@ TUNNEL_ALLOWED = re.compile(
     r"|/learn/[a-z0-9-]{1,80}/[a-z0-9-]{1,80})$")
 
 
+# Read-only cloud copy (READ_ONLY=true): only signing in / out still works.
+READ_ONLY_ALLOWED = re.compile(r"^/api/v1/(auth/(login|login/2fa|refresh|logout|switch-organization)|internal/tick)$")
+READ_ONLY_MESSAGE = ("The studio's laptop is off, so this is the read-only copy from the last daily sync. "
+                     "Changes can be made again as soon as the laptop is back on.")
+
+
+def _laptop_secret() -> str:
+    if settings.cloud:
+        return ""
+    from app.cloud_sync import laptop_secret
+
+    return laptop_secret()
+
+
 def _public_host() -> str:
     return (urlsplit(settings.public_base_url).hostname or "").lower() if settings.public_base_url else ""
 
@@ -133,6 +147,11 @@ async def tunnel_guard(request: Request, call_next):
             ov = settings.origin_verify_secret
             if not ov or not hmac.compare_digest(request.headers.get("x-origin-verify", ""), ov):
                 return PlainTextResponse("Not found", status_code=404)
+        if settings.read_only and request.method not in ("GET", "HEAD", "OPTIONS") \
+                and not READ_ONLY_ALLOWED.match(request.url.path):
+            # The cloud is a read-only copy of the laptop (app/cloud_sync.py): the Worker only sends requests here
+            # while the laptop is off. Changes wait for the laptop, so nothing is lost in the next daily copy.
+            return JSONResponse({"detail": READ_ONLY_MESSAGE, "read_only": True}, status_code=409)
         if request.method in ("GET", "HEAD", "OPTIONS") or not request.url.path.startswith(API_PREFIX + "/") \
                 or request.url.path == f"{API_PREFIX}/internal/tick":
             return await call_next(request)
@@ -156,6 +175,9 @@ async def tunnel_guard(request: Request, call_next):
     via_tunnel = "cf-connecting-ip" in request.headers or "cf-ray" in request.headers
     host = (request.headers.get("host") or "").split(":")[0].lower()
     if via_tunnel or (_public_host() and host == _public_host()):
+        lv = _laptop_secret()
+        if lv and hmac.compare_digest(request.headers.get("x-laptop-verify", ""), lv):
+            return await call_next(request)  # the studio's own website (Cloudflare Worker): the laptop serves it all
         if (settings.api_tokens_via_tunnel and request.url.path.startswith(API_PREFIX + "/")
                 and (request.headers.get("authorization") or "").startswith("Bearer hrp_")):
             return await call_next(request)  # opt-in: automation tools with an API token (checked in get_context)

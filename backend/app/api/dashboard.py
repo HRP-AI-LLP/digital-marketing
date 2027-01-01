@@ -138,6 +138,7 @@ async def dashboard(ctx: Context = Depends(get_context)):
 @router.get("/dashboard/insights")
 async def insights(
     days: int = Query(30, ge=1, le=365), start: date | None = None, end: date | None = None,
+    hours: int | None = Query(None, ge=1, le=72, description="A rolling window in hours (the last 24 hours)"),
     platforms: str | None = Query(None, description="Comma-separated platform ids"), account_id: uuid.UUID | None = None,
     post_type: str | None = None, pillar_id: uuid.UUID | None = None, ctx: Context = Depends(require("content.view")),
 ):
@@ -149,13 +150,13 @@ async def insights(
     plats = [p.strip() for p in (platforms or "").split(",") if p.strip()] or None
     return await dashboard_insights.insights(ctx.session, ctx.org.timezone, days=days, start=start, end=end,
                                              platforms=plats, account_id=account_id, post_type=post_type or None,
-                                             pillar_id=pillar_id)
+                                             pillar_id=pillar_id, hours=hours)
 
 
 @router.post("/dashboard/insights/advice")
 async def insights_advice(
     metric: str, days: int = Query(30, ge=1, le=365), start: date | None = None, end: date | None = None,
-    platforms: str | None = None, account_id: uuid.UUID | None = None, post_type: str | None = None,
+    hours: int | None = Query(None, ge=1, le=72), platforms: str | None = None, account_id: uuid.UUID | None = None, post_type: str | None = None,
     pillar_id: uuid.UUID | None = None, ctx: Context = Depends(require("content.view")),
 ):
     """An AI-written plan to lift one falling KPI, from the same filtered numbers the dashboard shows."""
@@ -164,7 +165,7 @@ async def insights_advice(
     plats = [p.strip() for p in (platforms or "").split(",") if p.strip()] or None
     data = await dashboard_insights.insights(ctx.session, ctx.org.timezone, days=days, start=start, end=end,
                                              platforms=plats, account_id=account_id, post_type=post_type or None,
-                                             pillar_id=pillar_id)
+                                             pillar_id=pillar_id, hours=hours)
     try:
         return await kpi_doctor.advise(ctx.session, data, metric, ctx.org.name)
     except ValueError as e:

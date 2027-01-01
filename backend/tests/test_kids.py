@@ -309,6 +309,11 @@ async def test_video_queue_controls(client, kidsllm):
     assert (await act("pause", first["job_id"])).status_code == 200
     q = (await client.get("/jobs/video-queue", headers=o["h"])).json()
     assert next(r for r in q["waiting"] if r["job_id"] == first["job_id"])["paused"] is True
+    r = await act("now", first["job_id"])  # by hand: un-paused, first in line, due now
+    assert r.status_code == 200 and "now" in r.json()["message"]
+    q = (await client.get("/jobs/video-queue", headers=o["h"])).json()
+    assert q["waiting"][0]["job_id"] == first["job_id"] and q["waiting"][0]["paused"] is False
+    assert (await act("pause", first["job_id"])).status_code == 200
     assert (await act("resume", first["job_id"])).status_code == 200
     assert (await act("stop", first["job_id"])).status_code == 200
     q = (await client.get("/jobs/video-queue", headers=o["h"])).json()

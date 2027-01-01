@@ -22,6 +22,7 @@ MAX_QUIET_SHARE = 0.35     # more of the video than this in such gaps: the voice
 MAX_BLACK_SHARE = 0.30     # more of the picture than this black: something didn't render
 MIN_VIDEO_S = 3.0
 VOICED_TEMPLATES = ("lesson", "short", "kids")
+ARTIFACT_LIMIT = 2.5       # seconds per minute of breaths / pops / hiss between the words: a noisy voice-over
 
 
 def expects_voice(post: Post, asset: MediaAsset) -> bool:
@@ -75,7 +76,33 @@ async def check_video(path: Path, *, voice: bool, voice_meta: dict | None = None
                 problems.append("the sound is silent (no voice-over can be heard)")
             elif quiet / duration > MAX_QUIET_SHARE:
                 problems.append(f"{quiet / duration:.0%} of the video has no sound (the voice-over is missing in places)")
+            else:
+                noisy = await noise_between_words(path)
+                if noisy is not None and noisy > ARTIFACT_LIMIT:
+                    problems.append(f"the voice-over has noises between the words (breaths, air, pops or hiss: about "
+                                    f"{noisy:.0f} seconds per minute)")
     return sorted(set(problems), key=problems.index)
+
+
+async def noise_between_words(path: Path) -> float | None:
+    """Seconds per minute of breaths, pops and hiss in the voice-over's pauses (speech_noise), or None."""
+    import asyncio
+
+    import numpy as np
+
+    from app.services.media_render import ffmpeg_exe
+    from app.services.speech_noise import artifact_seconds_per_minute
+
+    try:
+        proc = await asyncio.create_subprocess_exec(ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-i", str(path),
+                                                    "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout=300)
+        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768
+        return await asyncio.to_thread(artifact_seconds_per_minute, audio, 16000)
+    except Exception as e:  # noqa: BLE001 - the other checks still count
+        log.info("noise check failed: %s", e)
+        return None
 
 
 async def check_post(session: AsyncSession, post: Post) -> list[str]:

@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-VERSION = 2  # clips made by an older version are made again
+VERSION = 3  # clips made by an older version are made again (3: breaths and mouth noises removed from the clip)
 TARGET_S = (7.0, 10.5)  # Chatterbox uses up to 10 s of the clip
 MAX_GAP_S = 0.8
 PAD_S = 0.12
@@ -170,7 +170,9 @@ def build(src: Path, out_dir: Path, script: list[str] | None = None) -> dict:
     for lang, w in picked.items():
         a = max(0, int((w["start"] - PAD_S) * sr))
         b = min(len(audio), int((w["end"] + PAD_S) * sr))
-        sf.write(str(out_dir / f"ref_{lang}.wav"), _level(audio[a:b]), sr, subtype="PCM_16")
+        import cleanup  # noqa: PLC0415 - breaths and mouth noises in the clip would be copied into every voice-over
+
+        sf.write(str(out_dir / f"ref_{lang}.wav"), _level(cleanup.tidy(audio[a:b], sr, max_pause=0.4)), sr, subtype="PCM_16")
         if lang == "hi" and not re.search(r"[\u0900-\u097F]", w["text"] or ""):
             try:  # heard in English letters: write it down again in Hindi
                 from faster_whisper.audio import decode_audio  # noqa: PLC0415

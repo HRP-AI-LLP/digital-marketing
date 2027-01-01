@@ -36,8 +36,15 @@ async def test_audit_replaces_and_lists_what_cant_be_deleted(client, monkeypatch
     async with SessionLocal() as s:
         set_tenant(s, o["id"])
         org = await s.get(Organization, o["id"])
-        assert await post_audit.audit_org(s, org, datetime.now(UTC)) == {"off": True}  # automatic: off by default
+        org.publishing = {**(org.publishing or {}), "post_audit_auto": False}
+        assert await post_audit.audit_org(s, org, datetime.now(UTC)) == {"off": True}  # turned off
+        from app.core.config import get_settings
+
+        monkeypatch.setattr(get_settings(), "deploy_mode", "cloud")
         org.publishing = {**(org.publishing or {}), "post_audit_auto": True}
+        assert await post_audit.audit_org(s, org, datetime.now(UTC)) == {"off": True}  # never in the cloud copy
+        monkeypatch.setattr(get_settings(), "deploy_mode", "local")
+        org.publishing = {k: v for k, v in org.publishing.items() if k != "post_audit_auto"}  # on by default
         out = await post_audit.audit_org(s, org, datetime.now(UTC))
         assert (out["checked"], out["replacing"]) == (2, 1) and out["problems"][0]["url"].endswith("vid123")
         again = await post_audit.audit_org(s, org, datetime.now(UTC))  # automatic: each post is checked once

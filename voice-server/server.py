@@ -29,6 +29,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+import cleanup
 import prosody
 import refs
 import runner
@@ -397,7 +398,7 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
                         if sr != 24000:
                             audio = np.interp(np.linspace(0, len(audio), int(len(audio) * sr / 24000)),
                                               np.arange(len(audio)), audio).astype(np.float32)
-                        parts += [audio.astype(np.float32), gap]
+                        parts += [cleanup.tidy(audio.astype(np.float32), sr), gap]
                         continue
                 # a clip in the other language would pull the accent over: then the text guides, not the clip
                 t1 = time.time()
@@ -410,7 +411,8 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
                     tlog(f"skipped a sentence the model couldn't speak ({str(e)[:120]}): {p[:80]!r}")
                     continue
                 used["chatterbox"] += time.time() - t1
-                parts += [wav.squeeze(0).detach().cpu().numpy().astype(np.float32), gap]
+                # the words only: breaths, air, pops and hiss the model adds around and between them are removed
+                parts += [cleanup.tidy(wav.squeeze(0).detach().cpu().numpy().astype(np.float32), sr), gap]
         finally:
             _busy.clear()
             _last_use[0] = time.time()

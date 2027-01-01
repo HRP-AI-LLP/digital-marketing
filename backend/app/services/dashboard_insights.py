@@ -51,7 +51,9 @@ def platform_label(p: str) -> str:
 
 async def insights(session: AsyncSession, tz: str | None, *, days: int = 30, start: date | None = None,
                    end: date | None = None, platforms: list[str] | None = None, account_id: uuid.UUID | None = None,
-                   post_type: str | None = None, pillar_id: uuid.UUID | None = None, now: datetime | None = None) -> dict:
+                   post_type: str | None = None, pillar_id: uuid.UUID | None = None, now: datetime | None = None,
+                   hours: int | None = None) -> dict:
+    """hours: a rolling window (the last 24 hours) instead of whole days, compared with the hours just before it."""
     zone = _zone(tz)
     now = now or datetime.now(UTC)
     today = now.astimezone(zone).date()
@@ -66,6 +68,13 @@ async def insights(session: AsyncSession, tz: str | None, *, days: int = 30, sta
     t1 = datetime.combine(d1 + timedelta(days=1), time.min, zone).astimezone(UTC)
     pt0 = datetime.combine(p0, time.min, zone).astimezone(UTC)
     day_list = [d0 + timedelta(days=i) for i in range(n)]
+    if hours and not (start and end):
+        t1, t0 = now, now - timedelta(hours=hours)
+        pt0 = t0 - timedelta(hours=hours)
+        d0, d1 = t0.astimezone(zone).date(), today
+        n = (d1 - d0).days + 1
+        p0, p1 = pt0.astimezone(zone).date(), d0 - timedelta(days=1)
+        day_list = [d0 + timedelta(days=i) for i in range(n)]
 
     accounts = (await session.scalars(select(SocialAccount).where(
         SocialAccount.platform.notin_(HIDDEN), SocialAccount.status != "removed"))).all()
@@ -343,7 +352,7 @@ async def insights(session: AsyncSession, tz: str | None, *, days: int = 30, sta
 
     return {
         "diagnosis": diagnosis,
-        "period": {"start": d0.isoformat(), "end": d1.isoformat(), "days": n,
+        "period": {"start": d0.isoformat(), "end": d1.isoformat(), "days": n, "hours": hours if hours and not (start and end) else None,
                    "previous_start": p0.isoformat(), "previous_end": p1.isoformat(), "timezone": str(zone)},
         "kpis": kpis,
         "daily": [{"date": d.isoformat(), **{k: daily[d][k] for k in ("posts", "impressions", "reach", "engagements",

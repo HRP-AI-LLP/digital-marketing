@@ -19,6 +19,11 @@ def _job(org, kind, payload, status, **kw):
 
 
 async def test_duplicate_and_stale_tasks_are_removed(client):
+    from sqlalchemy import text as _text
+
+    async with platform_session() as s:  # tidy looks at every organisation: start from no leftovers of other tests
+        await s.execute(_text("DELETE FROM jobs WHERE status IN ('queued', 'failed')"))
+        await s.commit()
     o = await new_org(client)
     acc = await mk_account(o["id"], "linkedin_person")
     live = await add(o["id"], Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=acc.id, platform=acc.platform,

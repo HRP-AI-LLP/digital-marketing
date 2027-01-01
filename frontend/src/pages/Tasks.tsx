@@ -9,10 +9,62 @@ import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, EmptyState, PageHeader } from "../components/ui";
 import { ListFooter } from "../components/ListFooter";
 
+type Attempt = { n: number; started: string; ended: string; seconds: number; outcome: string; note: string };
 type Job = {
   id: string; kind: string; label: string; link: string | null; status: string; error: string | null;
-  attempts: number; created_at: string; finished_at: string | null; run_after: string | null;
+  attempts: number; created_at: string; finished_at: string | null; run_after: string | null; progress?: string | null;
+  started_at: string | null; elapsed_seconds: number | null; total_seconds: number | null; last_ran: string | null;
+  estimate_seconds: number | null; remaining_seconds: number | null; starts_in_seconds: number | null;
+  history: Attempt[]; max_attempts: number;
 };
+
+/** 75 → "1m 15s", 3900 → "1h 5m". */
+function dur(s: number | null | undefined): string {
+  if (s === null || s === undefined) return "—";
+  const t = Math.max(0, Math.round(s));
+  if (t < 60) return `${t}s`;
+  if (t < 3600) return `${Math.floor(t / 60)}m ${t % 60}s`;
+  return `${Math.floor(t / 3600)}h ${Math.floor((t % 3600) / 60)}m`;
+}
+
+/** Seconds since this data was loaded (`since`, ms), ticking every second (running tasks count up live). */
+function useTick(active: boolean, since: number): number {
+  const t0 = since || Date.now();
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  return Math.max(0, (now - t0) / 1000);
+}
+
+const OUTCOME_TONE: Record<string, string> = {
+  worked: "text-emerald-700", failed: "text-danger", "failed, tried again later": "text-danger", interrupted: "text-amber-800",
+  waited: "text-slate-600", "continues in the next run": "text-blue-700",
+};
+
+function Timing({ j, tick, tz }: { j: Job; tick: number; tz?: string }) {
+  const running = j.status === "running";
+  const elapsed = running && j.elapsed_seconds !== null ? j.elapsed_seconds + tick : j.elapsed_seconds;
+  const total = running && j.total_seconds !== null ? j.total_seconds + tick : j.total_seconds;
+  const remaining = running && j.remaining_seconds !== null ? Math.max(0, j.remaining_seconds - tick) : j.remaining_seconds;
+  const cell = (label: string, value: string, title?: string) => (
+    <span className="whitespace-nowrap" title={title}><span className="text-muted">{label} </span><span className="tabular-nums text-ink">{value}</span></span>
+  );
+  return (
+    <span className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs">
+      {cell("Attempts", `${j.attempts}/${j.max_attempts}`)}
+      {cell(running ? "This attempt" : "Last attempt", dur(elapsed), "How long the current (or last) attempt ran")}
+      {cell("Total running", dur(total), "All attempts together")}
+      {cell("Last ran", j.last_ran ? fmt(j.last_ran, tz) : "not yet")}
+      {(running || j.status === "queued" || j.status === "paused") && cell(running ? "Remaining (est.)" : "Takes about",
+        remaining !== null ? (remaining === 0 && running ? "any moment" : dur(remaining)) : "—",
+        j.estimate_seconds ? `This kind of task usually takes about ${dur(j.estimate_seconds)}` : "Not enough finished runs to estimate yet")}
+      {j.status === "queued" && j.starts_in_seconds ? cell("Starts in", dur(Math.max(0, j.starts_in_seconds - tick))) : null}
+    </span>
+  );
+}
 
 const STATUSES: { id: string; label: string }[] = [
   { id: "failed", label: "Failed" }, { id: "running", label: "Running" }, { id: "queued", label: "Waiting" },
@@ -95,6 +147,7 @@ export default function Tasks() {
 
   const rows = q.data || [];
   const failedRows = rows.filter((j) => j.status === "failed" || j.status === "cancelled");
+  const tick = useTick(rows.some((j) => j.status === "running" || j.status === "queued"), q.dataUpdatedAt);
   return (
     <div className="max-w-5xl">
       <PageHeader title="Background tasks"
@@ -188,6 +241,8 @@ export default function Tasks() {
                       <StatusChip s={j.status} />
                     </span>
                     {j.status === "failed" && j.error && <span className="mt-1 block text-sm text-danger">{summary(j.error)}</span>}
+                    {j.progress && j.status !== "done" && <span className="mt-0.5 block text-xs text-muted">{j.progress}</span>}
+                    <Timing j={j} tick={tick} tz={tz} />
                   </span>
                   <span className="shrink-0 text-right text-xs text-muted">{fmt(j.finished_at || j.created_at, tz)}</span>
                 </button>
@@ -196,10 +251,45 @@ export default function Tasks() {
                   <div className="space-y-3 border-t border-line bg-ink/[0.02] px-4 py-3 pl-14 text-sm">
                     <dl className="grid grid-cols-[140px_1fr] gap-x-3 gap-y-1">
                       <dt className="text-muted">Task</dt><dd><code className="text-xs">{j.kind}</code></dd>
-                      <dt className="text-muted">Started</dt><dd>{fmt(j.created_at, tz)}</dd>
+                      <dt className="text-muted">Status</dt><dd><StatusChip s={j.status} /></dd>
+                      <dt className="text-muted">Queued</dt><dd>{fmt(j.created_at, tz)}</dd>
+                      {j.started_at && <><dt className="text-muted">{j.status === "running" ? "Running since" : "Last started"}</dt><dd>{fmt(j.started_at, tz)}</dd></>}
                       {j.finished_at && <><dt className="text-muted">Finished</dt><dd>{fmt(j.finished_at, tz)}</dd></>}
-                      <dt className="text-muted">Attempts</dt><dd>{j.attempts}</dd>
+                      <dt className="text-muted">Attempts</dt><dd>{j.attempts} of {j.max_attempts} (waiting for the computer, a rate limit or the next run doesn't use one up)</dd>
+                      <dt className="text-muted">Total running time</dt><dd>{dur(j.total_seconds !== null && j.status === "running" ? j.total_seconds + tick : j.total_seconds)}</dd>
+                      {j.estimate_seconds && <><dt className="text-muted">Usually takes</dt><dd>{dur(j.estimate_seconds)} (the middle of this task's successful runs, last 2 weeks)</dd></>}
                     </dl>
+                    {j.history.length > 0 && (
+                      <div className="overflow-x-auto">
+                        <p className="mb-1 text-muted">Every attempt</p>
+                        <table className="w-full min-w-[640px] text-xs">
+                          <thead className="text-left text-muted"><tr className="border-b border-line">
+                            <th className="py-1 pr-3 font-medium">#</th><th className="py-1 pr-3 font-medium">Started</th><th className="py-1 pr-3 font-medium">Ended</th>
+                            <th className="py-1 pr-3 text-right font-medium">Ran for</th><th className="py-1 pr-3 font-medium">How it ended</th><th className="py-1 font-medium">Details</th></tr></thead>
+                          <tbody>
+                            {j.history.map((h, i) => (
+                              <tr key={i} className="border-b border-line/60 align-top">
+                                <td className="py-1 pr-3 tabular-nums">{i + 1}</td>
+                                <td className="whitespace-nowrap py-1 pr-3">{fmt(h.started, tz)}</td>
+                                <td className="whitespace-nowrap py-1 pr-3">{fmt(h.ended, tz)}</td>
+                                <td className="py-1 pr-3 text-right tabular-nums">{dur(h.seconds)}</td>
+                                <td className={`whitespace-nowrap py-1 pr-3 font-medium ${OUTCOME_TONE[h.outcome] ?? ""}`}>{h.outcome}</td>
+                                <td className="py-1 text-muted [overflow-wrap:anywhere]">{h.note ? summary(h.note) : ""}</td>
+                              </tr>
+                            ))}
+                            {j.status === "running" && (
+                              <tr className="align-top"><td className="py-1 pr-3 tabular-nums">{j.history.length + 1}</td>
+                                <td className="whitespace-nowrap py-1 pr-3">{fmt(j.started_at, tz)}</td><td className="py-1 pr-3 text-muted">running</td>
+                                <td className="py-1 pr-3 text-right tabular-nums">{dur((j.elapsed_seconds ?? 0) + tick)}</td>
+                                <td className="py-1 pr-3 font-medium text-blue-700">running now</td><td className="py-1 text-muted">{j.progress ?? ""}</td></tr>
+                            )}
+                          </tbody>
+                          <tfoot><tr><td colSpan={3} className="pt-1 text-muted">Total</td>
+                            <td className="pt-1 pr-3 text-right font-semibold tabular-nums">{dur(j.history.reduce((a, h) => a + h.seconds, 0) + (j.status === "running" ? (j.elapsed_seconds ?? 0) + tick : 0))}</td>
+                            <td colSpan={2} className="pt-1 text-muted">{j.history.filter((h) => h.outcome === "worked").length} worked · {j.history.filter((h) => h.outcome.startsWith("failed")).length} failed · {j.history.filter((h) => h.outcome === "waited" || h.outcome === "continues in the next run").length} waited or carried on</td></tr></tfoot>
+                        </table>
+                      </div>
+                    )}
                     {j.error && (
                       <div>
                         <p className="mb-1 text-muted">What went wrong</p>

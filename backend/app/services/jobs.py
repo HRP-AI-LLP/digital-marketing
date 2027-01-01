@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import SessionLocal, mark_job_session, platform_session, set_tenant, unmark_job_session
@@ -72,6 +72,32 @@ MIN_WINDOW_S = 20.0
 
 def time_limit(kind: str) -> int:
     return TIME_LIMITS.get(kind, DEFAULT_TIME_LIMIT)
+
+
+MAX_HISTORY = 60
+
+
+def attempt_history(current: list | None, started: tuple[datetime, int], values: dict,
+                    ended: datetime | None = None) -> list:
+    """The task's history with this attempt added: when it started and ended, how long it ran, how it ended."""
+    start, n = started
+    end = ended or datetime.now(UTC)
+    st = values.get("status")
+    note = values.get("error") or values.get("progress") or ""
+    if st == "done":
+        outcome = "worked"
+    elif st == "failed":
+        outcome = "failed"
+    elif st == "queued" and "attempts" in values:  # handed back without using up an attempt
+        outcome = "continues in the next run" if "Carrying on" in (values.get("progress") or "") else "waited"
+    elif st == "queued":
+        outcome = "failed, tried again later"
+    else:
+        outcome = st or "ended"
+    entry = {"n": n, "started": start.isoformat(), "ended": end.isoformat(),
+             "seconds": round(max(0.0, (end - start).total_seconds()), 1), "outcome": outcome,
+             "note": str(note)[:300]}
+    return (list(current or []) + [entry])[-MAX_HISTORY:]
 
 
 class _Continue(Exception):
@@ -303,6 +329,7 @@ class Worker:
         self._sem = asyncio.Semaphore(concurrency)
         self._fast_sem = asyncio.Semaphore(2)
         self._done_ids: list[uuid.UUID] = []
+        self._started: dict[uuid.UUID, tuple[datetime, int]] = {}  # job -> (this attempt's start, attempt number)
         self._tasks: set[asyncio.Task] = set()
 
     def stop(self) -> None:
@@ -366,6 +393,19 @@ class Worker:
             # a job is only stale once it has run past its own time limit (plus a margin) or its machine restarted
             stale = [j for j in rows if (startup and (j.locked_by or "").startswith(f"{host}:"))
                      or (j.locked_at and now - j.locked_at > timedelta(seconds=time_limit(j.kind) + 600))]
+            # "Running" with no lock: its worker never recorded the end (the database connection dropped while it
+            # saved). Those that had finished are closed as failed (a person can Retry); the others run again.
+            ghosts = (await s.scalars(select(Job).where(
+                Job.status == "running", Job.locked_at.is_(None),
+                func.coalesce(Job.finished_at, Job.created_at) < now - timedelta(minutes=30)))).all()
+            for j in ghosts:
+                if j.finished_at is not None or j.kind == "post.publish":
+                    j.status = "failed"
+                    j.finished_at = j.finished_at or now
+                    j.error = j.error or ("It stopped without recording how it ended (the connection to the database "
+                                          "dropped). Press Retry if it's still needed.")
+                else:
+                    stale.append(j)
             for j in stale:
                 if j.kind == "post.publish":
                     j.status, j.finished_at = "failed", datetime.now(UTC)
@@ -378,6 +418,10 @@ class Worker:
                             post.error = ("The app stopped while publishing this post. Check the platform: if the post "
                                           "isn't there, press Publish now.")
                 else:
+                    if j.locked_at:
+                        j.history = attempt_history(j.history, (j.locked_at, j.attempts),
+                                                    {"status": "interrupted", "progress": "The server stopped during "
+                                                     "this attempt; it was queued again."})
                     j.status, j.locked_at, j.locked_by = "queued", None, None
             await s.commit()
             if stale:
@@ -408,10 +452,17 @@ class Worker:
 
     async def _finish(self, job_id: uuid.UUID, **values) -> None:
         async with platform_session() as s:
+            started = getattr(self, "_started", {}).pop(job_id, None)
+            if started is not None:  # this attempt goes into the task's history (Background tasks shows it)
+                cur = await s.scalar(select(Job.history).where(Job.id == job_id))
+                values["history"] = attempt_history(cur, started, values)
             await s.execute(update(Job).where(Job.id == job_id).values(**values))
             await s.commit()
 
     async def run_job(self, job: Job) -> None:
+        if not hasattr(self, "_started"):
+            self._started = {}
+        self._started[job.id] = (datetime.now(UTC), job.attempts)
         fn = HANDLERS.get(job.kind)
         if fn is None:
             await self._finish(job.id, status="failed", error=f"No handler for {job.kind}", finished_at=datetime.now(UTC))

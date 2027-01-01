@@ -44,8 +44,13 @@ def hours(org: Organization | None) -> int:
 
 
 def auto_on(org: Organization | None) -> bool:
-    """The automatic check every few hours (off unless turned on)."""
-    return bool(((org.publishing if org is not None else None) or {}).get("post_audit_auto", False))
+    """The automatic check every few hours: on unless turned off, and only on the laptop (the main copy that makes
+    and publishes the videos); the cloud copy never runs it."""
+    from app.core.config import get_settings
+
+    if get_settings().cloud:
+        return False
+    return bool(((org.publishing if org is not None else None) or {}).get("post_audit_auto", True))
 
 
 def content_problems(post: Post) -> list[str]:
@@ -173,3 +178,75 @@ async def delete_by_hand(session: AsyncSession) -> list[dict]:
                                                      Post.meta["delete_by_hand"].is_not(None)))).all()
     return [{"post_id": str(p.id), "title": p.title or p.topic, "platform": p.platform, **p.meta["delete_by_hand"]}
             for p in rows if (p.meta or {}).get("delete_by_hand")]
+
+
+# ----------------------------------------------------------------------------- noisy voice-overs
+NOISY = "noises between the words"
+
+
+async def delete_now(session: AsyncSession, post: Post, why: str) -> bool:
+    """Delete a published post on its platform now. False (and listed for deleting by hand) when the platform won't."""
+    from app.services import publishing
+    from app.services.content import add_activity
+
+    account = await session.get(SocialAccount, post.social_account_id) if post.social_account_id else None
+    try:
+        await publishing.delete_remote(session, post, account)
+    except Exception as e:  # noqa: BLE001 - a person deletes it
+        post.meta = {**(post.meta or {}), "delete_by_hand": {"old_url": post.external_url, "new_url": None,
+                                                             "why": f"{why}. The app couldn't delete it: {str(e)[:200]}",
+                                                             "at": datetime.now().astimezone().isoformat()}}
+        add_activity(session, post, "delete_by_hand", f"{why}. Delete it by hand: {post.external_url} ({str(e)[:200]})")
+        return False
+    post.status = "removed"
+    add_activity(session, post, "removed", f"Deleted on the platform: {why}")
+    return True
+
+
+async def noisy_voice_sweep(session: AsyncSession, org: Organization, *, replace_them: bool = True,
+                            limit: int = 300) -> dict:
+    """Every published narrated video (all platforms, any age) whose voice-over has noises between the words
+    (breaths, air, pops, hiss: media_check): deleted on its platform (or listed for deleting by hand) and, unless
+    replace_them is off, made again with the current default voice and published on its own."""
+    from app.models import MediaAsset
+    from app.services import media_check, voice_clone
+    from app.services.media import asset_file
+
+    default = await voice_clone.default_profile(session)
+    voice_pick = str(default.id) if default is not None else "standard"
+    rows = (await session.scalars(select(Post).where(Post.status == "published", Post.external_id.is_not(None))
+                                  .order_by(Post.published_at.desc()))).all()
+    seen: dict[str, float | None] = {}
+    out = {"checked": 0, "noisy": 0, "deleted": 0, "delete_by_hand": 0, "remade": 0, "items": []}
+    for p in rows:
+        if out["checked"] >= limit:
+            break
+        for mid in p.media_ids or []:
+            asset = await session.get(MediaAsset, mid)
+            if asset is None or not media_check.expects_voice(p, asset):
+                continue
+            key = str(asset.id)
+            if key not in seen:
+                path, _ = asset_file(asset)
+                seen[key] = await media_check.noise_between_words(path) if path is not None and path.exists() else None
+                out["checked"] += 1
+            noisy = seen[key]
+            if noisy is None or noisy <= media_check.ARTIFACT_LIMIT:
+                continue
+            why = f"its voice-over had {NOISY} (about {noisy:.0f} seconds per minute)"
+            p.meta = {k: v for k, v in (p.meta or {}).items() if k != "verified_fine_at"}
+            out["noisy"] += 1
+            gone = await delete_now(session, p, why.capitalize())
+            out["deleted" if gone else "delete_by_hand"] += 1
+            item = {"title": p.title or p.topic, "platform": p.platform, "url": p.external_url,
+                    "noise_s_per_min": round(noisy, 1), "deleted": gone}
+            if replace_them and not (p.meta or {}).get("replaced_by"):
+                new = await replace(session, p, [why])
+                new.meta = {**(new.meta or {}), "voice_profile": voice_pick}  # not the voice that made the noise
+                out["remade"] += 1
+                item["remade"] = True
+            out["items"].append(item)
+            await session.commit()
+            break
+    out["items"] = out["items"][:100]
+    return out

@@ -9,6 +9,11 @@
   python -m app.cli set-password <email>    new sign-in password for one user in a cloud database (hidden prompts)
   python -m app.cli handoff-uat             give the UAT values to Secret Manager again (after move-to-uat)
   python -m app.cli move-to-uat             one-time move of the laptop's data to the cloud UAT (infra/move-to-uat.ps1)
+  python -m app.cli cloud-setup             laptop = main copy: Neon/R2 access (hidden prompts) + the Worker's laptop secret
+  python -m app.cli cloud-setup worker      only give the website (Worker) the laptop secret again
+  python -m app.cli back-to-laptop          once: copy the cloud's database and media files to the laptop (backs up first)
+  python -m app.cli sync-to-cloud           copy the laptop's database and new files to the cloud now (also runs daily)
+  python -m app.cli cloud-status            when the last copy to the cloud ran and how it went
 
 Uses MIGRATION_DATABASE_URL (the database owner).
 """
@@ -142,6 +147,22 @@ def main(argv: list[str]) -> None:
         from app.move_to_cloud import main as move
 
         move()
+    elif cmd == "cloud-setup":
+        from app.cloud_sync import setup_main
+
+        setup_main(worker_only=len(argv) > 1 and argv[1] == "worker")
+    elif cmd == "back-to-laptop":
+        from app.cloud_sync import back_to_laptop_main
+
+        back_to_laptop_main()
+    elif cmd == "sync-to-cloud":
+        from app.cloud_sync import sync_main
+
+        sync_main()
+    elif cmd == "cloud-status":
+        from app.cloud_sync import status_main
+
+        status_main()
     else:
         raise SystemExit(__doc__)
 

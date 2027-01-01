@@ -229,7 +229,7 @@ function AutoApprovalSettings() {
             connection (Settings → Integrations → Website). Lower-scoring articles stay drafts for you to improve.
           </p>
         </div>
-        <PostAuditSettings hours={cfg.post_audit_hours ?? 48} auto={!!cfg.post_audit_auto} disabled={!canPosts || busy}
+        <PostAuditSettings hours={cfg.post_audit_hours ?? 48} auto={cfg.post_audit_auto ?? true} disabled={!canPosts || busy}
           onSave={(b) => { setMsg(null); save.mutate(b); }} />
         <BlogAutopilotSettings cfg={cfg.blog_autopilot} disabled={!(can("org.settings.manage") && can("seo.manage")) || busy}
           onSave={(b) => { setMsg(null); save.mutate({ blog_autopilot: b }); }} />
@@ -530,7 +530,41 @@ export default function OrganizationSettings() {
 type HandDelete = { post_id: string; title: string | null; platform: string; old_url: string | null; new_url: string | null; why: string };
 
 /** After-publish check: posts that went out recently are looked at again and replaced when something is wrong.
- * Run it any time with the button; the automatic run every few hours is off unless turned on. */
+ * Run it any time with the button; the automatic run every few hours is on unless turned off (laptop only). */
+type NoisyOut = { checked: number; noisy: number; deleted: number; delete_by_hand: number; remade: number;
+  items: { title: string; platform: string; url: string; noise_s_per_min: number; deleted: boolean; remade?: boolean }[] };
+
+function NoisyVoices({ onDone }: { onDone: () => void }) {
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [result, setResult] = useState<Job | null>(null);
+  const start = useMutation({ mutationFn: () => api<{ job_id: string }>("/organization/publishing/noisy-voices", { method: "POST", json: { replace: true } }),
+    onSuccess: (r) => { setResult(null); setJobId(r.job_id); } });
+  const job = useJob(jobId, (j) => { setResult(j); setJobId(null); onDone(); });
+  const running = !!jobId && job?.status !== "done" && job?.status !== "failed";
+  const r = result?.result as NoisyOut | null | undefined;
+  return (
+    <div className="mt-3 rounded-lg border border-line p-3">
+      <div className="font-medium">Noisy voice-overs</div>
+      <p className="mt-1 text-xs text-muted">Listens to every published narrated video (all platforms, any age) for noises between the words: breaths,
+        air blown into the mic, pops, hiss. Each one found is deleted on its platform (or listed below for deleting by hand) and made again with
+        the current default voice, then published on its own.</p>
+      <Button variant="secondary" className="mt-2 h-8 px-3 text-sm" disabled={running || start.isPending}
+        onClick={() => { if (confirm("Delete every published video with a noisy voice-over and make them again with the default voice?")) start.mutate(); }}>
+        {running ? (job?.progress || "Listening…") : "Find noisy voice-overs, delete and re-create them"}</Button>
+      {start.error && <div className="mt-2"><Alert>{(start.error as Error).message}</Alert></div>}
+      {result?.status === "failed" && <div className="mt-2"><Alert>{result.error}</Alert></div>}
+      {r && result?.status === "done" && (
+        <div className="mt-2"><Alert tone="info">
+          Listened to {r.checked} videos: {r.noisy ? `${r.noisy} had a noisy voice-over (${r.deleted} deleted, ${r.delete_by_hand} to delete by hand below; ${r.remade} being made again with the default voice).` : "none had a noisy voice-over."}
+          {r.items.length > 0 && <ul className="mt-1 list-disc pl-5">{r.items.map((x) => (
+            <li key={x.url}><a className="underline" href={x.url} target="_blank" rel="noreferrer">{x.title}</a> ({x.platform}): about {x.noise_s_per_min}s of noise per minute{x.deleted ? " · deleted" : " · delete by hand"}{x.remade ? " · being re-made" : ""}</li>
+          ))}</ul>}
+        </Alert></div>
+      )}
+    </div>
+  );
+}
+
 function PostAuditSettings({ hours, auto, disabled, onSave }: { hours: number; auto: boolean; disabled: boolean;
                                                                onSave: (b: { post_audit_hours?: number; post_audit_auto?: boolean }) => void }) {
   const { can } = useAuth();
@@ -576,10 +610,11 @@ function PostAuditSettings({ hours, auto, disabled, onSave }: { hours: number; a
           )}
         </Alert></div>
       )}
+      {can("content.approve") && <NoisyVoices onDone={() => void list.refetch()} />}
       <div className="mt-3">
         <Toggle checked={auto} disabled={disabled} onChange={(v) => onSave({ post_audit_auto: v })}
           label="Also check automatically every few hours" />
-        <p className="mt-1 text-xs text-muted">Off by default. When on, each new post is checked once after it's published.</p>
+        <p className="mt-1 text-xs text-muted">On by default. Runs on the studio's laptop only: each new post is checked once after it's published.</p>
       </div>
       {items.length > 0 && (
         <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm">

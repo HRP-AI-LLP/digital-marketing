@@ -11,6 +11,7 @@ import { useAuth } from "../auth/AuthContext";
 import NotificationBell from "./NotificationBell";
 import InboxBadge from "./InboxBadge";
 import SystemBanner from "./SystemBanner";
+import CopyBanner from "./CopyBanner";
 import ExportPdf from "./ExportPdf";
 import { FileEmailOffer } from "./EmailDialog";
 
@@ -245,7 +246,7 @@ export default function Layout() {
               <div className="mb-4 rounded-lg border border-primary-200 bg-primary-50 px-4 py-2 text-sm text-primary-800">
                 <span className="font-semibold">Demo</span>: explore every part of the studio. This account is view only.
               </div>
-            ) : <SystemBanner />}
+            ) : <><CopyBanner /><SystemBanner /></>}
             <div className="relative z-20 -mb-2 flex justify-end empty:hidden"><ExportPdf /></div>
             <Outlet />
             <FileEmailOffer />
