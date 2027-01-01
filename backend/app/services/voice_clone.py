@@ -377,7 +377,15 @@ async def as_in_video(wav: Path, out: Path, music: Path | None) -> None:
               "[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.12,afade=t=in:st=0:d=1[m];"
               "[m][key]sidechaincompress=threshold=0.03:ratio=12:attack=20:release=400:makeup=1[duck];"
               "[v][duck]amix=inputs=2:normalize=0:duration=first[a]")
-        args = ["-y", "-i", str(tmp_mp3), "-stream_loop", "-1", "-i", str(music), "-filter_complex", fc, "-map", "[a]"]
+        from app.services.media_render import probe
+
+        try:  # loop the music just enough times, never endlessly (an endless input can keep ffmpeg from exiting)
+            vdur = float((await probe(tmp_mp3)).get("duration") or 0)
+            mdur = float((await probe(music)).get("duration") or 0)
+            loops = max(0, int(vdur // mdur) + 1) if mdur > 1 else 60
+        except Exception:  # noqa: BLE001
+            loops = 60
+        args = ["-y", "-i", str(tmp_mp3), "-stream_loop", str(loops), "-i", str(music), "-filter_complex", fc, "-map", "[a]"]
     else:
         args = ["-y", "-i", str(tmp_mp3)]
     await _ffmpeg_text([*args, "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(out)])

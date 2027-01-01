@@ -291,3 +291,44 @@ async def test_stuck_ffmpeg_is_caught_even_while_it_keeps_printing(monkeypatch, 
     monkeypatch.setattr(media_render, "_exec", exec_)
     await media_render.run_ffmpeg(["-i", "x", "-c:v", "libx264", "-crf", "20", "y.mp4"], timeout_s=1)
     assert media_render._NVENC["ok"] is False  # stuck on the GPU: processor from now on
+
+
+async def test_music_loops_a_set_number_of_times(monkeypatch, tmp_path):
+    """The final video build never feeds ffmpeg an endless music loop; a build stopped after writing a complete
+    file keeps the file."""
+    from app.services import video
+
+    seen = []
+
+    async def fake_run(args, timeout_s=300):
+        seen.append(args)
+        if any(str(a).endswith("final.mp4") for a in args):
+            raise video.RenderError("ffmpeg stopped making progress for 180 seconds")
+        return ""
+
+    async def fake_probe(p):
+        return {"duration": 20.0 if "music" in p.name else 45.0, "has_video": True, "has_audio": True,
+                "width": 720, "height": 1280}
+
+    async def fake_join(segs, scenes, xf, w, h, fps, work, crf=15):
+        return work / "base.mp4"
+
+    async def fake_seg(scene, out, w, h, **kw):
+        return out
+
+    async def no_heavy():
+        return None
+
+    monkeypatch.setattr(video, "run_ffmpeg", fake_run)
+    monkeypatch.setattr(video, "probe", fake_probe)
+    monkeypatch.setattr(video, "_join_scenes", fake_join)
+    monkeypatch.setattr(video, "make_segment", fake_seg)
+    monkeypatch.setattr("app.services.media_render.need_heavy", no_heavy)
+    music = tmp_path / "music.mp3"
+    music.write_bytes(b"x")
+    out = tmp_path / "final.mp4"
+    out.write_bytes(b"x" * 20000)  # ffmpeg had written the whole file before it was stopped
+    scenes = [video.Scene(duration=22.5), video.Scene(duration=22.5)]
+    info = await video.build_video(scenes, out, 720, 1280, work=tmp_path, music=music)
+    final = seen[-1]
+    assert final[final.index("-stream_loop") + 1] == "3" and info["duration"] == 45.0  # ceil(45/20), not -1

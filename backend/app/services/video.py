@@ -16,6 +16,7 @@ from __future__ import annotations
 from app.services.llm import keys as _keys
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -152,6 +153,17 @@ async def _join_scenes(segs: list[Path], scenes: list[Scene], xf: float, w: int,
     return joined
 
 
+async def _complete_output(out: Path, expected: float) -> bool:
+    """The finished file exists, plays to (almost) its full length and has sound."""
+    try:
+        if not out.exists() or out.stat().st_size < 10_000:
+            return False
+        info = await probe(out)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(info.get("has_video") and info.get("has_audio") and float(info.get("duration") or 0) >= expected - 0.6)
+
+
 async def build_video(scenes: list[Scene], out: Path, width: int, height: int, *, work: Path,
                       voice_clips: list[tuple[Path, float]] | None = None, music: Path | None = None,
                       fps: int = 30, xfade: float = XFADE, music_volume: float = 0.32, overlay_video: Path | None = None,
@@ -227,7 +239,14 @@ async def build_video(scenes: list[Scene], out: Path, width: int, height: int, *
             parts.append(f"{''.join(vlabels)}amix=inputs={len(vlabels)}:normalize=0:dropout_transition=0,apad,atrim=0:{total:.3f}[voice]")
     mi = n + len(voice_clips)
     if music is not None and Path(music).exists():
-        args += ["-stream_loop", "-1", "-i", str(music)]
+        # loop the music just enough times, never endlessly: with an endless input (-stream_loop -1) ffmpeg on
+        # Windows finished the video and then never exited
+        try:
+            mdur = float((await probe(music)).get("duration") or 0)
+        except Exception:  # noqa: BLE001
+            mdur = 0.0
+        loops = max(0, math.ceil(total / mdur)) if mdur > 1 else 60
+        args += ["-stream_loop", str(loops), "-i", str(music)]
         fade_out = max(0.0, total - 1.5)
         parts.append(f"[{mi}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
                      f"volume={music_volume:.2f},afade=t=in:st=0:d=1,afade=t=out:st={fade_out:.3f}:d=1.5[mus]")
@@ -247,7 +266,14 @@ async def build_video(scenes: list[Scene], out: Path, width: int, height: int, *
              "-profile:v", "high", "-level:v", "4.2", "-pix_fmt", "yuv420p",
              "-r", str(fps), "-g", str(fps * 2), "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
              "-t", f"{min(total, max_seconds):.3f}", "-movflags", "+faststart", str(out)]
-    await run_ffmpeg(args, timeout_s=1800 if total > 120 else 600)
+    try:
+        await run_ffmpeg(args, timeout_s=1800 if total > 120 else 600)
+    except Exception as e:
+        # ffmpeg that hangs after writing the whole file (seen on Windows) is stopped; a complete file is still good
+        done = await _complete_output(out, min(total, max_seconds))
+        if not done:
+            raise
+        log.warning("ffmpeg had to be stopped after finishing the video; the file is complete, so it's used: %s", str(e)[:160])
     info = await probe(out)
     return {"duration": info.get("duration") or total, "width": info.get("width") or w, "height": info.get("height") or h,
             "has_audio": info.get("has_audio")}
