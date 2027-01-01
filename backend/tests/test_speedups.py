@@ -251,3 +251,15 @@ async def test_dead_links_are_found(monkeypatch):
     assert dead == ["the link https://ok.example/missing is broken: the page isn't there (404)",
                     "the link https://gone.example/x is broken: the site doesn't exist"]
     assert link_check.links_in("see https://a.example/b.") == ["https://a.example/b"]
+
+
+def test_z_image_gets_the_qwen3_text_encoder():
+    from app.services.image_gen import comfy_default_workflow, pick_text_encoder
+
+    clips = ["qwen_2.5_vl_7b_fp8_scaled.safetensors", "qwen_3_4b.safetensors", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"]
+    assert pick_text_encoder(clips) == "qwen_3_4b.safetensors"
+    assert pick_text_encoder(["qwen_2.5_vl_7b_fp8_scaled.safetensors"]) == "qwen_2.5_vl_7b_fp8_scaled.safetensors"
+    wf = comfy_default_workflow({"UNETLoader": ["z_image_turbo_bf16.safetensors"], "CLIPLoader": clips,
+                                 "VAELoader": ["ae.safetensors", "qwen_image_vae.safetensors"]},
+                                None, "a cat", "", 768, 1024, 1)
+    assert wf["2"]["inputs"]["clip_name"] == "qwen_3_4b.safetensors" and wf["3"]["inputs"]["vae_name"] == "ae.safetensors"

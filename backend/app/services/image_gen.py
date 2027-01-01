@@ -358,6 +358,20 @@ async def _comfy_options(http: httpx.AsyncClient, base: str) -> dict[str, list[s
     return out
 
 
+def pick_text_encoder(clips: list[str]) -> str | None:
+    """Z-Image Turbo / Lumina 2 need the Qwen3 4B text encoder (2560 values per token). The Qwen2.5-VL 7B encoder that
+    Qwen-Image-Edit uses (3584) sits in the same folder and sorts first, but fails in the sampler ("expected input
+    with shape [*2560]"), so it is only a last resort."""
+    low = [(c, c.lower().replace("-", "_").replace(" ", "_")) for c in clips]
+    for test in (lambda n: "qwen_3" in n or "qwen3" in n,
+                 lambda n: "qwen" in n and "vl" not in n and "2.5" not in n and "2_5" not in n,
+                 lambda n: "qwen" in n):
+        hit = next((c for c, n in low if test(n)), None)
+        if hit:
+            return hit
+    return None
+
+
 def comfy_default_workflow(opts: dict[str, list[str]], model: str | None, prompt: str, negative: str,
                            width: int, height: int, seed: int) -> dict:
     """A ready-made workflow for the chosen model, so nothing has to be pasted:
@@ -369,7 +383,7 @@ def comfy_default_workflow(opts: dict[str, list[str]], model: str | None, prompt
     if pick is None:
         pick = next((u for u in unets if "z_image" in u.lower() or "lumina" in u.lower()), None) or (ckpts[0] if ckpts else None)
     if pick in unets:
-        clip = next((c for c in clips if "qwen" in c.lower()), None)
+        clip = pick_text_encoder(clips)
         vae = next((v for v in vaes if v.lower().startswith("ae")), None) or (vaes[0] if vaes else None)
         if not clip or not vae:
             raise ImageGenError("ComfyUI: this diffusion model needs a Qwen text encoder and a VAE (ae.safetensors) in "
