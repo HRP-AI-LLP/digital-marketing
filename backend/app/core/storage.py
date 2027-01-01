@@ -50,7 +50,42 @@ def _s3():
 
 
 def _upload(p: Path, key: str) -> None:
+    """Copy a local file to the bucket. In the cloud this waits (its disk is temporary, the bucket is the real copy).
+    On the laptop (shared data) the local file is the working copy, so the upload goes to a background thread: a
+    large video going up over a home connection must not freeze the worker (it stalled every running ffmpeg)."""
+    if get_settings().cloud:
+        _put(p, key)
+        return
+    _uploads_pool().submit(_put_logged, p, key)
+
+
+def _put(p: Path, key: str) -> None:
     _s3().upload_file(str(p), bucket(), key, ExtraArgs={"ContentType": guess_mime(key)})
+
+
+def _put_logged(p: Path, key: str) -> None:
+    for attempt in range(4):
+        try:
+            _put(p, key)
+            return
+        except FileNotFoundError:
+            return  # deleted meanwhile (a temporary piece)
+        except Exception as e:  # noqa: BLE001
+            if attempt == 3:
+                log.warning("couldn't copy %s to the bucket: %s", key, e)
+            time.sleep(5 * (attempt + 1))
+
+
+_pool: dict = {}
+
+
+def _uploads_pool():
+    from concurrent.futures import ThreadPoolExecutor
+
+    if "p" not in _pool:
+        with _client_lock:
+            _pool.setdefault("p", ThreadPoolExecutor(max_workers=3, thread_name_prefix="r2-upload"))
+    return _pool["p"]
 
 
 def _download(key: str, p: Path) -> bool:

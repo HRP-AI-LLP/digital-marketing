@@ -114,6 +114,7 @@ async def test_r2_storage_round_trip(monkeypatch, tmp_path):
     s = get_settings()
     monkeypatch.setattr(s, "storage_dir", str(tmp_path / "cache"))
     monkeypatch.setattr(s, "s3_bucket", "dm-test")
+    monkeypatch.setattr(s, "deploy_mode", "cloud")  # the cloud waits for each upload (the laptop uploads in the background)
     fake = FakeS3()
     monkeypatch.setattr(storage, "_client", fake)
     org = uuid.uuid4()

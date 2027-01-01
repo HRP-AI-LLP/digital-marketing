@@ -527,13 +527,6 @@ async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
         moved_at, last_mark = started, None  # ffmpeg keeps printing its status line even when stuck: watch the numbers
         try:
             while True:
-                mark = _progress_mark(buf)
-                if mark != last_mark:
-                    moved_at, last_mark = time.monotonic(), mark
-                elif mark is not None and time.monotonic() - moved_at > stall:
-                    raise RenderError(f"ffmpeg stopped making progress for {int(stall)} seconds (its frame count didn't "
-                                      f"move) and was stopped{_last_progress(buf.decode(errors='ignore'))}."
-                                      f"{_cpu_note(cpu0, started)}")
                 left = hard - (time.monotonic() - started)
                 if left <= 0:
                     raise RenderError(f"ffmpeg ran for {int(hard // 60)} minutes and was stopped"
@@ -551,6 +544,16 @@ async def _exec(cmd: list[str], timeout_s: float) -> tuple[int, str]:
                 buf += chunk
                 if len(buf) > 65536:
                     del buf[:-65536]
+                # judged only on what was just read: if this process was busy for a while, ffmpeg waited for us to
+                # read its output, and that wait isn't ffmpeg being stuck
+                mark = _progress_mark(buf)
+                now = time.monotonic()
+                if mark != last_mark or last_mark is None:
+                    moved_at, last_mark = now, mark
+                elif now - moved_at > stall:
+                    raise RenderError(f"ffmpeg stopped making progress for {int(stall)} seconds (its frame count didn't "
+                                      f"move) and was stopped{_last_progress(buf.decode(errors='ignore'))}."
+                                      f"{_cpu_note(cpu0, started)}")
             await asyncio.wait_for(proc.wait(), timeout=60)
         except BaseException:
             if proc.returncode is None:

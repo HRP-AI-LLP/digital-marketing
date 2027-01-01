@@ -332,3 +332,34 @@ async def test_music_loops_a_set_number_of_times(monkeypatch, tmp_path):
     info = await video.build_video(scenes, out, 720, 1280, work=tmp_path, music=music)
     final = seen[-1]
     assert final[final.index("-stream_loop") + 1] == "3" and info["duration"] == 45.0  # ceil(45/20), not -1
+
+
+def test_laptop_uploads_dont_freeze_the_worker(monkeypatch, tmp_path):
+    """On the laptop (shared data) files go to R2 in a background thread; in the cloud the upload is waited for."""
+    import threading
+    import time
+
+    from app.core import storage
+
+    calls = []
+    gate = threading.Event()
+
+    def slow_put(p, key):
+        gate.wait(2)
+        calls.append((threading.current_thread().name, key))
+
+    monkeypatch.setattr(storage, "_put", slow_put)
+    monkeypatch.setattr(get_settings(), "deploy_mode", "local")
+    t0 = time.perf_counter()
+    storage._upload(tmp_path / "v.mp4", "orgs/x/v.mp4")
+    assert time.perf_counter() - t0 < 0.5  # returned at once
+    gate.set()
+    for _ in range(50):
+        if calls:
+            break
+        time.sleep(0.05)
+    assert calls and calls[0][0].startswith("r2-upload")
+    calls.clear()
+    monkeypatch.setattr(get_settings(), "deploy_mode", "cloud")
+    storage._upload(tmp_path / "v.mp4", "orgs/x/w.mp4")
+    assert calls and not calls[0][0].startswith("r2-upload")
