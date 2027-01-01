@@ -274,9 +274,28 @@ class Animator:
     """One video's GPU work in ComfyUI. Use `async with Animator.open(session) as an:`; `an` is None when ComfyUI
     isn't connected (the caller falls back to pictures with a camera move)."""
 
-    def __init__(self, cfg, base: str, http: httpx.AsyncClient, kit: dict, fast: bool = True):
+    def __init__(self, cfg, base: str, http: httpx.AsyncClient, kit: dict, fast: bool = True, session=None):
         self.cfg, self.base, self.http, self.kit, self.fast = cfg, base, http, kit, fast
+        self.session = session
         self.used = False
+        self._resume: str | None = None
+
+    async def _kept(self, parts: tuple, out: Path, make):
+        """A finished clip or picture is kept (step_cache): a stopped build carries on without redoing it."""
+        from app.services import step_cache
+
+        k = step_cache.key("anim", self.fast, *parts)
+        got = await step_cache.get(self.session, k, out.suffix.lstrip("."), out) if self.session is not None else None
+        if got:
+            return got[0]
+        self._resume = k
+        try:
+            res = await make()
+        finally:
+            self._resume = None
+        if res is not None and self.session is not None:
+            await step_cache.put(self.session, k, out.suffix.lstrip("."), res)
+        return res
 
     @classmethod
     def open(cls, session):
@@ -299,12 +318,18 @@ class Animator:
 
         self.used = True
         async with LOCAL_GPU_LOCK:
-            r = await self.http.post(f"{self.base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex}, timeout=60)
-            if r.status_code >= 400:
-                from app.services.llm.discovery import readable_error
+            from app.services import local_gpu
 
-                raise AnimError(readable_error(r.status_code, r.text, f"{self.base}/prompt") or f"{r.status_code} {r.text[:300]}")
-            pid = (r.json() or {}).get("prompt_id")
+            await local_gpu.switch_to("comfy", self.session)
+            pid = await self._resumable(out)  # the same piece already sent in a run that was stopped: collect it
+            if pid is None:
+                r = await self.http.post(f"{self.base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex}, timeout=60)
+                if r.status_code >= 400:
+                    from app.services.llm.discovery import readable_error
+
+                    raise AnimError(readable_error(r.status_code, r.text, f"{self.base}/prompt") or f"{r.status_code} {r.text[:300]}")
+                pid = (r.json() or {}).get("prompt_id")
+                await self._remember_pending(out, pid)
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 await asyncio.sleep(4)
@@ -341,10 +366,49 @@ class Animator:
                     raise AnimError("the workflow finished without a result")
             raise AnimError("timed out (is the computer awake?)")
 
+    async def _resumable(self, out: Path) -> str | None:
+        """A prompt this piece already sent to ComfyUI (the run that sent it was stopped at the end of its request):
+        if ComfyUI still has it queued, running or finished, wait for it instead of making it again."""
+        if not self._resume or self.session is None:
+            return None
+        from app.services import step_cache
+
+        got = await step_cache.get(self.session, step_cache.key("pending", self._resume, out.name), "pid")
+        pid = (got[1] or {}).get("prompt_id") if got else None
+        if not pid:
+            return None
+        try:
+            h = await self.http.get(f"{self.base}/history/{pid}", timeout=20)
+            if h.is_success and (h.json() or {}).get(pid):
+                return pid
+            q = await self.http.get(f"{self.base}/queue", timeout=20)
+            if q.is_success and pid in json.dumps(q.json() or {}):
+                return pid
+        except (httpx.HTTPError, ValueError):
+            pass
+        return None
+
+    async def _remember_pending(self, out: Path, pid: str | None) -> None:
+        if not (self._resume and pid and self.session is not None):
+            return
+        import tempfile
+
+        from app.services import step_cache
+
+        with tempfile.NamedTemporaryFile("w", suffix=".pid", delete=False) as fh:
+            fh.write(pid)
+        await step_cache.put(self.session, step_cache.key("pending", self._resume, out.name), "pid", Path(fh.name),
+                             {"prompt_id": pid})
+        Path(fh.name).unlink(missing_ok=True)
+
     # -- the three jobs
     async def compose(self, refs: list[Path], prompt: str, w: int, h: int, out: Path) -> Path | None:
         if not self.kit.get("can_compose") or not refs:
             return None
+        return await self._kept(("compose", [_sha(p) for p in refs], prompt, w, h, self.kit.get("qwen_edit")), out,
+                                lambda: self._compose(refs, prompt, w, h, out))
+
+    async def _compose(self, refs: list[Path], prompt: str, w: int, h: int, out: Path) -> Path | None:
         names = [await self.upload(p) for p in refs[:3]]
         cw, ch = _fit(w, h, 1024)
         return await self.run(compose_workflow(self.kit, names, prompt, cw, ch, random.randint(1, 2**31 - 1)), out,
@@ -352,10 +416,14 @@ class Animator:
 
     async def talk(self, picture: Path, audio: Path, prompt: str, short: bool, out: Path) -> Path:
         """A lip-synced clip of the scene picture speaking / singing `audio`, as long as the audio."""
-        from app.services.media_render import probe, run_ffmpeg
-
         if not self.kit.get("can_talk"):
             raise AnimError("the lip-sync model (Wan 2.2 S2V) isn't in ComfyUI")
+        return await self._kept(("talk", _sha(picture), _sha(audio), prompt, short, self.kit.get("s2v")), out,
+                                lambda: self._talk(picture, audio, prompt, short, out))
+
+    async def _talk(self, picture: Path, audio: Path, prompt: str, short: bool, out: Path) -> Path:
+        from app.services.media_render import probe, run_ffmpeg
+
         dur = float((await probe(audio)).get("duration") or 0)
         if dur <= 0.2:
             raise AnimError("the line has no sound")
@@ -376,6 +444,12 @@ class Animator:
     async def move(self, picture: Path, seconds: float, prompt: str, short: bool, out: Path, max_pieces: int = 2) -> Path:
         """A moving clip that starts from the scene picture (about 5 s per piece, the next piece continues from the
         last frame of the one before)."""
+        n = max(1, min(max_pieces, math.ceil(seconds / (TI2V_FRAMES / TI2V_FPS) - 0.15)))
+        return await self._kept(("move", _sha(picture), n, prompt, short,
+                                 self.kit.get("ti2v") or self.kit.get("s2v")), out,
+                                lambda: self._move(picture, seconds, prompt, short, out, max_pieces))
+
+    async def _move(self, picture: Path, seconds: float, prompt: str, short: bool, out: Path, max_pieces: int = 2) -> Path:
         from app.services.media_render import run_ffmpeg
 
         if self.kit.get("can_move"):
@@ -425,17 +499,20 @@ class _AnimatorCtx:
         except Exception as e:  # noqa: BLE001
             log.info("ComfyUI not reachable for animation: %s", e)
             return None
-        self.an = Animator(cfg, base, self._http, kit, fast=(cfg.settings or {}).get("kids_quality") != "high")
+        self.an = Animator(cfg, base, self._http, kit, fast=(cfg.settings or {}).get("kids_quality") != "high",
+                           session=self.session)
         return self.an
 
     async def __aexit__(self, *exc):
         if self._http is not None:
-            if self.an is not None and self.an.used and not (self.an.cfg.settings or {}).get("keep_loaded"):
-                from app.services.image_gen import comfy_free
-
-                await comfy_free(self._http, self.an.base)  # give the GPU back to the voice server
             await self._http.__aexit__(*exc)
         return False
+
+
+def _sha(p: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:24]
 
 
 def _fit(w: int, h: int, side: int) -> tuple[int, int]:

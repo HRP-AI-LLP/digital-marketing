@@ -248,8 +248,16 @@ async def speak_as(session: AsyncSession, c: dict | None, text: str, lang: str, 
     if not spoken:
         raise tts.TtsError("There's nothing to say in this line.")
     voice, pitch, rate = edge_voice(c, lang)
+    from app.services import step_cache
+
+    ck = step_cache.key("line", spoken, voice, pitch, rate)
+    kept = await step_cache.get(session, ck, "mp3", out)  # the same audio again, so its lip-synced clip is reused too
+    if kept:
+        return tts.TtsResult(path=out, duration=float(kept[1].get("duration") or 1.0), provider="edge_tts",
+                             voice=f"{voice} {pitch}", words=[])
     words = await tts._edge(spoken, voice, out, rate=rate, pitch=pitch)
     dur = float((await probe(out)).get("duration") or 0) or (words[-1].end if words else 1.0)
+    await step_cache.put(session, ck, "mp3", out, {"duration": dur})
     return tts.TtsResult(path=out, duration=dur, provider="edge_tts", voice=f"{voice} {pitch}", words=words)
 
 

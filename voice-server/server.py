@@ -62,17 +62,89 @@ def tlog(msg: str) -> None:
         pass
 _model = None
 _device = "cpu"
+_last_use = [0.0]
+# Only what is in use stays on the GPU: Chatterbox loads when a voice-over is asked for and unloads after this many
+# idle seconds (or at once when the studio needs the GPU for pictures or video: POST /unload).
+VOICE_IDLE_S = int(os.environ.get("VOICE_IDLE_SECONDS", "240"))
+# ComfyUI is asked to let go of its models after this many seconds with nothing to do.
+COMFY_IDLE_S = int(os.environ.get("COMFY_IDLE_SECONDS", "300"))
 
 
 def model():
     global _model, _device
+    _last_use[0] = time.time()
     if _model is None:
         import torch
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
         _device = "cuda" if torch.cuda.is_available() else "cpu"
+        t0 = time.time()
         _model = ChatterboxMultilingualTTS.from_pretrained(device=_device)
+        tlog(f"loaded Chatterbox on {_device} in {time.time() - t0:.0f}s")
     return _model
+
+
+def unload_model(reason: str) -> bool:
+    """Take Chatterbox off the GPU (never in the middle of a take). True when it was loaded and is now gone."""
+    global _model
+    if _model is None or not _lock.acquire(blocking=False):
+        return False
+    try:
+        _model = None
+        import gc
+
+        gc.collect()
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        tlog(f"unloaded Chatterbox ({reason}); {(_free_gb() or 0):.1f} GB of the GPU free")
+        return True
+    finally:
+        _lock.release()
+
+
+def _comfy_stats(base: str) -> tuple[bool, float] | None:
+    """(queue empty, GB ComfyUI holds on the GPU) or None when ComfyUI isn't there."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{base}/queue", timeout=3) as r:
+            q = json.loads(r.read() or b"{}")
+        with urllib.request.urlopen(f"{base}/system_stats", timeout=3) as r:
+            st = json.loads(r.read() or b"{}")
+        held = sum(float(d.get("torch_vram_total") or 0) for d in st.get("devices") or []) / 2**30
+        return (not q.get("queue_running") and not q.get("queue_pending")), held
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _housekeeping() -> None:
+    """Every 30 s: unload Chatterbox when idle, and ask ComfyUI to free its models when it has been idle a while."""
+    comfy_idle_since: dict[str, float] = {}
+    while True:
+        time.sleep(30)
+        try:
+            if _model is not None and time.time() - _last_use[0] > VOICE_IDLE_S and not _busy:
+                unload_model(f"idle for {VOICE_IDLE_S // 60} min")
+            for u in COMFY_URLS:
+                st = _comfy_stats(u)
+                if st is None:
+                    continue
+                idle, held = st
+                if not idle:
+                    comfy_idle_since.pop(u, None)
+                    break
+                since = comfy_idle_since.setdefault(u, time.time())
+                if held > 0.3 and time.time() - since > COMFY_IDLE_S:
+                    if _post(f"{u}/free", {"unload_models": True, "free_memory": True}):
+                        tlog(f"ComfyUI idle for {COMFY_IDLE_S // 60} min: asked it to free {held:.1f} GB")
+                    comfy_idle_since[u] = time.time()
+                break
+        except Exception as e:  # noqa: BLE001 - housekeeping must never stop
+            print(f"housekeeping: {e}")
 
 
 def device_name() -> str:
@@ -341,6 +413,7 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
                 parts += [wav.squeeze(0).detach().cpu().numpy().astype(np.float32), gap]
         finally:
             _busy.clear()
+            _last_use[0] = time.time()
             _lock.release()
         if not parts and pieces:
             raise RuntimeError(f"none of the {len(pieces)} sentences could be spoken (first: {failed[:1]})")
@@ -354,6 +427,26 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
     buf = io.BytesIO()
     sf.write(buf, audio, sr, format="WAV", subtype="PCM_16")
     return buf.getvalue()
+
+
+class UnloadIn(BaseModel):
+    helpers: bool = False  # also the 3D helpers (pictures and video need the whole GPU)
+
+
+@app.post("/unload")
+def unload(body: UnloadIn | None = None):
+    """The studio needs the GPU for something else (pictures, video, 3D): let go of the voice models now. They load
+    again, in seconds, with the next voice-over."""
+    done = []
+    if unload_model("the studio needs the GPU"):
+        done.append("chatterbox")
+    if _post(f"{INDICF5}/unload"):
+        done.append("indicf5")
+    if body and body.helpers:
+        for name, (base, _folder) in MODELS_3D.items():
+            if _post(f"{base}/unload"):
+                done.append(name)
+    return {"ok": True, "unloaded": done, "gpu": gpu_info()}
 
 
 @app.get("/health")
@@ -370,6 +463,7 @@ def health():
             "busy": ({"seconds": round(time.time() - _busy["since"]), "chars": _busy.get("chars"),
                       "engine": _busy.get("engine")} if _busy.get("since") else None),
             "waiting": _waiting[0], "indicf5_resting": max(0, round(_indic_off_until[0] - time.time())),
+            "chatterbox_loaded": _model is not None, "unloads_after_idle_s": VOICE_IDLE_S,
             "gpu": gpu_info()}
 
 
@@ -538,7 +632,8 @@ if __name__ == "__main__":
     import uvicorn
 
     if not FAKE:
-        print("Loading Chatterbox Multilingual (the first start downloads about 2 GB)...")
-        model()
-        print(f"Ready on {device_name()}.")
+        # Nothing is loaded at start: each model loads when it is needed and unloads when idle (see _housekeeping)
+        print(f"Ready on {device_name()}. Chatterbox loads with the first voice-over and unloads after "
+              f"{VOICE_IDLE_S // 60} idle minutes.")
+        threading.Thread(target=_housekeeping, daemon=True).start()
     uvicorn.run(app, host=HOST, port=PORT)

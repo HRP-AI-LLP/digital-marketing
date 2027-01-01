@@ -19,6 +19,7 @@ import logging
 import random
 import time
 import uuid
+from pathlib import Path
 from dataclasses import dataclass
 
 import httpx
@@ -410,8 +411,8 @@ def _comfy_reachable(base: str) -> None:
 
 
 async def comfy_free(http: httpx.AsyncClient, base: str) -> None:
-    """Ask ComfyUI to unload its models after a job, so the computer's GPU memory is free for the voice server and the
-    3D helpers (with a full GPU, the voice-over slows to a crawl). Turn off with the setting keep_loaded."""
+    """Ask ComfyUI to unload its models. Normally done only when another model family needs the GPU (local_gpu), so
+    consecutive pictures load the model once; the setting free_after_each frees after every job instead."""
     try:
         await http.post(f"{base}/free", json={"unload_models": True, "free_memory": True}, timeout=15)
     except Exception:  # noqa: BLE001 - only a courtesy
@@ -426,6 +427,10 @@ async def _comfyui(cfg, model, prompt, negative, width, height, seed) -> bytes:
     from app.services.llm.discovery import access_headers
 
     async with LOCAL_GPU_LOCK, http_client(60, headers=access_headers(cfg)) as http:
+        from app.services import local_gpu
+
+        local_gpu.remember("comfy", base, access_headers(cfg))
+        await local_gpu.switch_to("comfy")
         if raw.strip():
             wf = comfy_workflow(raw, prompt, negative, w, h, seed)
         else:  # no workflow pasted: the built-in one for the chosen model
@@ -451,7 +456,7 @@ async def _comfyui(cfg, model, prompt, negative, width, height, seed) -> bytes:
                                                                     "subfolder": img.get("subfolder", ""),
                                                                     "type": img.get("type", "output")})
                         _raise_for(vr, cfg.name)
-                        if not (cfg.settings or {}).get("keep_loaded"):
+                        if (cfg.settings or {}).get("free_after_each"):
                             await comfy_free(http, base)
                         return vr.content
                 if status.get("completed"):
@@ -726,6 +731,17 @@ async def generate(session: AsyncSession, prompt: str, width: int, height: int, 
 
     chain, _ = await health.order_chain(session, chain)
     negative = negative if negative is not None else NEGATIVE
+    # a picture asked for with a fixed seed is the same picture every time: keep it, so a stopped video build that
+    # carries on (or "make again") never draws it twice (see step_cache)
+    from app.services import step_cache
+
+    ck = step_cache.key("img", prompt, negative, width, height, seed, bool(check_people)) if seed is not None else None
+    if ck:
+        kept = await step_cache.get(session, ck, "png")
+        if kept:
+            m = kept[1]
+            return GeneratedImage(kept[0].read_bytes(), m.get("provider") or "cache", uuid.UUID(m["provider_id"]) if m.get("provider_id") else uuid.uuid4(),
+                                  m.get("model") or "", prompt, negative)
     seed = seed if seed is not None else random.randint(1, 2**31 - 1)
     errors: list[str] = []
     for cfg, model in chain:
@@ -763,6 +779,13 @@ async def generate(session: AsyncSession, prompt: str, width: int, height: int, 
         await _log_usage(session, cfg, model, task, ok=True, error=None, latency=int((time.perf_counter() - t0) * 1000))
         await session.flush()
         await health.record_success(cfg, model)
+        if ck:
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as fh:
+                fh.write(data)
+            await step_cache.put(session, ck, "png", Path(fh.name), {"provider": cfg.provider, "provider_id": str(cfg.id), "model": model})
+            Path(fh.name).unlink(missing_ok=True)
         return GeneratedImage(data, cfg.provider, cfg.id, model, prompt, negative)
     await session.flush()
     raise ImageGenError("All image providers failed. " + " | ".join(errors))

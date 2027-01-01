@@ -56,7 +56,7 @@ def _speak(body: SpeakIn) -> bytes:
 
 
 # ---- GPU sharing: loaded on the first Hindi sentence, freed after some idle minutes or when the voice server asks
-IDLE_S = int(os.environ.get("INDICF5_IDLE_SECONDS", "600"))
+IDLE_S = int(os.environ.get("INDICF5_IDLE_SECONDS", "300"))
 _last_use = [0.0]
 
 

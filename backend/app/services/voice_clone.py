@@ -357,6 +357,14 @@ def delete_files(prof: VoiceProfile) -> None:
         storage.delete(s.get("path"))
         storage.delete(s.get("raw_path"))
     storage.delete(prof.reference_path)
+    from app.services import step_cache
+
+    step_cache.drop_tag(str(prof.organization_id), voice_tag(prof))  # nothing spoken in this voice is kept
+
+
+def voice_tag(prof: VoiceProfile) -> str:
+    """Groups the kept voice-over pieces spoken in this voice (see step_cache), so they go with the voice."""
+    return f"voice-{prof.id.hex[:16]}"
 
 
 async def as_in_video(wav: Path, out: Path, music: Path | None) -> None:
@@ -536,6 +544,13 @@ async def _tts_request(c: httpx.AsyncClient, cfg: ProviderConfig, body: dict, de
     from app.services.llm.client import LOCAL_GPU_LOCK
 
     async with LOCAL_GPU_LOCK:
+        from app.services import local_gpu
+
+        try:
+            local_gpu.remember("voice", _base(cfg), _headers(cfg))
+        except Exception:  # noqa: BLE001 - only used to ask it to unload later
+            pass
+        await local_gpu.switch_to("voice")
         return await _tts_request_unlocked(c, cfg, body, deadline)
 
 

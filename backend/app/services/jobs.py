@@ -13,6 +13,7 @@ import os
 import socket
 import traceback
 import uuid
+import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -61,10 +62,20 @@ TIME_LIMITS = {
     "products.analyse": 12 * 60, "products.ideas": 10 * 60, "demos.capture": 20 * 60,
 }
 DEFAULT_TIME_LIMIT = 45 * 60
+# Jobs that keep what they finish (step_cache) and so may be stopped at the end of a cloud request and carry on in the
+# next one, instead of being cut off there and counted as a failed attempt.
+RESUMABLE = frozenset({"post.generate", "media.generate", "kids.character_picture"})
+MAX_CONTINUATIONS = 10  # about 5 hours of requests; after that it counts as a normal timeout
+REQUEST_MARGIN_S = 45.0  # stop this long before the request would be cut off
+MIN_WINDOW_S = 20.0
 
 
 def time_limit(kind: str) -> int:
     return TIME_LIMITS.get(kind, DEFAULT_TIME_LIMIT)
+
+
+class _Continue(Exception):
+    """A resumable job reached the end of its cloud request: it is queued again and carries on."""
 
 
 class JobTimeout(Exception):
@@ -413,17 +424,29 @@ class Worker:
                     session.info["bypass_rls"] = True
                 ctx = JobContext(job.id, job.kind, job.organization_id, job.payload or {}, session, job.attempts)
                 token = mark_job_session(session)
+                limit, window = time_limit(job.kind), None
+                ends = REQUEST_ENDS.get()
+                if ends is not None and job.kind in RESUMABLE and ends - time.monotonic() - REQUEST_MARGIN_S < limit:
+                    window = max(MIN_WINDOW_S, ends - time.monotonic() - REQUEST_MARGIN_S)  # stop before it's cut off
                 try:
-                    result = await asyncio.wait_for(fn(ctx), timeout=time_limit(job.kind))
+                    result = await asyncio.wait_for(fn(ctx), timeout=window or limit)
                 except TimeoutError as e:
-                    raise JobTimeout(f"Stopped after {time_limit(job.kind) // 60} min without finishing (a service didn't "
-                                     "answer). It will be retried.") from e
+                    if window is not None and int((job.payload or {}).get("_runs") or 0) < MAX_CONTINUATIONS:
+                        raise _Continue() from e
+                    raise JobTimeout(f"Stopped after {(window or limit) // 60:.0f} min without finishing (a service "
+                                     "didn't answer). It will be retried.") from e
                 finally:
                     unmark_job_session(token)
                 await session.commit()
             await self._finish(job.id, status="done", result=result or {}, error=None, finished_at=datetime.now(UTC), progress=None)
             self._done_ids.append(job.id)
             del self._done_ids[:-1000]
+        except _Continue:
+            runs = int((job.payload or {}).get("_runs") or 0) + 1
+            log.info("job %s %s carries on in the next run (%s)", job.kind, job.id, runs)
+            await self._finish(job.id, status="queued", attempts=max(0, job.attempts - 1), locked_at=None, locked_by=None,
+                               run_after=datetime.now(UTC) + timedelta(seconds=5), payload={**(job.payload or {}), "_runs": runs},
+                               progress=f"Carrying on in the next run (part {runs + 1}); the finished parts are kept")
         except WaitForNetwork as w:
             await self._finish(job.id, status="queued", attempts=max(0, job.attempts - 1), locked_at=None,
                                locked_by=None, run_after=datetime.now(UTC) + timedelta(seconds=w.delay),

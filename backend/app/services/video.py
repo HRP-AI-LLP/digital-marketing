@@ -314,6 +314,11 @@ async def replicate_generate(session: AsyncSession, prompt: str, out: Path, *, a
     chain, _ = await health.order_chain(session, await video_chain(session))
     if not chain:
         raise VideoError("No AI video provider is set up.")
+    from app.services import step_cache
+
+    ck = step_cache.key("clip", prompt, aspect_ratio)
+    if await step_cache.get(session, ck, "mp4", out):  # made in an earlier, stopped run: not made (or paid) twice
+        return out
     errors: list[str] = []
     for cfg, model in chain:
         if await over_budget(session, cfg):
@@ -329,6 +334,7 @@ async def replicate_generate(session: AsyncSession, prompt: str, out: Path, *, a
             errors.append(f"{cfg.name} ({model}): {(v.reason + '. ') if v.reason else ''}{str(e)[:200]}")
             continue
         await health.record_success(cfg, model)
+        await step_cache.put(session, ck, "mp4", result)
         return result
     raise VideoError("All AI video providers failed. " + " | ".join(errors))
 
@@ -461,6 +467,10 @@ async def _comfy_one(session: AsyncSession, cfg: ProviderConfig, model: str, pro
     ok, err = False, None
     try:
         async with LOCAL_GPU_LOCK, http_client(60, headers=access_headers(cfg)) as http:
+            from app.services import local_gpu
+
+            local_gpu.remember("comfy", base, access_headers(cfg))
+            await local_gpu.switch_to("comfy", session)
             if raw.strip():
                 wf = comfy_workflow(raw, prompt, "", 480 if portrait else 832, 832 if portrait else 480, seed)
             else:
@@ -499,10 +509,10 @@ async def _comfy_one(session: AsyncSession, cfg: ProviderConfig, model: str, pro
                                              "use SaveWEBM or Video Combine (mp4) in it.")
                         await run_ffmpeg(["-i", str(raw_clip), "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                                           "-movflags", "+faststart", str(out)])
-                        if not (cfg.settings or {}).get("keep_loaded"):
+                        if (cfg.settings or {}).get("free_after_each"):
                             from app.services.image_gen import comfy_free
 
-                            await comfy_free(http, base)  # Wan is large: give the GPU back to the voice server
+                            await comfy_free(http, base)
                         ok = True
                         return out
                 if st.get("completed"):

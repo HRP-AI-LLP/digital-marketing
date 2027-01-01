@@ -129,11 +129,20 @@ async def comfy_song(session: AsyncSession, lyrics: list[str], tags: str, second
     if cfg is None:
         return None
     base = image_gen._base(cfg)
+    from app.services import step_cache
+
+    ck = step_cache.key("song", lyrics, tags, round(seconds, 1))
+    if await step_cache.get(session, ck, "wav", out):
+        return out
     from app.core.db import release
 
     await release(session)
     try:
         async with image_gen.LOCAL_GPU_LOCK, image_gen.http_client(60, headers=access_headers(cfg)) as http:
+            from app.services import local_gpu
+
+            local_gpu.remember("comfy", base, access_headers(cfg))
+            await local_gpu.switch_to("comfy", session)
             r = await http.get(f"{base}/object_info/CheckpointLoaderSimple")
             if r.status_code >= 400:
                 return None
@@ -170,8 +179,7 @@ async def comfy_song(session: AsyncSession, lyrics: list[str], tags: str, second
                             from app.services.media_render import run_ffmpeg
 
                             await run_ffmpeg(["-y", "-i", str(raw), "-ac", "2", "-ar", "44100", str(out)])
-                            if not (cfg.settings or {}).get("keep_loaded"):
-                                await image_gen.comfy_free(http, base)
+                            await step_cache.put(session, ck, "wav", out)
                             return out
                 if st.get("completed"):
                     return None

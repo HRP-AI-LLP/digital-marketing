@@ -69,6 +69,9 @@ async def glb_from_image(session: AsyncSession, image: bytes, remove_background:
 
         async with LOCAL_GPU_LOCK, httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15),
                                                       headers=voice_clone._headers(cfg)) as c:
+            from app.services import local_gpu
+
+            await local_gpu.switch_to("3d", session)
             params = {"remove_background": str(remove_background).lower()}
             if engine:
                 params["engine"] = engine

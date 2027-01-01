@@ -258,7 +258,14 @@ async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice:
     if prof is None or cfg is None:
         return None
     from app.core.db import release
+    from app.services import step_cache
 
+    provider = "elevenlabs" if prof.engine == "elevenlabs" else "voice_clone"
+    ck = step_cache.key("tts", text, voice_clone.voice_id(prof), prof.engine, tag=voice_clone.voice_tag(prof))
+    kept = await step_cache.get(session, ck, "mp3", out_path)
+    if kept:  # spoken before (a stopped build carrying on, or "make again"): no GPU time spent twice
+        duration = float(kept[1].get("duration") or 0) or len(text) / 14
+        return TtsResult(out_path, duration, provider, prof.name, _estimate_words(text, duration))
     await release(session)
     t0 = time.perf_counter()
     wav = out_path.with_suffix(".custom.wav")
@@ -284,7 +291,7 @@ async def _custom_voice(session: AsyncSession, text: str, out_path: Path, voice:
         wav.unlink(missing_ok=True)
     await _usage(session, cfg, "voice_clone", prof.name, ok=True, units=int(round(duration)),
                  latency=int((time.perf_counter() - t0) * 1000))
-    provider = "elevenlabs" if prof.engine == "elevenlabs" else "voice_clone"
+    await step_cache.put(session, ck, "mp3", out_path, {"duration": duration})
     return TtsResult(out_path, duration, provider, prof.name, _estimate_words(text, duration))
 
 

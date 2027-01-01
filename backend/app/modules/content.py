@@ -565,3 +565,18 @@ async def post_audit_run() -> None:
             await post_audit_for(org_id)
         except Exception:
             log.exception("post audit failed for org %s", org_id)
+
+
+@periodic(24 * 3600, "step_cache_prune")
+async def step_cache_prune() -> None:
+    """Remove kept video pieces (voice lines, pictures, clips) older than a few days: they only exist so a stopped
+    build can carry on, or "make again" reuses them."""
+    import asyncio
+
+    from app.core.db import platform_session
+    from app.services import step_cache
+
+    async with platform_session() as s:
+        orgs = [str(o) for o in (await s.scalars(select(Organization.id))).all()]
+    for org in orgs:
+        await asyncio.to_thread(step_cache.prune, org)
