@@ -86,7 +86,20 @@ async def list_jobs(kind: str | None = None, status_: str | None = None, status:
         q = q.where(Job.finished_at >= since)
     order = Job.finished_at.desc().nulls_last() if st == "failed" else Job.created_at.desc()
     rows = (await ctx.session.scalars(q.order_by(order).limit(min(limit, 200)))).all()
-    return [job_out(j) for j in rows if _allowed(ctx, j.kind, AREA_PERMS)]
+    from app.services import duplicates
+
+    hide = await duplicates.hidden_failed_job_ids(ctx.session, rows)  # failed, but the post is live now
+    return [job_out(j) for j in rows if _allowed(ctx, j.kind, AREA_PERMS) and j.id not in hide]
+
+
+@router.post("/tidy")
+async def tidy_tasks(ctx: Context = Depends(require("content.approve"))):
+    """Tidy up now: remove duplicate and stale tasks of this organisation (see services/task_tidy.py)."""
+    from app.services import task_tidy
+
+    out = await task_tidy.tidy(ctx.session, ctx.org_id)
+    await ctx.session.commit()
+    return out
 
 
 @router.get("/counts")
@@ -103,7 +116,21 @@ async def job_counts(kind: str | None = None, status: str | None = None, since: 
         q = q.where(Job.finished_at >= since)
     by_status: dict[str, int] = {}
     by_kind: dict[str, int] = {}
+    from app.services import duplicates
+
+    failed_posts = (await ctx.session.scalars(select(Job).where(
+        Job.organization_id == ctx.org_id, Job.status == "failed",
+        Job.kind.in_(("post.generate", "post.publish", "media.generate"))))).all()
+    hidden = await duplicates.hidden_failed_job_ids(ctx.session, list(failed_posts))
+    hidden_kinds: dict[str, int] = {}
+    for j in failed_posts:
+        if j.id in hidden:
+            hidden_kinds[j.kind] = hidden_kinds.get(j.kind, 0) + 1
     for k, st, n in (await ctx.session.execute(q.group_by(Job.kind, Job.status))).all():
+        if st == "failed":
+            n -= hidden_kinds.pop(k, 0)
+            if n <= 0:
+                continue
         if not _allowed(ctx, k, AREA_PERMS):
             continue
         by_status[st] = by_status.get(st, 0) + n
@@ -148,6 +175,8 @@ async def video_queue(ctx: Context = Depends(get_context)):
         except (ValueError, TypeError):
             p = None
         if p is None or p.post_type != "video" or p.status == "skipped":
+            continue
+        if j.status == "failed" and p.status == "published":  # failed once, but it's live now: not a failure
             continue
         m = p.meta or {}
         if not everything and not m.get("kids_episode_id"):
@@ -279,6 +308,75 @@ async def get_job(job_id: uuid.UUID, ctx: Context = Depends(get_context)):
     if j is None or not (_allowed(ctx, j.kind, AREA_PERMS) or j.created_by == ctx.user.id):
         raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Task not found.")
     return job_out(j)
+
+
+class BulkIn(BaseModel):
+    action: str = Field(pattern="^(recreate_publish|retry|delete)$")
+    job_ids: list[uuid.UUID] = Field(default_factory=list, max_length=500)
+    all_failed: bool = False  # every failed task of this organisation instead of job_ids
+
+
+@router.post("/bulk")
+async def bulk(body: BulkIn, ctx: Context = Depends(get_context)):
+    """Several failed tasks at once:
+    recreate_publish: a failed post task makes its post again (video / image, or the whole post if it has no text) and
+    publishes it on its own once it's ready and passes the checks; if the account's daily limit is used up it goes out
+    after the limit resets; a post already live is skipped (never made twice). Other tasks are run again.
+    retry: run the tasks again as they were. delete: remove them from the list."""
+    from app.models import Post
+    from app.services import content_actions
+
+    q = select(Job).where(Job.status.in_(("failed", "cancelled")))
+    q = q if body.all_failed else q.where(Job.id.in_(body.job_ids or [uuid.uuid4()]))
+    jobs = (await ctx.session.scalars(q.order_by(Job.created_at))).all()
+    out = {"done": 0, "skipped": 0, "messages": []}
+    seen_posts: set[str] = set()
+    for j in jobs:
+        if not _allowed(ctx, j.kind, RETRY_PERMS):
+            out["skipped"] += 1
+            continue
+        if body.action == "delete":
+            await ctx.session.delete(j)
+            out["done"] += 1
+            continue
+        pid = (j.payload or {}).get("post_id")
+        if body.action == "recreate_publish" and pid and j.kind in ("post.generate", "post.publish", "media.generate"):
+            if pid in seen_posts:  # several failed tasks of one post: it's made once
+                await ctx.session.delete(j)
+                continue
+            seen_posts.add(pid)
+            if "content.create" not in ctx.permissions:
+                out["skipped"] += 1
+                continue
+            post = await ctx.session.get(Post, uuid.UUID(str(pid)))
+            if post is None:
+                await ctx.session.delete(j)
+                out["skipped"] += 1
+                continue
+            try:
+                if (post.text or "").strip():
+                    msg = await content_actions.remake_media_by_id(ctx.session, post.id, ctx.user, "app",
+                                                                   publish="content.approve" in ctx.permissions)
+                else:
+                    msg = await content_actions.regenerate_by_id(ctx.session, post.id, ctx.user, "app",
+                                                                 note="Made again from Background tasks.")
+                    if post.status != "skipped" and "content.approve" in ctx.permissions:
+                        post.meta = {**(post.meta or {}), "publish_when_ready": True}
+                        post.mode = "full_auto"
+            except ValueError as e:
+                out["skipped"] += 1
+                out["messages"].append(f"{post.title or post.topic or 'A post'}: {e}")
+                continue
+            if "already published" in (msg or ""):
+                out["messages"].append(f"{post.title or post.topic or 'A post'}: already published, not made again")
+            await ctx.session.delete(j)  # the new task replaces this failure
+            out["done"] += 1
+            continue
+        j.status, j.run_after, j.attempts, j.error = "queued", datetime.now(UTC), 0, None
+        out["done"] += 1
+    await ctx.session.commit()
+    out["messages"] = out["messages"][:20]
+    return out
 
 
 @router.post("/{job_id}/retry")

@@ -1244,6 +1244,10 @@ async def _rewrite(ctx: Context, p: Post, *, publish: bool, note: str | None, sl
     REWRITE_GAP apart per account (`slots` remembers the last time given to each account in this request)."""
     if p.status not in REWRITABLE:
         raise ValueError(f"A post that is {p.status.replace('_', ' ')} can't be written again.")
+    from app.services import duplicates
+
+    if msg := await duplicates.already_out_message(ctx.session, p):
+        return msg
     msg = await content_actions.regenerate_by_id(ctx.session, p.id, ctx.user, "app", note=note or REWRITE_NOTE)
     p = await _post(ctx, p.id)
     now = svc.now_utc()

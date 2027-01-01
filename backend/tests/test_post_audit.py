@@ -18,15 +18,16 @@ async def _published(oid, acc, **kw) -> Post:
                                title="Python #6", text="Lesson six.", hashtags=[], media_ids=[], qa={},
                                published_at=datetime.now(UTC) - timedelta(hours=kw.pop("hours_ago", 2)),
                                external_id=kw.pop("ext", "vid123"), external_url="https://www.youtube.com/watch?v=vid123",
-                               meta={"course_id": "c1", "lesson": 6, "lesson_script": [{"kind": "title"}]}, **kw))
+                               meta={"course_id": "c1", "lesson": kw.pop("lesson", 6), "lesson_script": [{"kind": "title"}]},
+                               **kw))
 
 
 async def test_audit_replaces_and_lists_what_cant_be_deleted(client, monkeypatch):
     o = await new_org(client)
     yt = await mk_account(o["id"], "youtube", name="HRP AI YouTube")
     bad = await _published(o["id"], yt)
-    old = await _published(o["id"], yt, hours_ago=80, ext="old1")  # outside the 48 h window
-    good = await _published(o["id"], yt, ext="good1")
+    old = await _published(o["id"], yt, hours_ago=80, ext="old1", lesson=5)  # outside the 48 h window
+    good = await _published(o["id"], yt, ext="good1", lesson=7)  # another lesson (a copy of lesson 6 would be removed)
 
     async def fake_check(session, post):
         return ["the sound is silent (no voice-over can be heard)"] if post.id == bad.id else []

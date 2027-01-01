@@ -529,7 +529,7 @@ function SeriesView() {
     onSuccess: (r) => setPlanJob(r.job_id) });
   const write = useMutation({ mutationFn: (b: { eid: string; make: boolean }) => api<{ job_id: string }>(`/kids/series/${sid}/episodes/${b.eid}/write`, { method: "POST", json: { make: b.make } }),
     onSuccess: (r, b) => { setWriteJobs((x) => ({ ...x, [b.eid]: r.job_id })); refresh(); } });
-  const make = useMutation({ mutationFn: (eid: string) => api<{ created: number; skipped: string[] }>(`/kids/series/${sid}/episodes/${eid}/make`, { method: "POST" }), onSuccess: refresh });
+  const make = useMutation({ mutationFn: (eid: string) => api<{ created: number; skipped: string[]; message?: string }>(`/kids/series/${sid}/episodes/${eid}/make`, { method: "POST" }), onSuccess: refresh });
   const del = useMutation({ mutationFn: () => api(`/kids/series/${sid}`, { method: "DELETE" }), onSuccess: () => { refresh(); nav("/kids"); } });
   if (q.isLoading || !q.data) return <Spinner />;
   const s = q.data;
@@ -550,7 +550,7 @@ function SeriesView() {
         </div>
         <div className="mt-2"><JobNote jobId={planJob} label="Planning episodes…" onDone={() => { setPlanJob(null); refresh(); }} /></div>
         {(make.error || write.error || plan.error) && <div className="mt-2"><Alert>{((make.error || write.error || plan.error) as Error).message}</Alert></div>}
-        {make.data && <div className="mt-2"><Alert tone="info">{make.data.created} videos are being made on your computer.{make.data.skipped.length ? ` Skipped: ${make.data.skipped.join("; ")}` : ""}</Alert></div>}
+        {make.data && <div className="mt-2"><Alert tone="info">{make.data.message ?? `${make.data.created} videos are being made on your computer.`}{!make.data.message && make.data.skipped.length ? ` Skipped: ${make.data.skipped.join("; ")}` : ""}</Alert></div>}
         {s.episodes.length === 0 ? <p className="mt-3 text-sm text-muted">Episodes are being planned…</p> : (
           <ul className="mt-3 divide-y divide-line">
             {s.episodes.map((e) => {
@@ -575,7 +575,7 @@ function SeriesView() {
                       {e.status === "idea" && <Button className="h-8 px-3 text-sm" disabled={!!writeJobs[e.id]}
                         onClick={() => write.mutate({ eid: e.id, make: true })}>Write & make videos</Button>}
                       {(e.status === "scripted" || e.status === "made") && <Button className="h-8 px-3 text-sm" disabled={make.isPending}
-                        onClick={() => { if (e.status !== "made" || confirm("Make this episode's videos again? Unpublished ones are replaced.")) make.mutate(e.id); }}>
+                        onClick={() => { if (e.status !== "made" || confirm("Make this episode's videos again? Videos already published with their sound and picture in order are kept and not made again; unfinished ones are replaced.")) make.mutate(e.id); }}>
                         <RefreshCw size={14} /> {e.status === "made" ? "Make again" : "Make videos"}</Button>}
                     </div>
                   )}

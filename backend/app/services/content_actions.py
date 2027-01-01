@@ -173,6 +173,10 @@ async def remake_media_by_id(session: AsyncSession, post_id: str | uuid.UUID, us
         return "This post is already being made."
     if post.status not in REMAKABLE:
         raise ValueError(f"A post that is {post.status.replace('_', ' ')} can't be made again.")
+    from app.services import duplicates
+
+    if msg := await duplicates.already_out_message(session, post):
+        return msg
     if not (post.text or "").strip():
         return await regenerate_by_id(session, post_id, user, via, note="Make the post again.")
     meta = dict(post.meta or {})
@@ -203,6 +207,10 @@ async def regenerate_by_id(session: AsyncSession, post_id: str | uuid.UUID, user
         return "A new version is already being written."
     if post.status not in REGENERATABLE:
         raise ValueError(f"A post that is {post.status.replace('_', ' ')} can't be regenerated.")
+    from app.services import duplicates
+
+    if msg := await duplicates.already_out_message(session, post):
+        return msg
     meta = dict(post.meta or {})
     meta["regenerate_note"] = (note or "").strip()[:500] or "The previous version wasn't good enough."
     if post.rejection_reason and post.rejection_reason not in (meta.get("avoid") or []):

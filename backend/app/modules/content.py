@@ -105,6 +105,12 @@ async def generate(ctx: JobContext) -> dict | None:
         return {"skipped": "The post no longer exists."}
     if post.status not in ("planned", "generating"):
         return {"skipped": f"Post is {post.status}."}
+    from app.services import duplicates
+
+    twin = await duplicates.skip_if_published(s, post)
+    if twin is not None:  # this lesson / episode / correction is already live and fine: no GPU time spent on it again
+        await s.commit()
+        return {"skipped": f"Already published: {twin.external_url}", "duplicate_of": str(twin.id)}
     post_id = post.id
     post.status = "generating"
     await s.commit()
@@ -169,6 +175,13 @@ async def publish(ctx: JobContext) -> dict | None:
         return {"skipped": "Already published."}
     if post.status not in ("scheduled", "approved", "publishing"):
         return {"skipped": f"Post is {post.status}."}
+    if post.status != "publishing":
+        from app.services import duplicates
+
+        twin = await duplicates.skip_if_published(ctx.session, post)
+        if twin is not None:  # a last check: the same video went out meanwhile
+            await ctx.session.commit()
+            return {"skipped": f"Already published: {twin.external_url}", "duplicate_of": str(twin.id)}
     org_id = post.organization_id
     label = svc.platform_of(post.platform).label
     account = await svc.account_for(s, post)
@@ -179,6 +192,22 @@ async def publish(ctx: JobContext) -> dict | None:
         await _notify(org_id, "post_failed", f"A {label} post couldn't be published", post.error, link=f"/posts/{post.id}")
         await _hook("post.failed", post)
         return {"status": "failed"}
+
+    until = (account.settings or {}).get("daily_limit_until")
+    if until and post.status != "publishing":
+        try:
+            until_dt = datetime.fromisoformat(until)
+        except ValueError:
+            until_dt = None
+        if until_dt and until_dt > datetime.now(UTC):  # today's limit on this account is used up: tomorrow, no retry
+            waiting = await s.scalar(select(func.count()).select_from(Post).where(
+                Post.social_account_id == account.id, Post.status == "scheduled", Post.id != post.id,
+                Post.scheduled_at >= until_dt, Post.scheduled_at < until_dt + timedelta(hours=12)))
+            post.status, post.scheduled_at = "scheduled", until_dt + timedelta(minutes=20 * (waiting or 0))
+            svc.add_activity(s, post, "publish_waiting", f"{account.name}'s daily posting limit is used up: it goes out "
+                                                         "after the limit resets.")
+            await s.commit()
+            return {"status": "scheduled", "daily_limit": True}
 
     from app.services import kids as _kids
 
@@ -275,10 +304,15 @@ async def publish(ctx: JobContext) -> dict | None:
             # The platform refused this one post (e.g. Pinterest flagged the linked site): a person posts it.
             post.meta = {**{k: v for k, v in (post.meta or {}).items() if k != "publish_job"}, "manual_reason": "platform_refused"}
             return await _to_manual(ctx, post, account, msg)
-        if getattr(e, "daily_limit", False):
-            # The platform's daily limit is used up (YouTube: about midnight US Pacific): post after it resets
+        from app.services.social.common import is_daily_limit
+
+        if getattr(e, "daily_limit", False) or is_daily_limit(msg):
+            # The account's daily limit is used up (YouTube: about midnight US Pacific; others: 24 hours): it goes
+            # out the next day, on its own, instead of failing
             post.status = "scheduled"
-            post.scheduled_at = svc.after_daily_reset(datetime.now(UTC))
+            post.scheduled_at = svc.after_daily_reset(datetime.now(UTC), post.platform)
+            if account is not None:  # the account's other posts today wait too, without trying
+                account.settings = {**(account.settings or {}), "daily_limit_until": post.scheduled_at.isoformat()}
             post.meta = {k: v for k, v in (post.meta or {}).items() if k != "publish_job"}
             svc.add_activity(s, post, "publish_waiting", f"{msg} New time: after the reset.")
             await s.commit()
@@ -322,6 +356,9 @@ async def publish(ctx: JobContext) -> dict | None:
     post.external_url = external_url
     post.error = None
     svc.add_activity(s, post, "published", external_url or None)
+    from app.services import duplicates
+
+    await duplicates.remove_failed_tasks(s, post.id)  # earlier failed tries of this post: no longer a failure
     await s.commit()
     await _notify(org_id, "post_published", f"Published on {account.name}",
                   (post.title or post.text or "")[:300], link=external_url or f"/posts/{post.id}")
@@ -580,3 +617,15 @@ async def step_cache_prune() -> None:
         orgs = [str(o) for o in (await s.scalars(select(Organization.id))).all()]
     for org in orgs:
         await asyncio.to_thread(step_cache.prune, org)
+
+
+@periodic(1800, "task_tidy")
+async def task_tidy() -> dict:
+    """Remove duplicate and stale background tasks (database only), so the task list shows only what needs attention."""
+    from app.core.db import platform_session
+    from app.services import task_tidy as tidy
+
+    async with platform_session() as s:
+        out = await tidy.tidy(s)
+        await s.commit()
+    return out

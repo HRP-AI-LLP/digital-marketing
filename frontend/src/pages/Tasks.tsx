@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Loader2, RotateCcw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, ExternalLink, Loader2, RotateCcw, Sparkles } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, EmptyState, PageHeader } from "../components/ui";
@@ -43,7 +43,7 @@ function StatusChip({ s }: { s: string }) {
 }
 
 export default function Tasks() {
-  const { session } = useAuth();
+  const { session, can } = useAuth();
   const tz = session?.organization?.timezone;
   const [params, setParams] = useSearchParams();
   const status = params.get("status") ?? "failed";
@@ -67,6 +67,17 @@ export default function Tasks() {
     mutationFn: (id: string) => api<Job>(`/jobs/${id}/retry`, { method: "POST" }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }),
   });
+  const [sel, setSel] = useState<Set<string>>(new Set());
+  type BulkOut = { done: number; skipped: number; messages: string[] };
+  const bulk = useMutation({
+    mutationFn: (b: { action: string; job_ids?: string[]; all_failed?: boolean }) => api<BulkOut>("/jobs/bulk", { method: "POST", json: b }),
+    onSuccess: () => { setSel(new Set()); qc.invalidateQueries({ queryKey: ["jobs"] }); },
+  });
+  type Tidy = { removed: number; duplicate_waiting: number; nothing_to_do: number; repeated_failures: number; failed_then_worked: number; failed_post_is_live: number };
+  const tidy = useMutation({
+    mutationFn: () => api<Tidy>("/jobs/tidy", { method: "POST" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["jobs"] }),
+  });
 
   useEffect(() => {
     if (focus && q.data?.some((j) => j.id === focus)) {
@@ -83,6 +94,7 @@ export default function Tasks() {
   const clearSince = () => { const p = new URLSearchParams(params); p.delete("since"); setParams(p, { replace: true }); };
 
   const rows = q.data || [];
+  const failedRows = rows.filter((j) => j.status === "failed" || j.status === "cancelled");
   return (
     <div className="max-w-5xl">
       <PageHeader title="Background tasks"
@@ -98,6 +110,12 @@ export default function Tasks() {
             </button>
           ))}
         </div>
+        {can("content.approve") && (
+          <Button variant="secondary" className="ml-auto" disabled={tidy.isPending} onClick={() => tidy.mutate()}
+            title="Remove duplicate tasks and failures that no longer matter. Also runs on its own every 30 minutes.">
+            <Sparkles size={14} /> {tidy.isPending ? "Tidying…" : "Tidy up now"}
+          </Button>
+        )}
         {since && (
           <span className="inline-flex items-center gap-2 rounded-full bg-ink/5 px-3 py-1 text-xs text-muted">
             Since {fmt(since, tz)}
@@ -106,6 +124,15 @@ export default function Tasks() {
         )}
       </div>
 
+      {tidy.data && (
+        <div className="mb-3"><Alert tone="info">{tidy.data.removed === 0 ? "Nothing to tidy: no duplicate or stale tasks." : <>
+          Removed {tidy.data.removed} task{tidy.data.removed === 1 ? "" : "s"}:{" "}
+          {[[tidy.data.duplicate_waiting, "duplicates waiting in the queue"], [tidy.data.nothing_to_do, "waiting with nothing left to do (post already published or set aside)"],
+            [tidy.data.repeated_failures, "repeated failures of the same task (the latest is kept)"], [tidy.data.failed_then_worked, "failures that worked on a later try"],
+            [tidy.data.failed_post_is_live, "failures of posts that are live now"]].filter(([n]) => (n as number) > 0).map(([n, t]) => `${n} ${t}`).join(" · ")}.
+        </>}</Alert></div>
+      )}
+      {tidy.error && <Alert>{(tidy.error as Error).message}</Alert>}
       {q.error && <Alert>{(q.error as Error).message}</Alert>}
       {q.isLoading && <p className="text-sm text-muted">Loading…</p>}
       {!q.isLoading && rows.length === 0 && (
@@ -113,12 +140,40 @@ export default function Tasks() {
           body={status === "failed" ? "Everything the studio ran in this period worked." : "No tasks match this filter."} />
       )}
 
+      {failedRows.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-sm">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" className="h-4 w-4" checked={failedRows.every((j) => sel.has(j.id))}
+              onChange={(e) => setSel(e.target.checked ? new Set(failedRows.map((j) => j.id)) : new Set())} />
+            {sel.size ? `${sel.size} selected` : `Select all ${failedRows.length} failed`}
+          </label>
+          <span className="flex-1" />
+          <Button disabled={bulk.isPending || !sel.size} onClick={() => bulk.mutate({ action: "recreate_publish", job_ids: [...sel] })}
+            title="Make the posts again and publish them on their own once they pass the checks. Already-published ones are skipped; a used-up daily limit moves them to the next day.">
+            <RotateCcw size={14} /> Re-create &amp; publish
+          </Button>
+          <Button variant="secondary" disabled={bulk.isPending || !sel.size} onClick={() => bulk.mutate({ action: "retry", job_ids: [...sel] })}>Retry as they were</Button>
+          <Button variant="ghost" disabled={bulk.isPending || !sel.size}
+            onClick={() => { if (confirm(`Remove ${sel.size} failed task(s) from the list?`)) bulk.mutate({ action: "delete", job_ids: [...sel] }); }}>Remove</Button>
+        </div>
+      )}
+      {bulk.data && <div className="mb-3"><Alert tone="info">
+        {bulk.data.done} task{bulk.data.done === 1 ? "" : "s"} handled{bulk.data.skipped ? `, ${bulk.data.skipped} skipped` : ""}.
+        {bulk.data.messages.length > 0 && <ul className="mt-1 list-disc pl-5">{bulk.data.messages.map((m) => <li key={m}>{m}</li>)}</ul>}
+      </Alert></div>}
+      {bulk.error && <Alert>{(bulk.error as Error).message}</Alert>}
+
       {rows.length > 0 && (
         <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">
           {rows.map((j) => {
             const isOpen = !!open[j.id];
             return (
               <li key={j.id} id={`job-${j.id}`} className={focus === j.id ? "bg-brand/5" : ""}>
+                <div className="flex items-start">
+                {(j.status === "failed" || j.status === "cancelled") && (
+                  <input type="checkbox" aria-label={`Select ${j.label}`} className="ml-4 mt-4 h-4 w-4 shrink-0"
+                    checked={sel.has(j.id)} onChange={(e) => { const n = new Set(sel); if (e.target.checked) n.add(j.id); else n.delete(j.id); setSel(n); }} />
+                )}
                 <button type="button" onClick={() => setOpen((o) => ({ ...o, [j.id]: !isOpen }))}
                   className="flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-ink/[0.03]">
                   <span className="mt-0.5 text-muted">{isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</span>
@@ -136,6 +191,7 @@ export default function Tasks() {
                   </span>
                   <span className="shrink-0 text-right text-xs text-muted">{fmt(j.finished_at || j.created_at, tz)}</span>
                 </button>
+                </div>
                 {isOpen && (
                   <div className="space-y-3 border-t border-line bg-ink/[0.02] px-4 py-3 pl-14 text-sm">
                     <dl className="grid grid-cols-[140px_1fr] gap-x-3 gap-y-1">

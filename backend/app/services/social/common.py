@@ -103,7 +103,17 @@ def error_message(r: httpx.Response) -> str:
     return str(d)[:300]
 
 
-_DAILY_LIMIT_WORDS = ("quotaexceeded", "uploadlimitexceeded", "dailylimitexceeded", "exceededthenumberofvideos")
+_DAILY_LIMIT_WORDS = ("quotaexceeded", "uploadlimitexceeded", "dailylimitexceeded", "exceededthenumberofvideos",
+                      "dailylimit", "daily_limit", "postinglimit", "publishinglimit", "contentpublishinglimit",
+                      "usagecapexceeded", "reachedthedailylimit", "reachedthelimitofposts", "2207042",
+                      "toomanypostsperday", "dailyquota", "perdaylimit")
+
+
+def is_daily_limit(text: str | None) -> bool:
+    """The platform's daily posting / upload limit is used up (YouTube quota, Instagram's 24-hour publishing limit,
+    X's usage cap, LinkedIn's daily quota...): try again once it resets, not a failure."""
+    raw = (text or "").lower().replace(" ", "")
+    return any(w in raw for w in _DAILY_LIMIT_WORDS)
 _TOKEN_WORDS = ("invalid_token", "expired_token", "invalidtoken", "expiredtoken", "token has expired",
                 "invalid access token", "revoked", "invalid_grant", "unauthorized_client")
 
@@ -115,8 +125,7 @@ def raise_for(r: httpx.Response, what: str) -> None:
         return
     msg = error_message(r)
     code = r.status_code
-    raw = (r.text or "").lower().replace(" ", "")
-    if any(w in raw for w in _DAILY_LIMIT_WORDS):
+    if is_daily_limit(r.text):
         # e.g. YouTube's daily quota or upload limit: not a connection problem (403 here doesn't mean reconnect)
         raise PublishError(f"{what}: the platform's daily limit is used up ({msg[:200]}). It will be posted after the "
                            "limit resets.", daily_limit=True)

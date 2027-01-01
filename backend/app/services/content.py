@@ -1051,8 +1051,11 @@ async def build_media(session: AsyncSession, post: Post, brand: BrandProfile) ->
     raise GenerationError(f"Couldn't create the {label} for this {platform_of(post.platform).label} post: {err}. {hint}")
 
 
-def after_daily_reset(now: datetime) -> datetime:
-    """Just after the next daily-limit reset (YouTube and most Google APIs: midnight US Pacific, about 08:00 UTC)."""
+def after_daily_reset(now: datetime, platform: str | None = None) -> datetime:
+    """Just after the next daily-limit reset. YouTube and most Google APIs: midnight US Pacific, about 08:00 UTC.
+    Other platforms count the last 24 hours (Instagram, Facebook, X, LinkedIn...): the same time the next day."""
+    if platform and platform not in ("youtube", "google_business"):
+        return now.astimezone(UTC) + timedelta(hours=24, minutes=10)
     reset = now.astimezone(UTC).replace(hour=8, minute=15, second=0, microsecond=0)
     return reset if reset > now else reset + timedelta(days=1)
 

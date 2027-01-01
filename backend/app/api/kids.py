@@ -527,11 +527,16 @@ async def write_episode(sid: uuid.UUID, eid: uuid.UUID, body: WriteIn | None = N
     return {"job_id": str(job.id)}
 
 
+class MakeIn(BaseModel):
+    new_version: bool = False  # make again even the videos already published and fine
+
+
 @router.post("/series/{sid}/episodes/{eid}/make")
-async def make_episode(sid: uuid.UUID, eid: uuid.UUID, ctx: Context = Depends(require("kids.create"))):
+async def make_episode(sid: uuid.UUID, eid: uuid.UUID, body: MakeIn | None = None,
+                       ctx: Context = Depends(require("kids.create"))):
     s, e = await _episode(ctx, sid, eid)
     try:
-        out = await kids.make_episode(ctx.session, s, e, ctx.user)
+        out = await kids.make_episode(ctx.session, s, e, ctx.user, new_version=bool(body and body.new_version))
     except kids.KidsError as err:
         raise _bad(str(err)) from None
     audit.record(ctx.session, action="kids.episode_made", organization_id=ctx.org_id, actor=ctx.user,

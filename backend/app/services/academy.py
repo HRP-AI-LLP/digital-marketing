@@ -354,7 +354,8 @@ async def finish_course(session: AsyncSession, course: Course, user=None) -> dic
 
 FINISH_GAP = timedelta(minutes=30)  # finished lesson videos on one account go out this far apart
 async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats: list[str] | None = None,
-                      languages: list[str] | None = None, account_ids: dict | None = None) -> list[Post]:
+                      languages: list[str] | None = None, account_ids: dict | None = None,
+                      new_version: bool = False) -> list[Post]:
     """Create lesson n's posts as drafts (one per format × account × language) and queue their writing. Nothing is
     scheduled or published: each post lands in Posts as a draft for review. Formats / languages / accounts default to
     the course's own choices."""
@@ -390,8 +391,22 @@ async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats:
                 skipped.append(f"{FORMATS[fmt]['label']} can't go to {acc.platform}")
                 continue
             for lang in langs:
-                retire(session, [p for p in older if group_key(p) == (str(info["n"]), fmt, str(acc.id), lang)],
-                       "Replaced by a newer version of this lesson")
+                key = (str(info["n"]), fmt, str(acc.id), lang)
+                if not new_version:  # already out with its sound and picture in order: not made again
+                    from app.services import duplicates
+
+                    fine = None
+                    for p in older:
+                        if p.status == "published" and group_key(p) == key and await duplicates.is_fine(session, p):
+                            fine = p
+                            break
+                    if fine is not None:
+                        for p in older:
+                            if group_key(p) == key and p.status not in ("published", "skipped", "removed"):
+                                await duplicates.skip_as_duplicate(session, p, fine)
+                        skipped.append(f"{FORMATS[fmt]['label']} ({LANGS[lang].get('name', lang)}) on {acc.name}: already published")
+                        continue
+                retire(session, [p for p in older if group_key(p) == key], "Replaced by a newer version of this lesson")
                 post = Post(
                     id=uuid.uuid4(), organization_id=course.organization_id, social_account_id=acc.id,
                     platform=acc.platform, status="planned", mode="full_auto" if auto else "manual", scheduled_at=None,
@@ -410,6 +425,9 @@ async def make_lesson(session: AsyncSession, course: Course, n: int, *, formats:
                               dedupe_key=f"gen:{post.id}")
                 created.append(post)
     if not created:
+        if skipped and all(x.endswith("already published") for x in skipped):
+            raise AcademyError("This lesson is already published in every format and language, with its sound and "
+                               "picture in order: nothing was made again.")
         raise AcademyError("Nothing to make: " + ("; ".join(dict.fromkeys(skipped)) or "choose accounts for the formats") + ".")
     made = dict((course.settings or {}).get("made") or {})
     made[str(n)] = datetime.now(UTC).isoformat(timespec="seconds")

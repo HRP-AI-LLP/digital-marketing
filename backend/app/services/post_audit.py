@@ -99,6 +99,8 @@ async def audit_org(session: AsyncSession, org: Organization, now: datetime, *, 
             and not (p.meta or {}).get("replaced_by")][:PER_RUN * (3 if manual else 1)]
     out = {"checked": 0, "replacing": 0, "hours": h, "problems": []}
     for p in todo:
+        if p.status != "published":  # removed earlier in this run as a duplicate
+            continue
         try:
             problems = await check(session, p)
         except Exception as e:  # noqa: BLE001 - one unreadable post never stops the audit
@@ -106,6 +108,19 @@ async def audit_org(session: AsyncSession, org: Organization, now: datetime, *, 
             continue
         p.meta = {**(p.meta or {}), "post_audit": {"at": now.isoformat(), "problems": problems}}
         out["checked"] += 1
+        from app.services import duplicates
+
+        keep = await duplicates.published_twin(session, p) if duplicates.slot(p) is not None else None
+        if keep is not None and keep.status == "published":
+            # the same lesson / episode is published twice: keep one, remove this copy (no new version is made)
+            first = min((keep, p), key=lambda x: x.published_at or now)
+            if problems or first is keep:
+                await remove_old(session, p, keep, "the same video (published earlier)" if first is keep
+                                 else "a version of this video without those problems")
+                out.setdefault("duplicates_removed", 0)
+                out["duplicates_removed"] += 1
+                await session.commit()
+                continue
         if problems:
             await replace(session, p, problems)
             out["replacing"] += 1
@@ -116,14 +131,19 @@ async def audit_org(session: AsyncSession, org: Organization, now: datetime, *, 
 
 async def after_replacement_published(session: AsyncSession, new: Post) -> None:
     """The corrected version is live: delete the old one on the platform, or tell people to delete it by hand."""
-    from app.services import publishing
-    from app.services.content import add_activity
-    from app.services.notify import notify_org
-
     old_id = (new.meta or {}).get("replaces_post_id")
     old = await session.get(Post, old_id) if old_id else None
     if old is None or old.status != "published":
         return
+    await remove_old(session, old, new, "the corrected version")
+
+
+async def remove_old(session: AsyncSession, old: Post, new: Post, what: str) -> None:
+    """Delete `old` on the platform because `new` (what) is live; if the platform won't, people are told."""
+    from app.services import publishing
+    from app.services.content import add_activity
+    from app.services.notify import notify_org
+
     account = await session.get(SocialAccount, old.social_account_id) if old.social_account_id else None
     try:
         await publishing.delete_remote(session, old, account)
@@ -131,19 +151,19 @@ async def after_replacement_published(session: AsyncSession, new: Post) -> None:
         why = str(e)[:300]
         old.meta = {**(old.meta or {}), "delete_by_hand": {"old_url": old.external_url, "new_url": new.external_url,
                                                            "why": why, "at": datetime.now().astimezone().isoformat()}}
-        add_activity(session, old, "delete_by_hand", f"The corrected version is live ({new.external_url}). Delete this "
+        add_activity(session, old, "delete_by_hand", f"{what.capitalize()} is live ({new.external_url}). Delete this "
                                                      f"one by hand: {old.external_url} ({why})")
         await session.commit()
         try:
             await notify_org(old.organization_id, "post_failed", "Please delete an old version by hand",
-                             f"A corrected version was published: {new.external_url}\n"
+                             f"{what.capitalize()} is published: {new.external_url}\n"
                              f"The old one couldn't be deleted by the app ({why}).\n"
                              f"Delete it here: {old.external_url}", link=f"/posts/{old.id}", permission="content.approve")
         except Exception:  # noqa: BLE001
             log.exception("delete-by-hand notification failed")
         return
     old.status = "removed"
-    add_activity(session, old, "removed", f"Deleted on the platform: the corrected version is {new.external_url}")
+    add_activity(session, old, "removed", f"Deleted on the platform: {what} is {new.external_url}")
     await session.commit()
 
 

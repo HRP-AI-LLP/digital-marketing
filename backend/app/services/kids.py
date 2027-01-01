@@ -404,8 +404,13 @@ async def episode_posts(session: AsyncSession, ep: KidsEpisode) -> list[Post]:
                                        .order_by(Post.created_at))).all())
 
 
-async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisode, user=None) -> dict:
-    """The episode's posts for every format, kids account and safe language (older unfinished ones are replaced)."""
+async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisode, user=None, *,
+                       new_version: bool = False) -> dict:
+    """The episode's posts for every format, kids account and safe language (older unfinished ones are replaced).
+    A format / language already published on an account, with its sound and picture in order, isn't made again
+    unless new_version is asked for."""
+    from app.services import duplicates
+
     from app.services.content import add_activity
     from app.services.jobs import enqueue
 
@@ -430,6 +435,21 @@ async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisod
                 skipped.append(f"{acc.name}: full episodes go to YouTube or Facebook (Instagram gets the short)")
                 continue
             for lang in langs:
+                live = [p for p in older if p.status == "published" and ((p.meta or {}).get("kids_format"),
+                        str(p.social_account_id), (p.meta or {}).get("lang")) == (fmt, str(acc.id), lang)]
+                fine = None
+                for p in live:
+                    if await duplicates.is_fine(session, p):
+                        fine = p
+                        break
+                if fine is not None and not new_version:
+                    skipped.append(f"{acc.name} ({fmt}, {LANGS.get(lang, {}).get('name', lang)}): already published")
+                    for p in older:  # unfinished copies of a slot that's already live: set aside, not left failed
+                        m = p.meta or {}
+                        if (m.get("kids_format"), str(p.social_account_id), m.get("lang")) == (fmt, str(acc.id), lang) \
+                                and p.status in NOT_OUT:
+                            await duplicates.skip_as_duplicate(session, p, fine)
+                    continue
                 for p in older:
                     m = p.meta or {}
                     if (m.get("kids_format"), str(p.social_account_id), m.get("lang")) == (fmt, str(acc.id), lang) \
@@ -450,7 +470,8 @@ async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisod
                                      "kids_channel": (series.settings or {}).get("channel_name"),
                                      "kids_hindi_singing": (series.settings or {}).get("hindi_singing"),
                                      "music": (series.settings or {}).get("music")}.items() if v},
-                                 **({"publish_when_ready": True} if auto else {})})
+                                 **({"publish_when_ready": True} if auto else {}),
+                                 **({"force_new_version": True} if new_version and live else {})})
                 session.add(post)
                 await session.flush()
                 add_activity(session, post, "created", f"Kids Social: {series.title} #{ep.n} ({fmt}, {lang})", user=user)
@@ -458,6 +479,9 @@ async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisod
                               dedupe_key=f"gen:{post.id}", priority=2)  # someone asked for it now: ahead of the backlog
                 created.append(post)
     if not created:
+        if skipped and all(x.endswith("already published") for x in skipped):
+            return {"created": 0, "skipped": skipped, "message": "Every video of this episode is already published, "
+                    "with its sound and picture in order: nothing was made again."}
         raise KidsError("Nothing to make: pick the kids channels for each format in the series settings."
                         + (f" ({'; '.join(skipped)})" if skipped else ""))
     ep.status = "made"
