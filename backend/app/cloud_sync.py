@@ -36,6 +36,8 @@ STATE_KEY = "cloud_sync"  # system_state on the laptop: the last copy to the clo
 COPY_KEY = "cloud_copy"  # system_state in the cloud copy: when it was made
 # Not copied to R2: caches, backups, logs, updates, the finished-pieces cache (kept 3 days, rebuilt on demand).
 SKIP_PARTS = {"backups", "logs", "cache", "tmp", "_updates", "_cloud", "stepcache"}
+# pg_dump's script empties search_path; the statements added after the copy name plain tables, so put it back.
+AFTER_COPY = "SET search_path = public, pg_catalog;\n"
 PG_CLOUD_IMAGE = "docker.io/library/postgres:17"  # Neon runs PostgreSQL 17: its pg_dump reads it
 
 
@@ -90,10 +92,40 @@ def laptop_secret() -> str:
 def _podman(args: list[str], stdin: str | None = None, check: bool = True, timeout: int = 3600,
             stdout=None) -> subprocess.CompletedProcess:
     kw = {"stdout": stdout} if stdout is not None else {"stdout": subprocess.PIPE}
-    r = subprocess.run(["podman", *args], input=stdin, stderr=subprocess.PIPE, text=True, timeout=timeout, **kw)
+    r = subprocess.run(["podman", *args], input=stdin, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout, **kw)
     if check and r.returncode != 0:
         raise SyncError(f"podman {args[0]} failed: {(r.stderr or r.stdout or '')[-1200:]}")
     return r
+
+
+def ensure_podman() -> None:
+    """The laptop's database runs in Podman: start the Podman machine and the database container when they're
+    stopped (as start.ps1 does), so the copy commands work before the studio itself is started."""
+    def ok(args: list[str]) -> bool:
+        try:
+            return subprocess.run(["podman", *args], capture_output=True, timeout=60).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    if not ok(["info"]):
+        _say("    starting the Podman machine…")
+        subprocess.run(["podman", "machine", "start"], capture_output=True, timeout=300)
+        if not ok(["info"]):
+            raise SyncError("Podman isn't running and couldn't be started: open Podman Desktop, start the machine, "
+                            "and run this again.")
+    container = _local_db()[0]
+    r = subprocess.run(["podman", "inspect", "-f", "{{.State.Running}}", container], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60)
+    if r.stdout.strip() != "true":
+        _say(f"    starting the database container {container}…")
+        if not ok(["start", container]):
+            raise SyncError(f"The database container {container} couldn't be started: run start.ps1 once, then again.")
+        user, db = _local_db()[1:]
+        for _ in range(30):  # wait until Postgres accepts connections
+            if ok(["exec", container, "pg_isready", "-U", user, "-d", db]):
+                break
+            time.sleep(2)
 
 
 def _local_db() -> tuple[str, str, str]:
@@ -192,7 +224,7 @@ def push_database(cfg: dict) -> dict:
         container, cfg["neon_owner_url"],
         "pg_restore --no-owner --no-privileges -L /tmp/dm-local.list -f - /tmp/dm-local.dump",
         pre="SET client_min_messages = warning;\n" + _reset_sql(),
-        post=_grants_sql() + _stamp_sql(COPY_KEY, {"made_at": made, "from": "laptop"}))
+        post=AFTER_COPY + _grants_sql() + _stamp_sql(COPY_KEY, {"made_at": made, "from": "laptop"}))
     _podman(["exec", container, "rm", "-f", "/tmp/dm-local.list"], check=False)
     return {"made_at": made}
 
@@ -268,6 +300,7 @@ async def sync_to_cloud(reason: str = "daily") -> dict:
     if _running.locked():
         return {"skipped": "a copy is already running"}
     async with _running:
+        await asyncio.to_thread(ensure_podman)
         st = await _state()
         t0 = time.monotonic()
         st.update({"last_try": datetime.now(UTC).isoformat(), "reason": reason})
@@ -333,7 +366,7 @@ def pull_database(cfg: dict) -> None:
         _podman(["cp", str(tmp), f"{container}:/tmp/dm-neon.sql"])
         _restore_in_container(container, None, "cat /tmp/dm-neon.sql",
                               pre="SET client_min_messages = warning;\n" + _reset_sql(),
-                              post=_grants_sql() + f"DELETE FROM system_state WHERE key = '{COPY_KEY}';\n",
+                              post=AFTER_COPY + _grants_sql() + f"DELETE FROM system_state WHERE key = '{COPY_KEY}';\n",
                               local_user=user, local_db=db)
     finally:
         tmp.unlink(missing_ok=True)
@@ -453,7 +486,8 @@ def setup_main(worker_only: bool = False) -> None:
     frontend = Path(__file__).resolve().parents[2] / "frontend"
     for env in ("uat",):
         r = subprocess.run(["npx", "--yes", "wrangler@4", "secret", "put", "LAPTOP_VERIFY_SECRET", "--env", env],
-                           input=cfg["laptop_secret"] + "\n", capture_output=True, text=True, cwd=frontend, shell=True)
+                           input=cfg["laptop_secret"] + "\n", capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", cwd=frontend, shell=True)
         _say(f"    {env}: {'done' if r.returncode == 0 else 'not done: ' + (r.stderr or r.stdout)[-400:]}")
     _say(f"    Then deploy the website once (.\\deploy.ps1 -SkipBackend): it points the Worker at {origin}.")
     _say("    Restart the studio (stop.ps1, start.ps1) so it answers the website's requests.")
@@ -467,6 +501,8 @@ def back_to_laptop_main() -> None:
     _say("The laptop's current database is backed up first (storage/backups).")
     if input("Type PULL to start: ").strip() != "PULL":
         raise SystemExit("Nothing was changed.")
+    _say("\n==> Podman (the laptop's database)")
+    ensure_podman()
     _say("\n==> Backing up the laptop's database")
     _say(f"    {backup_local()}")
     _say("\n==> Copying the cloud database to the laptop (one transaction)")
@@ -474,7 +510,7 @@ def back_to_laptop_main() -> None:
     _say("    done")
     _say("\n==> Database version")
     r = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=Path(__file__).resolve().parents[1],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     _say("    up to date" if r.returncode == 0 else "    [!] alembic: " + (r.stderr or r.stdout)[-600:])
     _say("\n==> Media files from R2 (only the ones the laptop lacks)")
     got = pull_files(cfg)
