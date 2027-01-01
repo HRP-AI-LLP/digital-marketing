@@ -6,6 +6,7 @@ import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Input, PageHeader, Select, Spinner } from "../components/ui";
 import { offerEmailFile } from "../components/EmailDialog";
 import { SERIES, TipHead, TipRow, fmtDayLong, useTip } from "../components/viz";
+import { ListFooter } from "../components/ListFooter";
 
 // ------------------------------------------------------------------ types
 type Price = { key: string; input_per_million?: number; output_per_million?: number; per_image?: number; per_second?: number; per_million_chars?: number };
@@ -316,6 +317,12 @@ export function UsageReport() {
                 })}
                 {rows.length === 0 && <tr><td colSpan={8} className="px-4 py-6 text-muted">No models match these filters.</td></tr>}
               </tbody>
+              <ListFooter colSpan={8} rows={rows} noun={["model", "models"]} groups={[
+                { label: "Kind", of: (r) => KIND_SHORT[r.kind] ?? r.kind },
+                { label: "Provider", of: (r) => r.integration ?? r.provider_label },
+              ]} sums={[{ label: "Calls", value: num(rows.reduce((a, r) => a + r.calls, 0)) },
+                { label: "Failed", value: num(rows.reduce((a, r) => a + (r.failures ?? 0), 0)) },
+                { label: "Cost", value: usd(rows.reduce((a, r) => a + r.cost_usd, 0)) }]} />
             </table>
           </div>
           <p className="text-xs text-muted">

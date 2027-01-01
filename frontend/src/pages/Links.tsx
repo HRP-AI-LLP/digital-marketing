@@ -9,6 +9,7 @@ import { presetRange } from "../components/periods";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Spinner, Toggle } from "../components/ui";
 import { BarChart, Kpi, LineChart, fmtNum } from "./analytics/charts";
 import { PlatformBadge, shortDay } from "./analytics/vizkit";
+import { ListFooter } from "../components/ListFooter";
 
 export type TrackedLink = {
   id: string; code: string; short_url: string; target_url: string; tracked_url: string; utm: Record<string, string>;
@@ -341,6 +342,10 @@ export default function Links() {
                     </tr>
                   ))}
                 </tbody>
+                <ListFooter colSpan={5} rows={d.items} noun={["link", "links"]} groups={[
+                  { label: "Made", of: (l) => l.source, names: { auto: "From a post", manual: "By hand" } },
+                  { label: "Shared on", of: (l) => names[l.platform ?? "other"] ?? l.platform ?? "other" },
+                ]} sums={[{ label: "Clicks", value: fmtNum(d.items.reduce((a, l) => a + l.clicks, 0)) }, { label: "All time", value: fmtNum(d.items.reduce((a, l) => a + l.clicks_total, 0)) }]} />
               </table>
             </div>
           )}

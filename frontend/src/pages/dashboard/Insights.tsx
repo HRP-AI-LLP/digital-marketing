@@ -261,14 +261,15 @@ function Body({ d, f, set, qs }: { d: Insights; f: ReturnType<typeof useFilters>
   return (
     <>
       {/* KPI row */}
-      <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+      {/* every card the same height: the "why it fell" tab hangs below its card (room is kept for it) */}
+      <section className={`grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6 ${kpis.some((k) => d.diagnosis?.[k.key]) ? "pb-10" : ""}`}>
         {kpis.map((k, i) => (
-          <div key={k.key} className="flex flex-col">
+          <div key={k.key} className="relative flex flex-col">
             <KpiCard k={k} labels={longDates} prevLabel={prevLabel} color={SERIES[i % 2 === 0 ? 0 : 0]}
               active={kpiMetric(k.key) === metric} onClick={kpiMetric(k.key) ? () => pickKpi(k.key) : undefined} />
             {d.diagnosis?.[k.key] && (
               <button type="button" onClick={() => setWhy(k.key)}
-                className="mx-3 -mt-px inline-flex items-center justify-center gap-1 rounded-b-xl border border-t-0 border-red-200 bg-red-50 px-2 py-1.5 text-xs font-medium text-danger hover:bg-red-100">
+                className="absolute inset-x-3 top-full -mt-px inline-flex items-center justify-center gap-1 rounded-b-xl border border-t-0 border-red-200 bg-red-50 px-2 py-1.5 text-xs font-medium text-danger hover:bg-red-100">
                 <Stethoscope size={13} /> Why it fell · how to fix
               </button>
             )}
@@ -499,17 +500,17 @@ function KpiCard({ k, labels, prevLabel, color, active, onClick }: { k: Kpi; lab
   return (
     <Wrap type={onClick ? "button" : undefined} onClick={onClick} aria-pressed={onClick ? active : undefined}
       title={onClick ? `Show ${k.label.toLowerCase()} on the Performance over time chart` : undefined}
-      className={`group relative overflow-hidden rounded-2xl border bg-surface p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-all ${onClick ? "cursor-pointer hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/40" : ""} ${active ? "border-primary-500 ring-2 ring-primary-500/15" : "border-line hover:border-primary-300"}`}>
+      className={`group relative flex h-full flex-1 flex-col overflow-hidden rounded-2xl border bg-surface p-4 text-left shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition-all ${onClick ? "cursor-pointer hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/40" : ""} ${active ? "border-primary-500 ring-2 ring-primary-500/15" : "border-line hover:border-primary-300"}`}>
       <div className="text-xs font-medium uppercase tracking-wide text-muted">{k.label}</div>
       <div className="mt-1 text-[26px] font-bold leading-tight tabular-nums text-ink">{fmt(k.value)}</div>
-      <div className="mt-0.5 flex min-h-[22px] flex-wrap items-center gap-x-1 text-xs">
-        {k.delta == null ? <span className="text-muted" title={`Nothing to compare with in the ${prevLabel} before this period`}>No data in prior {prevLabel}</span> : (<>
+      <div className="mt-0.5 flex min-h-[40px] flex-col items-start gap-0.5 text-xs">
+        {k.delta == null ? <span className="text-muted" title={`Nothing to compare with in the ${prevLabel} before this period`}>No data in the prior {prevLabel}</span> : (<>
           <span className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 font-semibold tabular-nums ${k.delta === 0 ? "bg-slate-100 text-muted" : good ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-danger"}`}>
             <Icon size={12} />{Math.abs(k.delta).toFixed(1)}%
           </span>
         <span className="whitespace-nowrap text-muted" title={`Compared with the ${prevLabel} before this period`}>vs prior {prevLabel}</span></>)}
       </div>
-      <div className="mt-2 -mx-1"><Sparkline values={k.spark} labels={labels} format={fmt} color={color} width={150} height={34} title={k.label} /></div>
+      <div className="mt-auto -mx-1 pt-2"><Sparkline values={k.spark} labels={labels} format={fmt} color={color} width={150} height={34} title={k.label} /></div>
       <div className="mt-1 text-[11px] text-muted">Before: <span className="tabular-nums text-ink/70">{fmt(k.previous)}</span></div>
     </Wrap>
   );

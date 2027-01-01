@@ -5,6 +5,7 @@ import { api } from "../../api/client";
 import { Button, EmptyState, Input, Modal, Select, Spinner } from "../../components/ui";
 import { Detail, Rating, SevBadge, UrlLink } from "./shared";
 import { fmtBytes, fmtMs, pathOf, type PageDetail, type PageRow, type RunFull } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 const PAGE = 50;
 const SORTS = [
@@ -95,6 +96,11 @@ export default function PagesTab({ run, openPage, check, clearCheck }: { run: Ru
                   </tr>
                 ))}
               </tbody>
+              <ListFooter colSpan={99} rows={res.data.items} total={res.data.total} noun={["page", "pages"]} groups={[
+                { label: "Status", of: (p) => (p.status >= 400 ? "broken" : p.redirect ? "redirect" : "ok"), tones: { broken: "danger", redirect: "warn", ok: "good" } },
+                { label: "Indexable", of: (p) => (p.indexable ? "yes" : "no"), tones: { no: "warn" } },
+                { label: "With errors", of: (p) => (p.errors ? "has errors" : null), tones: { "has errors": "danger" } },
+              ]} />
             </table>
           </div>
           <div className="mt-3 flex items-center justify-between text-sm text-muted">

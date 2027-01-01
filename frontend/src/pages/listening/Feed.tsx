@@ -9,6 +9,7 @@ import { useAuth } from "../../auth/AuthContext";
 import { Alert, Badge, Button, EmptyState, Input, Modal, Select, Spinner } from "../../components/ui";
 import { ago } from "../inbox/shared";
 import { KIND_LABEL, REASON_LABEL, type Mention, type MentionPage, type Query, type Sentiment, type SourceInfo } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 export type Filters = {
   query_id: string; source: string; sentiment: string; days: string; status: string; needs_response: boolean; q: string;
@@ -224,6 +225,11 @@ export default function Feed({ queries, sources, filters, setFilters }: {
           <ul className="space-y-3">
             {items.map((m) => <MentionCard key={m.id} m={m} canManage={can("listening.manage")} canIdea={can("listening.manage") && can("research.view")} onDraft={() => setDraft(m)} />)}
           </ul>
+          <ListFooter rows={items} total={list.data?.total} noun={["mention", "mentions"]} groups={[
+            { label: "Sentiment", of: (m) => m.sentiment, tones: { positive: "good", negative: "danger" } },
+            { label: "Status", of: (m) => m.status },
+            { label: "Source", of: (m) => m.source_label },
+          ]} />
           {list.data && list.data.total > items.length && (
             <div className="mt-4 flex justify-center">
               <Button variant="secondary" disabled={list.isFetching} onClick={() => setPages(pages + 1)}>{list.isFetching ? "Loading…" : "Show more"}</Button>

@@ -8,6 +8,7 @@ import { ArrowLeft, BookOpen, GraduationCap, Pencil, Plus, RefreshCw, Sparkles, 
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Spinner, StatusBadge, Textarea } from "../components/ui";
+import { ListFooter, STATUS_TONES } from "../components/ListFooter";
 
 type CatalogItem = { id: string; title: string; topic: string };
 type Account = { id: string; platform: string; name: string; status: string; formats: string[] };
@@ -177,6 +178,11 @@ function CourseList() {
             onSubmit={(v) => create.mutate(v)} />
         </Modal>
       )}
+      {!!courses.data?.items.length && <ListFooter rows={courses.data.items} noun={["course", "courses"]} groups={[
+        { label: "Status", of: (c) => c.status, tones: STATUS_TONES },
+        { label: "Level", of: (c) => c.level },
+      ]} sums={[{ label: "Lessons made", value: courses.data.items.reduce((a, c) => a + c.lessons_made, 0) },
+        { label: "Published", value: courses.data.items.reduce((a, c) => a + c.lessons_published, 0) }]} />}
     </div>
   );
 }
@@ -284,6 +290,10 @@ function LessonPosts({ courseId, n }: { courseId: string; n: number }) {
           {p.error && <span className="w-full whitespace-pre-wrap pl-1 text-xs text-danger [overflow-wrap:anywhere]">{p.error}</span>}
         </li>
       ))}
+      <li><ListFooter rows={q.data.posts} noun={["post", "posts"]} groups={[
+        { label: "Status", of: (p) => p.status, tones: STATUS_TONES },
+        { label: "Format", of: (p) => p.format, names: { lesson: "Full lesson", short: "Short", carousel: "Carousel" } },
+      ]} /></li>
     </ul>
   );
 }

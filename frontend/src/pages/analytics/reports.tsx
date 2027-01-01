@@ -6,6 +6,7 @@ import { api } from "../../api/client";
 import { useJob } from "../../api/hooks";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Spinner, StatusBadge, Textarea, Toggle, formatDate } from "../../components/ui";
 import type { Report, ReportSchedule, Reports } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const splitEmails = (s: string) => s.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
@@ -231,6 +232,11 @@ export function ReportsPanel() {
             ))}
           </ul>
         )}
+        {d.items.length > 0 && <div className="px-3 pb-3"><ListFooter rows={d.items} noun={["report", "reports"]} groups={[
+          { label: "Status", of: (r) => r.status, tones: { ready: "good", failed: "danger" } },
+          { label: "Made", of: (r) => (r.trigger === "manual" ? "by hand" : r.trigger === "schedule" ? "scheduled" : "sent now") },
+          { label: "Emailed", of: (r) => (r.sent_at ? "emailed" : null) },
+        ]} /></div>}
       </Card>
       {sending && <SendModal r={sending} onClose={() => setSending(null)} />}
     </div>

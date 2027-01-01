@@ -11,6 +11,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Spinner, Textarea, Toggle, formatDate } from "../components/ui";
 import type { AccountBrief } from "./content/shared";
+import { ListFooter } from "../components/ListFooter";
 
 type Module = { name: string; what_it_does: string; features: string[] };
 type Profile = {
@@ -380,7 +381,9 @@ export default function Products() {
             <EmptyState title="Add your first product"
               body="Give its demo sign-in page and a demo account (and the organisation or workspace code, if it has one). The studio reads the whole product and starts planning posts that win clients."
               action={canEdit && <Button onClick={() => setEditing("new")}><Boxes size={16} /> Add a product</Button>} />
-          ) : list.map((p) => <ProductCard key={p.product} p={p} canEdit={canEdit} onEdit={() => setEditing(p)} />)}
+          ) : <>{list.map((p) => <ProductCard key={p.product} p={p} canEdit={canEdit} onEdit={() => setEditing(p)} />)}
+            <ListFooter rows={list} noun={["product", "products"]} groups={[{ label: "Status", of: (p) => p.status, tones: { ready: "good", error: "danger", running: "warn" } }]}
+              sums={[{ label: "Screens read", value: list.reduce((a, p) => a + p.screens_read, 0) }, { label: "Post ideas", value: list.reduce((a, p) => a + p.ideas.length, 0) }]} /></>}
         </>
       )}
       {editing && <ProductForm initial={editing === "new" ? undefined : editing} onClose={() => setEditing(null)} />}

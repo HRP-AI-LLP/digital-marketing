@@ -1604,7 +1604,12 @@ async def generate_for_post(session: AsyncSession, post: Post, brand: BrandProfi
         if kind == "video":
             # one video build at a time on this server: two or three at once (each a browser plus ffmpeg at full
             # size) run a small cloud instance out of memory, and the crash takes every user's request with it
-            async with render.heavy():
+            org = await session.get(Organization, post.organization_id)
+            if (org.publishing or {}).get("video_queue_paused") if org else False:
+                from app.services.jobs import WaitForNetwork
+
+                raise WaitForNetwork(300, "The video queue is paused (Video queue → Resume)")
+            async with render.heavy_zone():  # the render slot is taken at the first heavy step, not before
                 if meta.get("course_format") == "lesson":
                     return [await _make_lesson_video(session, post, meta, style)]
                 if meta.get("kids_episode_id"):

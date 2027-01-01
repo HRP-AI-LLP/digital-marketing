@@ -11,6 +11,7 @@ import {
   type SortDir,
 } from "./shared";
 import type { KwList, KwRow, Report } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 const monthLabel = (ym: string) =>
   /^\d{4}-\d{2}$/.test(ym) ? new Intl.DateTimeFormat("en-IN", { month: "short", year: "numeric" }).format(new Date(`${ym}-01T00:00:00`)) : ym;
@@ -126,6 +127,10 @@ export function KeywordTable({ rows, selected, setSelected, showPosition }: {
             </tr>
           ))}
         </tbody>
+        <ListFooter colSpan={99} rows={sorted} noun={["keyword", "keywords"]} groups={[
+          { label: "Intent", of: (r) => r.intent },
+          { label: "Selected", of: (r) => (selected.has(r.keyword) ? "selected" : null) },
+        ]} />
       </table>
     </div>
   );

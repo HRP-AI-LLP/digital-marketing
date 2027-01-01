@@ -5,6 +5,7 @@ import { api } from "../../api/client";
 import { Button, EmptyState, Input, Select, Spinner, Toggle } from "../../components/ui";
 import { Detail, SevBadge, UrlLink } from "./shared";
 import { SEV_LABEL, type IssueGroup, type IssueUrls, type RunFull, type Severity } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 export type IssueFilter = { severity?: Severity | ""; category?: string; check?: string };
 
@@ -65,6 +66,10 @@ export default function IssuesTab({ run, filter, setFilter, openPage }: {
           ))}
         </div>
       )}
+      <ListFooter rows={list} noun={["issue", "issues"]} groups={[
+        { label: "Severity", of: (i) => i.severity, order: ["error", "critical", "warning", "notice", "info"], tones: { error: "danger", critical: "danger", warning: "warn" } },
+        { label: "Area", of: (i) => i.category_label },
+      ]} sums={[{ label: "Affected URLs", value: list.reduce((a, i) => a + i.count, 0).toLocaleString() }]} />
     </div>
   );
 }

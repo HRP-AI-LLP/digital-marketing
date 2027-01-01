@@ -5,6 +5,7 @@ import { api, apiFile } from "../api/client";
 import {
   Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Spinner, Tabs, Textarea, Toggle, formatDate,
 } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 type Check = { key: string; ok: boolean; title: string; detail: string; rule: string };
 type Retention = { private_messages_days: number; public_items_days: number; listening_days: number; notifications_days: number };
@@ -175,7 +176,7 @@ function RequestsTab({ kinds }: { kinds: Record<string, string> }) {
         <p className="text-sm text-muted">Requests from people whose data you hold: a copy, a correction, erasure, a nominee or a grievance. Answer within 90 days.</p>
         <Button onClick={() => setAdding(true)}>Record a request</Button>
       </div>
-      {q.isLoading ? <Spinner /> : items.length === 0 ? <EmptyState title="No requests yet" body="When someone asks about their data, record it here: the 90-day clock starts from when you received it." /> : (
+      {q.isLoading ? <Spinner /> : items.length === 0 ? <EmptyState title="No requests yet" body="When someone asks about their data, record it here: the 90-day clock starts from when you received it." /> : (<>
         <Card className="p-0">
           <ul className="divide-y divide-line">
             {items.map((r) => (
@@ -192,6 +193,10 @@ function RequestsTab({ kinds }: { kinds: Record<string, string> }) {
             ))}
           </ul>
         </Card>
+        <ListFooter rows={items} noun={["request", "requests"]} groups={[
+          { label: "Status", of: (r) => (r.status === "open" ? (r.overdue ? "overdue" : "open") : r.status), tones: { overdue: "danger", done: "good" } },
+          { label: "Kind", of: (r) => r.kind_label },
+        ]} /></>
       )}
       {adding && <NewRequest kinds={kinds} onClose={() => setAdding(false)} onDone={(r) => { setAdding(false); setOpen(r); qc.invalidateQueries({ queryKey: ["privacy-requests"] }); qc.invalidateQueries({ queryKey: ["privacy"] }); }} />}
       {open && <HandleRequest req={open} onClose={() => setOpen(null)} />}

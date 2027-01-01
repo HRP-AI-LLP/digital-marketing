@@ -6,6 +6,7 @@ import { api, type Organization } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Field, Input, Modal, PageHeader, SecretReveal, Select, formatDate } from "../components/ui";
 import { TIMEZONES } from "./OrganizationSettings";
+import { ListFooter } from "../components/ListFooter";
 
 type Row = Organization & { member_count: number };
 type Created = { organization: Organization; admin_email: string; temporary_password: string | null };
@@ -114,6 +115,9 @@ export default function PlatformOrganizations() {
               </tr>
             ))}
           </tbody>
+          <ListFooter colSpan={4} rows={q.data ?? []} noun={["organization", "organizations"]} groups={[
+            { label: "Status", of: (o) => o.status, names: { active: "Active", suspended: "Suspended" }, tones: { suspended: "danger" } },
+          ]} sums={[{ label: "Members", value: (q.data ?? []).reduce((a, o) => a + o.member_count, 0) }]} />
         </table>
       </div>
       {creating && <NewOrg onClose={() => setCreating(false)} />}

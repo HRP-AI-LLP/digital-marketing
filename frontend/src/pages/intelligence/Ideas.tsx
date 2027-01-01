@@ -7,6 +7,7 @@ import { Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Spinner, 
 import { ErrorText, JobStatus, ScoreBar, useIntelJobs } from "./shared";
 import { TipRow } from "../../components/viz";
 import { SOURCE_LABEL, type Idea, type JobStart, type Overview, type Pillar } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 type Filters = { status: string; source: string; pillar: string; q: string };
 
@@ -177,6 +178,11 @@ export default function IdeasTab({ overview }: { overview: Overview }) {
                 <IdeaRow key={i.id} i={i} pillarName={i.pillar_id ? pillarNames.get(i.pillar_id) : undefined} canManage={canManage} />
               ))}
             </tbody>
+            <ListFooter colSpan={99} rows={ideas.data} noun={["idea", "ideas"]} groups={[
+              { label: "Status", of: (i) => i.status, tones: { used: "good", dismissed: "warn" } },
+              { label: "Source", of: (i) => SOURCE_LABEL[i.source] ?? i.source },
+              { label: "Pillar", of: (i) => (i.pillar_id ? pillarNames.get(i.pillar_id) : "no pillar") },
+            ]} />
           </table>
         </Card>
       )}

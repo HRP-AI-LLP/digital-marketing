@@ -106,15 +106,15 @@ def _estimate_words(text: str, duration: float) -> list[Word]:
     return out
 
 
-async def _edge(text: str, voice: str, out: Path, rate: str = "+0%") -> list[Word]:
+async def _edge(text: str, voice: str, out: Path, rate: str = "+0%", pitch: str = "+0Hz") -> list[Word]:
     try:
         import edge_tts
     except ImportError as e:  # pragma: no cover
         raise TtsError("edge-tts isn't installed. Run: pip install edge-tts") from e
     try:
-        comm = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+        comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, boundary="WordBoundary")
     except TypeError:  # older edge-tts without the boundary argument
-        comm = edge_tts.Communicate(text, voice, rate=rate)
+        comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
     words: list[Word] = []
     with open(out, "wb") as fh:
         async for chunk in comm.stream():

@@ -6,6 +6,7 @@ import { upload } from "../../api/hooks";
 import { useAuth } from "../../auth/AuthContext";
 import { Alert, Badge, Button, EmptyState, Field, Input, Modal, Select, Spinner, Textarea, formatDate } from "../../components/ui";
 import { AssetPreview, KIND_LABEL, SOURCE_LABEL, formatBytes, type Asset, type AssetPage } from "./shared";
+import { ListFooter } from "../../components/ListFooter";
 
 const PAGE = 40;
 
@@ -243,6 +244,9 @@ export default function Library() {
         ) : (
           <>
             <AssetGrid items={items} onOpen={setOpen} />
+            <ListFooter rows={items} total={total} noun={["file", "files"]} groups={[
+              { label: "Type", of: (a) => a.kind, names: { model3d: "3D model", gif: "GIF" } },
+            ]} sums={[{ label: "Size", value: `${(items.reduce((a, x) => a + x.size_bytes, 0) / 1e6).toFixed(1)} MB` }]} />
             {list.hasNextPage && (
               <div className="mt-5 flex justify-center">
                 <Button variant="secondary" onClick={() => list.fetchNextPage()} disabled={list.isFetchingNextPage}>

@@ -19,6 +19,7 @@ import AutoReplySettings, { useAutoReply } from "./AutoReply";
 import {
   Avatar, KindChip, PlatformMark, SentimentChip, UrgentChip, ago, type InboxItem, type Person, type Status,
 } from "./shared";
+import { ListFooter } from "../../components/ListFooter";
 
 type Tab = "comments" | "mentions" | "messages" | "activity";
 const PAGE = 50;
@@ -322,6 +323,11 @@ export default function Inbox() {
                   onCheck={(v) => setSelected(v ? [...selected, it.id] : selected.filter((x) => x !== it.id))} onOpen={() => open(it)} />
               ))}
             </ul>
+            {items.length > 0 && <div className="px-2 pb-1"><ListFooter rows={items} total={total} noun={["conversation", "conversations"]} groups={[
+              { label: "Status", of: (i) => i.status, order: ["new", "read", "replied", "archived"], tones: { new: "warn", replied: "good" } },
+              { label: "Kind", of: (i) => i.kind },
+              { label: "Platform", of: (i) => i.platform_label },
+            ]} /></div>}
             {total > PAGE && (
               <div className="flex items-center justify-between border-t border-line px-3 py-2 text-xs text-muted">
                 <span>{page * PAGE + 1}–{Math.min(total, (page + 1) * PAGE)} of {total}</span>

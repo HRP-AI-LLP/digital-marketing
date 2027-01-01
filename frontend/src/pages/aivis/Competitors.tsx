@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../../api/client";
 import { Alert, Badge, Card, EmptyState, Spinner } from "../../components/ui";
 import { pct, type Competitors } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 export default function CompetitorsTab() {
   const q = useQuery({ queryKey: ["aivis", "competitors"], queryFn: () => api<Competitors>("/aivis/competitors") });
@@ -34,6 +35,9 @@ export default function CompetitorsTab() {
               </tr>
             ))}
           </tbody>
+          <ListFooter colSpan={5} rows={d.brands} noun={["brand", "brands"]} groups={[
+            { label: "Kind", of: (b) => (b.is_us ? "you" : b.tracked ? "tracked competitor" : "also named") },
+          ]} sums={[{ label: "Answers naming a brand", value: d.brands.reduce((a, b) => a + b.mentions, 0) }]} />
         </table>
       </div>
       <p className="text-sm text-muted">

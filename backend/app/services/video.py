@@ -157,9 +157,13 @@ async def build_video(scenes: list[Scene], out: Path, width: int, height: int, *
                       overlay_until: float | None = None, progress_color: str | None = None,
                       max_seconds: float = MAX_SECONDS, crf: int = 19, piece_crf: int = 15) -> dict:
     """Compose scenes + audio into a finished MP4. Returns {duration, width, height}.
+    (Takes the server's render slot first, if the build hasn't yet: media_render.need_heavy.)
 
     overlay_video: a full-frame track with alpha (captions, subtitles, progress bar) laid over the scenes from t=0
     until `overlay_until` seconds (the end card stays clean)."""
+    from app.services.media_render import need_heavy
+
+    await need_heavy()
     if not scenes:
         raise VideoError("A video needs at least one scene.")
     w, h = _even(width), _even(height)

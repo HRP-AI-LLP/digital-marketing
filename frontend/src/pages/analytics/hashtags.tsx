@@ -8,6 +8,7 @@ import { Alert, Badge, Card, Select, Spinner } from "../../components/ui";
 import { useContentAccounts, useMeta } from "../content/shared";
 import { fmtNum, fmtPct } from "./charts";
 import { SERIES, TipHead, TipRow, fmtDay, useTip } from "../../components/viz";
+import { ListFooter } from "../../components/ListFooter";
 
 type Tag = {
   tag: string; posts: number; posts_with_metrics: number; avg_impressions: number | null; avg_engagements: number | null;
@@ -172,6 +173,9 @@ export function HashtagsPanel() {
                       </tr>
                     ))}
                   </tbody>
+                  <ListFooter colSpan={99} rows={d.hashtags} noun={["hashtag", "hashtags"]} groups={[
+                    { label: "Suggestion", of: (t) => SUGGESTION[t.suggestion].label },
+                  ]} sums={[{ label: "Uses", value: d.hashtags.reduce((a, t) => a + t.posts, 0) }]} />
                 </table>
               </div>
             )}

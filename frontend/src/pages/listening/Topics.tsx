@@ -7,6 +7,7 @@ import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Sp
 import { TagInput } from "../inbox/ListeningSettings";
 import { ago } from "../inbox/shared";
 import { KIND_LABEL, type ListenSettings, type ListenStatus, type Query, type QueryKind, type SourceInfo, type Suggestion } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 type Draft = Omit<Query, "id" | "last_run_at" | "found_last_run" | "source_status" | "mentions_30d">;
 const BLANK: Draft = { name: "", kind: "brand", terms: [], context_terms: [], exclude: [], languages: [], countries: [], sources: {}, competitor_id: null, enabled: true };
@@ -256,6 +257,11 @@ export default function Topics({ status, queries, loading, onRun }: { status: Li
           <ul className="space-y-3">
             {queries.map((q) => <TopicRow key={q.id} q={q} canManage={canManage} onRun={() => onRun(q.id)} onEdit={() => setEdit({ d: body(q), id: q.id })} />)}
           </ul>
+        )}
+        {!loading && queries.length > 0 && (
+          <ListFooter rows={queries} noun={["topic", "topics"]} groups={[
+            { label: "State", of: (q) => (q.enabled ? "listening" : "paused"), tones: { paused: "warn" } },
+          ]} sums={[{ label: "Mentions (30 days)", value: queries.reduce((a, q) => a + q.mentions_30d, 0).toLocaleString() }]} />
         )}
       </div>
       <SettingsCard key={JSON.stringify(status.settings)} status={status} canManage={canManage} />

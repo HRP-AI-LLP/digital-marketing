@@ -8,6 +8,7 @@ import { Badge, Button, Card, EmptyState, Field, Input, Modal, Spinner, formatDa
 import { Chips, DeleteButton, ErrorText, JobStatus, ScoreBar, SectionTitle, SetupHint, useIntelJobs } from "./shared";
 import { TipRow } from "../../components/viz";
 import { type Competitor, type JobStart, type Overview } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 type PatchResult = { competitor: Competitor; job_id: string | null };
 
@@ -251,6 +252,10 @@ export default function CompetitorsTab({ overview }: { overview: Overview }) {
           )}
         </>
       )}
+      <ListFooter rows={all} noun={["competitor", "competitors"]} groups={[
+        { label: "Status", of: (c) => c.status, tones: { confirmed: "good", rejected: "danger", suggested: "warn" } },
+        { label: "Found", of: (c) => (c.origin === "auto" ? "by AI" : "by hand") },
+      ]} />
       {adding && <AddCompetitor onClose={() => setAdding(false)} />}
       {suggested.some((c) => c.origin === "auto") && <Badge>Overlap scores are AI estimates</Badge>}
     </div>

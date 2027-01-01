@@ -9,6 +9,7 @@ import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Sp
 import { TrendChart } from "../analytics/vizkit";
 import { CostNote, PositionChart, Sparkline, downloadCsv, num, pos, useOverview } from "./shared";
 import type { History, RankOverview, RankRow } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 const short = (d: string) => new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(`${d}T00:00:00Z`));
 
@@ -233,6 +234,12 @@ export function RankingsTab() {
                     </tr>
                   ))}
                 </tbody>
+                <ListFooter colSpan={99} rows={rows} noun={["keyword", "keywords"]} groups={[
+                  { label: "Position", of: (x) => (!x.last_checked_at ? "not checked" : !x.position ? "not ranking" : x.position <= 3 ? "top 3" : x.position <= 10 ? "page 1" : x.position <= 20 ? "page 2" : "below"),
+                    order: ["top 3", "page 1", "page 2", "below", "not ranking", "not checked"], tones: { "top 3": "good", "page 1": "good", "not ranking": "danger" } },
+                  { label: "Tracking", of: (x) => (x.active ? "on" : "paused"), tones: { paused: "warn" } },
+                  { label: "Device", of: (x) => x.device },
+                ]} />
               </table>
             </div>
             <p className="mt-2 text-xs text-muted">Last checked {formatDate(d.rows.map((x) => x.last_checked_at).filter(Boolean).sort().at(-1) ?? null)}.</p>

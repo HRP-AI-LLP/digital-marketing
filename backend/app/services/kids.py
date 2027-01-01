@@ -186,29 +186,54 @@ async def check_script(session: AsyncSession, series: KidsSeries, script: dict, 
 
 
 # ----------------------------------------------------------------------------- planning and writing
-def _characters(series: KidsSeries) -> str:
-    rows = [c for c in series.characters or [] if isinstance(c, dict) and c.get("name")]
-    return "\n".join(f"- {c['name']}: {c.get('look') or ''} ({c.get('personality') or ''})" for c in rows) or "(none yet)"
+async def cast_rows(session: AsyncSession, series: KidsSeries) -> list[dict]:
+    """The series' characters from the library (see kids_cast), as dicts."""
+    from app.services import kids_cast
+
+    return [kids_cast.row(c) for c in await kids_cast.series_cast(session, series)]
 
 
-def character_look(series: KidsSeries) -> str:
+async def _characters(session: AsyncSession, series: KidsSeries) -> str:
+    from app.services import kids_cast
+
+    return kids_cast.cast_text(await cast_rows(session, series))
+
+
+async def character_look(session: AsyncSession, series: KidsSeries) -> str:
     """How the recurring characters look, in English, added to every image prompt so they stay the same."""
-    rows = [c for c in series.characters or [] if isinstance(c, dict) and c.get("name") and c.get("look")]
-    return "; ".join(f"{c['name']} is {c['look']}" for c in rows)
+    from app.services import kids_cast
+
+    return kids_cast.cast_look(await cast_rows(session, series))
 
 
-async def suggest_characters(session: AsyncSession, series: KidsSeries) -> list[dict]:
+async def suggest_characters(session: AsyncSession, series: KidsSeries, *, avoid: list[str] | None = None) -> list[dict]:
+    from app.services import kids_cast
+
+    have = [c.name for c in await kids_cast.library(session)]
     prompt = (f"Create 2 or 3 ORIGINAL recurring characters for a kids video series.\nSeries: {series.title}. "
               f"{series.description}\nKind: {KINDS.get(series.kind, KINDS['story'])['brief']}. Audience: "
               f"{AGE_BANDS.get(series.age_band, AGE_BANDS['4-7'])}. Indian setting welcome.\n"
-              "Prefer friendly animals or toys. Never resemble existing cartoon characters. For each give a name that "
-              "works in English and Hindi, how it looks (species, colours, clothes, size, one memorable detail: in "
-              "English, for an image model) and its personality. JSON: "
-              '{"characters": [{"name": "...", "look": "...", "personality": "..."}]}')
-    data = await llm_router.complete_json(session, "plan", prompt, temperature=0.8, max_tokens=800)
-    out = [{"name": str(c.get("name"))[:40], "look": str(c.get("look") or "")[:300],
-            "personality": str(c.get("personality") or "")[:200]}
-           for c in (data or {}).get("characters") or [] if isinstance(c, dict) and c.get("name")]
+              "Friendly animals, children, grandparents or toys, as the series needs. Never resemble existing cartoon "
+              "characters. Each must look and sound clearly different from the others. For each give a name that "
+              "works in English and Hindi, the kind (animal | human | toy | creature), how it looks (species, body "
+              "shape and size, colours, clothes, one memorable detail; in English, for an image model; the same "
+              "words will draw it in every scene), its personality and its voice type, one of: "
+              + ", ".join(kids_cast.VOICE_TYPES) + ".\n"
+              + (f"Names already used in the library (pick new ones): {', '.join((have + (avoid or []))[:40])}.\n" if have or avoid else "")
+              + 'JSON: {"characters": [{"name": "...", "kind": "animal", "look": "...", "personality": "...", '
+              '"voice_type": "little_girl"}]}')
+    data = await llm_router.complete_json(session, "plan", prompt, temperature=0.8, max_tokens=1000)
+    out = []
+    for c in (data or {}).get("characters") or []:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        kind = str(c.get("kind") or "animal")
+        vt = str(c.get("voice_type") or "")
+        row = {"name": str(c.get("name"))[:40], "kind": kind if kind in kids_cast.CHARACTER_KINDS else "animal",
+               "look": str(c.get("look") or "")[:600], "personality": str(c.get("personality") or "")[:300]}
+        row["voice_type"] = vt if vt in kids_cast.VOICE_TYPES else kids_cast.guess_voice_type(row["kind"], row["look"],
+                                                                                              row["personality"])
+        out.append(row)
     return [c for c in out if not rule_problems(f"{c['name']} {c['look']}")][:4]
 
 
@@ -224,7 +249,7 @@ async def plan_episodes(session: AsyncSession, series: KidsSeries, count: int = 
               + ". Everything else must be newly written.")
     prompt = (f"Plan {count} new episodes for a kids video series.\nSeries: {series.title}. {series.description}\n"
               f"Kind: {KINDS.get(series.kind, KINDS['story'])['brief']}.\nAudience: {AGE_BANDS.get(series.age_band)}.\n"
-              f"Recurring characters:\n{_characters(series)}\n{pd}\n"
+              f"Recurring characters:\n{await _characters(session, series)}\n{pd}\n"
               f"Already made (don't repeat): {'; '.join(titles[-40:]) or 'none'}.\n"
               "Each episode: a short title, a two-sentence idea, and the one value or skill it teaches. Wholesome and "
               "gentle, nothing scary or unsafe. JSON: "
@@ -246,35 +271,51 @@ async def plan_episodes(session: AsyncSession, series: KidsSeries, count: int = 
     return out
 
 
-SCENE_SHAPE = ('{"visual": "<what is seen, in ENGLISH, for an image model: characters (by name), action, place, '
-               'colours, camera>", "text": "<what is said or sung in this scene, in the episode language>", '
-               '"mood": "happy|calm|exciting|sleepy|curious|proud"}')
+SCENE_SHAPE = ('{"visual": "<the 3D scene in ENGLISH for an image model: place, the characters by name and where they '
+               'are, objects, colours, lighting>", "characters": ["<names of the characters seen>"], '
+               '"speaker": "<narrator, or the name of the ONE character who says this line>", '
+               '"text": "<the words said or sung in this scene, in the episode language; a character\'s line is '
+               'only what that character says, without quotes or \'said\'>", '
+               '"action": "<in ENGLISH, what moves: the speaker\'s gestures, other characters, objects (a ball rolls, '
+               'leaves sway, water ripples)>", "camera": "<in ENGLISH: slow push in | pan left | pan right | orbit | '
+               'low angle | close-up on the speaker | wide shot>", "mood": "happy|calm|exciting|sleepy|curious|proud"}')
 
 
 async def write_script(session: AsyncSession, series: KidsSeries, ep: KidsEpisode, lang: str) -> dict:
     kind = KINDS.get(series.kind, KINDS["story"])
     lname = LANGS.get(lang, LANGS["en"])["name"]
     sung = kind["sung"]
+    rows = await cast_rows(session, series)
+    from app.services import kids_cast
+
+    cast = kids_cast.cast_text(rows)
+    names_orig = [c["name"] for c in rows]
+    names = {n.lower() for n in names_orig}
     hindi = ("Write the spoken / sung words in simple everyday Hindi in Devanagari script (no English sentences; common "
              "English words children know are fine)." if lang == "hi" else "Write the spoken / sung words in simple English.")
     song = ('"song": {"lyrics": ["<line>", "..."], "tags": "<music style in English, e.g. cheerful nursery rhyme, '
             'ukulele, claps, 100 bpm, child-friendly vocals>"}, ' if sung else "")
     prompt = (
         f"Write episode {ep.n} of the kids series “{series.title}”.\nEpisode: {ep.title}. {ep.idea}\n"
-        f"Kind: {kind['brief']}.\nAudience: {AGE_BANDS.get(series.age_band)}.\nRecurring characters:\n{_characters(series)}\n"
+        f"Kind: {kind['brief']}.\nAudience: {AGE_BANDS.get(series.age_band)}.\nCharacters (each speaks in its own voice):\n{cast}\n"
         f"Language: {lname}. {hindi}\n"
         "Rules: warm, kind and safe; nothing scary, violent or unsafe to copy; no borrowed characters, songs or brands; "
         "never ask children to comment, subscribe or share personal details; no links; no selling. "
-        + ("The scenes follow the song: each scene shows one or two lines of the lyrics, in order. " if sung else
-           "Short sentences a narrator reads warmly, with the characters' little lines in quotes. ")
-        + "Visuals: bright, colourful 3D animated cartoon look; describe each scene so it can be drawn on its own.\n"
+        + ("The scenes follow the song: each scene shows one or two lines of the lyrics, in order; the speaker is the "
+           "character who sings that line (or narrator for all together). " if sung else
+           "Each scene is EITHER the narrator (short warm sentences) OR one character saying its own line, in its own "
+           "voice. Let the characters talk a lot: at least half of the scenes are character lines, in character. "
+           "One speaker per scene; split a conversation into several scenes. ")
+        + "Visuals: a bright, colourful 3D animated cartoon world with depth (foreground, middle, background), "
+          "something always moving; describe each scene so it can be drawn and animated on its own, and keep the "
+          "characters' looks exactly as given.\n"
         "Make a full episode of 10 to 16 scenes (about 2 to 4 minutes) and a separate short version of 4 to 7 scenes "
         "(under 50 seconds) that works on its own.\n"
         "Title under 70 characters. Description: 2 to 4 short lines for parents about what the child learns "
         "(no links, no requests to comment). 3 to 5 hashtags.\nReturn ONLY JSON: {"
         '"title": "...", "description": "...", "hashtags": ["#..."], "moral": "<the value, one line>", ' + song
         + '"scenes": [' + SCENE_SHAPE + ', ...], "short_scenes": [' + SCENE_SHAPE + ', ...]}')
-    data = await llm_router.complete_json(session, "write", prompt, temperature=0.8, max_tokens=4500,
+    data = await llm_router.complete_json(session, "write", prompt, temperature=0.8, max_tokens=7000,
                                           system="You write safe, joyful children's videos. JSON only.")
     if not isinstance(data, dict):
         raise KidsError("The AI model didn't return a script.")
@@ -283,8 +324,14 @@ async def write_script(session: AsyncSession, series: KidsSeries, ep: KidsEpisod
         out = []
         for s in data.get(key) or []:
             if isinstance(s, dict) and str(s.get("text") or "").strip() and str(s.get("visual") or "").strip():
+                chars = [str(x)[:60] for x in (s.get("characters") or []) if str(x).strip() and str(x).lower() in names]
+                speaker = str(s.get("speaker") or "narrator").strip()
+                speaker = next((n for n in names_orig if n.lower() == speaker.lower()), "narrator")
+                if speaker != "narrator" and speaker not in chars:
+                    chars.append(speaker)
                 out.append({"visual": str(s["visual"])[:600], "text": str(s["text"])[:500],
-                            "mood": str(s.get("mood") or "happy")[:12]})
+                            "mood": str(s.get("mood") or "happy")[:12], "characters": chars[:4], "speaker": speaker,
+                            "action": str(s.get("action") or "")[:300], "camera": str(s.get("camera") or "")[:80]})
         if len(out) < lo:
             raise KidsError(f"The AI model returned too few scenes for “{ep.title}”. Try again.")
         return out[:20]
@@ -338,6 +385,16 @@ async def recheck_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpi
 NOT_OUT = ("planned", "generating", "draft", "in_review", "approved", "scheduled", "failed", "rejected", "missed")
 
 
+def motion_of(series: KidsSeries) -> str:
+    """animated (lip-synced, moving scenes on the computer's GPU) unless someone chose pictures with a camera move.
+    Series made before animation existed had "stills" only as a default, so it counts as animated until chosen."""
+    st = series.settings or {}
+    m = st.get("motion") or "animated"
+    if m == "ai_clips" or (m == "stills" and not st.get("motion_chosen")):
+        return "animated"
+    return m
+
+
 def auto_publish_on(series: KidsSeries) -> bool:
     return bool((series.settings or {}).get("auto_publish"))
 
@@ -387,7 +444,7 @@ async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisod
                     qa={}, meta={"kids_episode_id": str(ep.id), "kids_series_id": str(series.id), "kids_format": fmt,
                                  "kids_kind": series.kind, "lang": lang, "made_for_kids": True, "voiceover": True,
                                  "episode": ep.n, "series_title": series.title,
-                                 "kids_motion": (series.settings or {}).get("motion") or "stills",
+                                 "kids_motion": motion_of(series),
                                  **{k: v for k, v in {
                                      "voice_profile": (series.settings or {}).get("voice_profile"),
                                      "kids_channel": (series.settings or {}).get("channel_name"),
@@ -398,7 +455,7 @@ async def make_episode(session: AsyncSession, series: KidsSeries, ep: KidsEpisod
                 await session.flush()
                 add_activity(session, post, "created", f"Kids Social: {series.title} #{ep.n} ({fmt}, {lang})", user=user)
                 await enqueue(session, "post.generate", series.organization_id, {"post_id": str(post.id)},
-                              dedupe_key=f"gen:{post.id}", priority=6)
+                              dedupe_key=f"gen:{post.id}", priority=2)  # someone asked for it now: ahead of the backlog
                 created.append(post)
     if not created:
         raise KidsError("Nothing to make: pick the kids channels for each format in the series settings."
@@ -441,7 +498,8 @@ async def write_draft(session: AsyncSession, post: Post, fix_issues: list[str] |
     draft["title"] = sc["title"][:100]
     draft["kids_script"] = {"scenes": sc["short_scenes"] if fmt == "short" else sc["scenes"],
                             "song": sc.get("song"), "kind": series.kind if series else "story",
-                            "characters": character_look(series) if series else "",
+                            "characters": await character_look(session, series) if series else "",
+                            "cast": await cast_rows(session, series) if series else [],
                             "age_band": series.age_band if series else "4-7"}
     return draft
 

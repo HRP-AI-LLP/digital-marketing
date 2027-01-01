@@ -117,10 +117,21 @@ def _vpath(voice_id: str) -> Path:
     return VOICES / f"{voice_id}.wav"
 
 
+_SPEAKABLE = re.compile(r"[A-Za-z0-9\u0900-\u097F]")
+_UNSPOKEN = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D#*_~`|<>\[\]{}^\\]+")
+
+
+def speakable(text: str) -> str:
+    """What can be spoken: emoji, symbols and markup out (a piece with no words at all breaks the voice models)."""
+    t = _UNSPOKEN.sub(" ", text or "")
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def chunks(text: str) -> list[str]:
     """Sentences (English or Hindi full stops), packed into pieces of at most MAX_CHUNK characters. A piece never
-    mixes an English sentence with a Hindi one, so each is spoken from the clip in its own language."""
-    parts = [p.strip() for p in re.split(r"(?<=[.!?।…])\s+", text.strip()) if p.strip()]
+    mixes an English sentence with a Hindi one, so each is spoken from the clip in its own language. Pieces without
+    a single letter or digit (an emoji, a dash) are left out."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।…])\s+", speakable(text)) if _SPEAKABLE.search(p)]
     out: list[str] = []
     for p in parts:
         while len(p) > MAX_CHUNK:  # a very long sentence: break at a comma or space
@@ -134,7 +145,7 @@ def chunks(text: str) -> list[str]:
             out[-1] = f"{out[-1]} {p}"
         elif p:
             out.append(p)
-    return out
+    return [p for p in out if _SPEAKABLE.search(p)]
 
 
 def ref_dir(voice_id: str) -> Path:
@@ -294,6 +305,7 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
         _busy.update(since=time.time(), chars=len(text), engine=engine)
         make_room(need_indic=engine == "indicf5" and language == "hi")
         used = {"chatterbox": 0.0, "indicf5": 0.0}
+        failed: list[str] = []
         try:
             for p in pieces:
                 if cancel is not None and cancel.is_set():  # the studio stopped waiting: free the GPU
@@ -317,13 +329,21 @@ def speak(text: str, rdir: Path, language: str, exaggeration: float, cfg_weight:
                         continue
                 # a clip in the other language would pull the accent over: then the text guides, not the clip
                 t1 = time.time()
-                wav = m.generate(p, language_id=lang, audio_prompt_path=str(ref),
-                                 exaggeration=ex, cfg_weight=cw if same else 0.0)
+                try:
+                    wav = m.generate(p, language_id=lang, audio_prompt_path=str(ref),
+                                     exaggeration=ex, cfg_weight=cw if same else 0.0)
+                except Exception as e:  # noqa: BLE001 - one odd sentence doesn't lose the whole take
+                    used["chatterbox"] += time.time() - t1
+                    failed.append(p[:60])
+                    tlog(f"skipped a sentence the model couldn't speak ({str(e)[:120]}): {p[:80]!r}")
+                    continue
                 used["chatterbox"] += time.time() - t1
                 parts += [wav.squeeze(0).detach().cpu().numpy().astype(np.float32), gap]
         finally:
             _busy.clear()
             _lock.release()
+        if not parts and pieces:
+            raise RuntimeError(f"none of the {len(pieces)} sentences could be spoken (first: {failed[:1]})")
         audio = np.concatenate(parts[:-1]) if parts else np.zeros(sr // 2, dtype=np.float32)
         spoken = len(audio) / sr
         work = used["chatterbox"] + used["indicf5"]

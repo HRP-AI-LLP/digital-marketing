@@ -7,6 +7,7 @@ import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, ExternalLink, L
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, EmptyState, PageHeader } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 type Job = {
   id: string; kind: string; label: string; link: string | null; status: string; error: string | null;
@@ -58,6 +59,9 @@ export default function Tasks() {
     return p.toString();
   }, [status, since]);
   const q = useQuery({ queryKey: ["jobs", qs], queryFn: () => api<Job[]>(`/jobs?${qs}`), refetchInterval: 60_000 });
+  const countQs = qs.replace(/(^|&)limit=\d+/, "");
+  const cq = useQuery({ queryKey: ["jobs", "counts", countQs], refetchInterval: 60_000,
+    queryFn: () => api<{ by_status: Record<string, number>; by_kind: Record<string, number>; shown_total: number }>(`/jobs/counts?${countQs}`) });
 
   const retry = useMutation({
     mutationFn: (id: string) => api<Job>(`/jobs/${id}/retry`, { method: "POST" }),
@@ -90,6 +94,7 @@ export default function Tasks() {
             <button key={s.id || "all"} type="button" onClick={() => setStatus(s.id)}
               className={`rounded-md px-3 py-1.5 text-sm ${status === s.id ? "bg-brand/10 font-semibold text-ink" : "text-muted hover:text-ink"}`}>
               {s.label}
+              {cq.data && <span className="ml-1.5 text-xs tabular-nums text-muted">{(s.id ? cq.data.by_status[s.id] ?? 0 : Object.values(cq.data.by_status).reduce((a, b) => a + b, 0)).toLocaleString()}</span>}
             </button>
           ))}
         </div>
@@ -162,6 +167,15 @@ export default function Tasks() {
             );
           })}
         </ul>
+      )}
+      {rows.length > 0 && (
+        <ListFooter rows={rows} noun={["task", "tasks"]} total={cq.data?.shown_total}
+          groups={[
+            { label: "Status", counts: cq.data?.by_status, of: cq.data ? undefined : (j: Job) => j.status,
+              names: Object.fromEntries(STATUSES.filter((x) => x.id).map((x) => [x.id, x.label])),
+              order: ["failed", "running", "queued", "done", "cancelled"], tones: { failed: "danger", done: "good", running: "warn" } },
+            { label: "Type", counts: cq.data?.by_kind, of: cq.data ? undefined : (j: Job) => j.label },
+          ]} />
       )}
     </div>
   );

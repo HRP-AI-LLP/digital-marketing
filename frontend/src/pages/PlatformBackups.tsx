@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { DatabaseBackup, Download } from "lucide-react";
 import { api, downloadFile } from "../api/client";
 import { Alert, Badge, Button, Card, Field, Input, PageHeader, Spinner, Stat, StatusBadge, Toggle, formatDate } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 type Run = {
   id: string; kind: "daily" | "manual"; status: "running" | "ok" | "failed"; method: string | null; file_name: string | null;
@@ -144,6 +145,11 @@ export default function PlatformBackups() {
                   </tr>
                 ))}
               </tbody>
+              <ListFooter colSpan={5} rows={q.data.runs} noun={["backup", "backups"]} groups={[
+                { label: "Status", of: (r) => r.status, tones: { ok: "good", failed: "danger" } },
+                { label: "Kept", of: (r) => (r.removed ? "rotated out" : "kept") },
+                { label: "Made", of: (r) => (r.kind === "manual" ? "by hand" : "daily") },
+              ]} />
             </table>
             {!q.data.runs.length && <p className="px-4 py-6 text-muted">No backups yet. Press “Back up now” to make the first one.</p>}
           </div>

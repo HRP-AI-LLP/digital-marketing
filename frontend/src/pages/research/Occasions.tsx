@@ -4,6 +4,7 @@ import { CalendarHeart, CheckCircle2, Info, Megaphone } from "lucide-react";
 import { api } from "../../api/client";
 import { Alert, Spinner, Toggle } from "../../components/ui";
 import { CONFIDENCE_LABEL, daysBetween, fmtDay, type Occasion, type OccasionList } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 const CAT_DOT: Record<string, string> = {
   national: "bg-orange-500", festival: "bg-violet-500", regional: "bg-fuchsia-400", global: "bg-secondary-500",
@@ -118,6 +119,11 @@ export function OccasionsTab({ today }: { today: string }) {
         </section>
       ))}
       {q.data && !items.length && <p className="text-sm text-muted">Nothing in this period.</p>}
+      <ListFooter rows={items} noun={["occasion", "occasions"]} groups={[
+        { label: "Category", of: (o) => o.category_label },
+        { label: "Ready", of: (o) => (o.greeting_planned ? "greeting planned" : o.has_brief ? "idea ready" : null), tones: { "greeting planned": "good", "idea ready": "good" } },
+        { label: "Date", of: (o) => CONFIDENCE_LABEL[o.confidence] ?? o.confidence },
+      ]} />
       {q.data && (
         <p className="text-xs text-muted">
           Lunar festival dates come from the Government of India holiday lists (via the python-holidays calendar) for{" "}

@@ -22,7 +22,9 @@ async def plan(ctx: JobContext) -> dict:
     series = await _series(ctx)
     await ctx.progress("Planning new episodes…")
     if not series.characters:
-        series.characters = await kids.suggest_characters(ctx.session, series)
+        from app.services import kids_cast
+
+        await kids_cast.set_cast(ctx.session, series, await kids.suggest_characters(ctx.session, series))
     eps = await kids.plan_episodes(ctx.session, series, int((ctx.payload or {}).get("count") or 6))
     await ctx.session.commit()
     return {"planned": len(eps), "titles": [e.title for e in eps]}
@@ -51,3 +53,18 @@ async def write(ctx: JobContext) -> dict:
             made = {"error": str(e)}
     await ctx.session.commit()
     return {"status": ep.status, "safety": ep.safety, "made": made}
+
+
+@handler("kids.character_picture")
+async def character_picture(ctx: JobContext) -> dict:
+    """A character's reference picture (ComfyUI on the computer): the one every scene draws it from."""
+    from app.models import KidsCharacter
+    from app.services import kids_cast
+
+    c = await ctx.session.get(KidsCharacter, uuid.UUID(str((ctx.payload or {}).get("character_id"))))
+    if c is None:
+        raise PermanentError("The character no longer exists.")
+    await ctx.progress(f"Drawing {c.name}…")
+    asset = await kids_cast.make_picture(ctx.session, c, again=bool((ctx.payload or {}).get("again")))
+    await ctx.session.commit()
+    return {"asset_id": str(asset.id)}

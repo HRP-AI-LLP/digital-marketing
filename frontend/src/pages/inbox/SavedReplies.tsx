@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookmarkPlus, MessageSquareText, Pencil, Plus, Search, Settings2, Trash2 } from "lucide-react";
 import { api } from "../../api/client";
 import { Alert, Button, EmptyState, Field, Input, Modal, Spinner, Textarea } from "../../components/ui";
+import { ListFooter } from "../../components/ListFooter";
 
 export type SavedReply = {
   id: string; title: string; text: string; tags: string[]; platforms: string[]; usage_count: number;
@@ -192,6 +193,8 @@ export function ManageSavedReplies({ onClose }: { onClose: () => void }) {
               ))}
             </ul>
           )}
+          <ListFooter rows={d.items} noun={["saved reply", "saved replies"]} groups={[{ label: "Only on", of: (r) => (r.platforms.length ? r.platforms.map(platformLabel).join(", ") : "all platforms") }]}
+            sums={[{ label: "Times used", value: d.items.reduce((a, r) => a + r.usage_count, 0) }]} />
         </div>
       ))}
     </Modal>

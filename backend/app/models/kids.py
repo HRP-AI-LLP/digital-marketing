@@ -45,4 +45,25 @@ class KidsEpisode(IdMixin, TenantMixin, TimestampMixin, Base):
     settings: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
-TENANT_TABLES_KIDS = ["kids_series", "kids_episodes"]
+class KidsCharacter(IdMixin, TenantMixin, TimestampMixin, Base):
+    """A recurring character of the organisation's kids library, reusable in any series or episode.
+    kind: animal | human | toy | creature. look: how it looks (English, for the picture model), always the same.
+    voice_type: one of kids_cast.VOICE_TYPES (little girl, little boy, grandpa, tiny creature, ...); pitch: a small shift
+    so two characters of the same type still sound different; voice_profile: a custom (cloned, with consent) voice id
+    instead. ref_asset_id: the character's reference picture, used to draw it the same way in every scene."""
+
+    __tablename__ = "kids_characters"
+
+    name: Mapped[str] = mapped_column(String(60))
+    kind: Mapped[str] = mapped_column(String(20), default="animal")
+    look: Mapped[str] = mapped_column(Text, default="")
+    personality: Mapped[str] = mapped_column(Text, default="")
+    voice_type: Mapped[str] = mapped_column(String(30), default="")
+    pitch: Mapped[int] = mapped_column(Integer, default=0)  # Hz, -40..+40
+    voice_profile: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    ref_asset_id: Mapped[object | None] = mapped_column(Uuid, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active | retired
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+TENANT_TABLES_KIDS = ["kids_series", "kids_episodes", "kids_characters"]

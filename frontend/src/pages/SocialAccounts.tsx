@@ -9,6 +9,7 @@ import {
 } from "../components/ui";
 import { Markdown } from "./social/Markdown";
 import { needsReconnect, ReconnectButton } from "../components/ReconnectButton";
+import { ListFooter } from "../components/ListFooter";
 
 export type SocialAccount = {
   id: string; platform: string; platform_label: string; name: string; handle: string | null; avatar_url: string | null;
@@ -884,6 +885,10 @@ export default function SocialAccounts() {
             </Card>
           ))}
         </div>
+        {visible.length > 0 && <ListFooter rows={visible} noun={["account", "accounts"]} groups={[
+          { label: "Status", of: (a) => a.status, tones: { active: "good", expired: "danger", error: "danger" } },
+          { label: "Platform", of: (a) => a.platform_label ?? a.platform },
+        ]} />}
       </section>
 
       <section>

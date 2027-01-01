@@ -7,6 +7,7 @@ import { useAuth } from "../../auth/AuthContext";
 import { Alert, Badge, Button, EmptyState, Field, Input, Modal, Spinner, Toggle } from "../../components/ui";
 import { AnswerModal, DotLegend, MentionDot } from "./shared";
 import type { Prompt, PromptsResponse } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 type Suggestion = { text: string; topic: string; reason: string };
 
@@ -201,6 +202,11 @@ export default function PromptsTab({ brandTerms, initialQuery = "" }: { brandTer
                   ))}
                 </tbody>
               ))}
+              <ListFooter colSpan={99} rows={groups.flatMap(([, list]) => list)} total={data.prompts.length} noun={["prompt", "prompts"]} groups={[
+                { label: "You", of: (p) => (!p.results.length ? "not checked" : p.results.some((r) => r.mentioned) ? "named" : "not named"), tones: { named: "good", "not named": "danger" } },
+                { label: "State", of: (p) => (p.enabled ? "tracking" : "paused"), tones: { paused: "warn" } },
+                { label: "Topic", of: (p) => p.topic },
+              ]} />
             </table>
             {!groups.length && <p className="px-4 py-6 text-center text-sm text-muted">No prompts match.</p>}
           </div>

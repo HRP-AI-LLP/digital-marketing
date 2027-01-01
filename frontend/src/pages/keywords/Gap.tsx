@@ -8,6 +8,7 @@ import { Alert, Badge, Button, Card, EmptyState, Field, Input, Select, Spinner, 
 import { SaveToList, useWriteArticle } from "./Research";
 import { CostNote, DataNotice, IntentBadge, Kd, SortTh, downloadCsv, num, sortRows, usd, useOverview, type SortDir } from "./shared";
 import type { GapRow, Report } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 type Cat = "missing" | "weak" | "strong" | "shared" | "all";
 const CATS: { id: Cat; label: string; help: string }[] = [
@@ -68,6 +69,10 @@ function GapTable({ rows, comps, selected, setSelected, free }: { rows: GapRow[]
             </tr>
           ))}
         </tbody>
+        <ListFooter colSpan={99} rows={sorted} noun={[free ? "topic" : "keyword", free ? "topics" : "keywords"]} groups={[
+          { label: "You", of: (r) => (r.ours ? "ranking" : r.our_url ? "page, no ranking" : "missing"), tones: { missing: "danger", ranking: "good" } },
+          { label: "Intent", of: (r) => r.intent },
+        ]} />
       </table>
     </div>
   );

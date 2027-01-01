@@ -8,6 +8,7 @@ import { Alert, Badge, Button, EmptyState, Field, Modal, PageHeader, Spinner, Te
 import {
   CommentBadge, PostPreview, QaSummary, Warnings, fmt, tzLabel, until, useMeta, useNow, useTz, type PostSummary,
 } from "./content/shared";
+import { ListFooter } from "../components/ListFooter";
 
 type Item = PostSummary & { link_url: string | null; qa: { issues?: string[]; checks?: { name: string; ok: boolean; detail: string }[] } };
 
@@ -136,6 +137,11 @@ export default function Approvals() {
           <ul className="space-y-4">
             {items.map((p) => <Card key={p.id} p={p} highlight={p.id === focus} selected={selected.has(p.id)} onSelect={(v) => toggle(p.id, v)} />)}
           </ul>
+          <ListFooter rows={items} noun={["post to review", "posts to review"]} groups={[
+            { label: "Platform", of: (p) => p.platform },
+            { label: "Type", of: (p) => p.post_type },
+            { label: "Reviewer notes", of: (p) => (p.qa?.issues?.length ? "has notes" : "clean"), tones: { "has notes": "warn", clean: "good" } },
+          ]} />
         </>
       )}
       {bulkReject && <RejectDialog count={selected.size} onClose={() => setBulkReject(false)} onReject={(reason) => bulk.mutate({ action: "reject", reason })} busy={bulk.isPending} error={bulk.error as Error | null} />}

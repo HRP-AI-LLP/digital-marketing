@@ -5,6 +5,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Field, Input, Modal, PageHeader, SecretReveal, Toggle, formatDate } from "../components/ui";
 import type { Role } from "./Roles";
+import { ListFooter } from "../components/ListFooter";
 
 type Member = {
   user_id: string; email: string; full_name: string; is_active: boolean;
@@ -206,6 +207,11 @@ export default function Users() {
               </tr>
             ))}
           </tbody>
+          <ListFooter colSpan={5} rows={users.data ?? []} noun={["user", "users"]} groups={[
+            { label: "State", of: (u: Member) => (u.is_active ? "active" : "deactivated"), tones: { deactivated: "danger" } },
+            { label: "Two-step sign-in", of: (u: Member) => (u.two_factor_enabled ? "on" : "off"), tones: { on: "good", off: "warn" } },
+            { label: "Role", of: (u: Member) => u.roles[0]?.name },
+          ]} />
         </table>
         {users.isLoading && <p className="px-4 py-6 text-muted">Loading users…</p>}
       </div>

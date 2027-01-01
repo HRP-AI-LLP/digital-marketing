@@ -65,7 +65,10 @@ async def glb_from_image(session: AsyncSession, image: bytes, remove_background:
         raise Model3DError("Connect your computer's helper first (Settings → Integrations → Your computer's helper).")
     voice_clone._reachable(cfg)
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15), headers=voice_clone._headers(cfg)) as c:
+        from app.services.llm.client import LOCAL_GPU_LOCK
+
+        async with LOCAL_GPU_LOCK, httpx.AsyncClient(timeout=httpx.Timeout(900, connect=15),
+                                                      headers=voice_clone._headers(cfg)) as c:
             params = {"remove_background": str(remove_background).lower()}
             if engine:
                 params["engine"] = engine

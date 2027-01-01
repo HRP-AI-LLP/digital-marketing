@@ -942,8 +942,13 @@ async def list_posts(
     accounts, pillars = await _lookups(ctx, rows)
     media = await _media_map(ctx, rows)
     counts = await collab.comment_counts(ctx.session, [p.id for p in rows])
+    # for the summary row under the list: all matching posts (not just this page) by status and by platform
+    by_status = {st: n for st, n in (await ctx.session.execute(
+        select(Post.status, func.count()).where(*conds).group_by(Post.status))).all()}
+    by_platform = {pl: n for pl, n in (await ctx.session.execute(
+        select(Post.platform, func.count()).where(*conds).group_by(Post.platform))).all()}
     return {"items": [_with_counts(post_out(p, accounts, pillars, media, compact=True), counts) for p in rows],
-            "total": total or 0}
+            "total": total or 0, "by_status": by_status, "by_platform": by_platform}
 
 
 @router.get("/posts/{pid}")

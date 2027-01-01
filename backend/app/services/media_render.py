@@ -21,6 +21,7 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from app.core.config import get_settings
@@ -183,6 +184,7 @@ async def render_png(html: str, width: int, height: int, *, transparent: bool = 
     """PNG of the composed state (or the state at `at` seconds). require_ok: raise when the page reports a
     WebGL/runtime error (3D scenes use this to fall back to 2D)."""
     _check_size(width, height)
+    await need_heavy()
     async with _page(width, height, assets) as page:
         await _load(page, html, timeout_s)
         if require_ok:
@@ -266,6 +268,7 @@ async def render_video(html: str, width: int, height: int, duration: float, out_
                        assets: dict | None = None) -> Path:
     """Record an animated page to H.264 MP4 (yuv420p, high profile, faststart), frame-accurate."""
     _check_size(width, height)
+    await need_heavy()
     async with _slots():
         return await _render_video(html, width, height, duration, out_path, fps=fps, timeout_s=max(timeout_s, 120 + duration * 20),
                                    crf=crf, require_ok=require_ok, flatten=flatten, assets=assets)
@@ -366,6 +369,82 @@ def _slots() -> asyncio.Semaphore:
 
 
 _heavy_sem: dict[int, asyncio.Semaphore] = {}
+# How many videos this server renders at the same time (each is a browser plus ffmpeg at full size). The slow parts
+# that happen on your computer (voice-over, AI pictures and clips) don't count: several videos prepare those at once
+# while one renders here. Raise with HEAVY_SLOTS only on a bigger server (about 2 CPUs and 2 GB per slot).
+HEAVY_SLOTS = max(1, int(os.environ.get("HEAVY_SLOTS", "1") or 1))
+_zone: "ContextVar[dict | None]" = ContextVar("heavy_zone", default=None)
+
+
+_builds_sem: dict[int, asyncio.Semaphore] = {}
+
+
+def _builds_semaphore() -> asyncio.Semaphore:
+    """Video builds in progress at once: the render slot(s) plus one preparing the next video's voice and pictures."""
+    loop = id(asyncio.get_running_loop())
+    if loop not in _builds_sem:
+        if len(_builds_sem) > 8:
+            _builds_sem.clear()
+        _builds_sem[loop] = asyncio.Semaphore(HEAVY_SLOTS + 1)
+    return _builds_sem[loop]
+
+
+def _heavy_semaphore() -> asyncio.Semaphore:
+    loop = id(asyncio.get_running_loop())
+    if loop not in _heavy_sem:
+        if len(_heavy_sem) > 8:
+            _heavy_sem.clear()
+        _heavy_sem[loop] = asyncio.Semaphore(HEAVY_SLOTS)
+    return _heavy_sem[loop]
+
+
+@asynccontextmanager
+async def heavy_zone():
+    """Around a whole video build. The render slot is taken only when the build reaches its first heavy step
+    (need_heavy: browser captures, ffmpeg composing), so the voice-over and pictures made on your computer for the
+    next videos go on while this server renders another one."""
+    builds = _builds_semaphore()
+    if builds.locked():  # one rendering and one preparing already: leave the worker free for other tasks
+        if get_settings().cloud:
+            from app.services.jobs import WaitForNetwork
+
+            raise WaitForNetwork(60, "Waiting for the videos ahead of it")
+        from app.core.db import release
+
+        await release()
+    await builds.acquire()
+    z = {"held": False, "sem": None}
+    token = _zone.set(z)
+    try:
+        yield
+    finally:
+        if z["held"] and z["sem"] is not None:
+            z["sem"].release()
+        _zone.reset(token)
+        builds.release()
+
+
+async def need_heavy() -> None:
+    """Take the render slot for the build in progress (once; a no-op outside a video build)."""
+    z = _zone.get()
+    if z is None or z["held"]:
+        return
+    from app.core.db import release
+
+    sem = _heavy_semaphore()
+    if get_settings().cloud:
+        from app.services.jobs import REQUEST_ENDS, WaitForNetwork
+
+        while sem.locked():  # wait for the other video's render while time is left in this run
+            ends = REQUEST_ENDS.get()
+            if ends is not None and ends - time.monotonic() < HEAVY_NEEDS_S:
+                raise WaitForNetwork(60, "Waiting for the server to finish rendering another video")
+            await release()
+            await asyncio.sleep(3)
+    elif sem.locked():
+        await release()
+    await sem.acquire()
+    z["held"], z["sem"] = True, sem
 HEAVY_NEEDS_S = 15 * 60  # on the cloud: a video starts only with at least this much of its request left
 
 

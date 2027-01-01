@@ -9,6 +9,7 @@ import { Alert, Button, EmptyState, Input, PageHeader, Select, Spinner } from ".
 import { RejectDialog } from "../Approvals";
 import { setReportParams } from "../../components/ExportPdf";
 import { CommentBadge, PostStatus, STATUS_LABELS, fmt, tzLabel, useContentAccounts, useMeta, usePillars, useTz, type PostSummary } from "./shared";
+import { ListFooter, STATUS_TONES } from "../../components/ListFooter";
 
 const PAGE = 50;
 
@@ -56,7 +57,7 @@ export default function PostList() {
   }
   const q = useQuery({
     queryKey: ["posts", params.toString()],
-    queryFn: () => api<{ items: PostSummary[]; total: number }>(`/content/posts?${params}`),
+    queryFn: () => api<{ items: PostSummary[]; total: number; by_status?: Record<string, number>; by_platform?: Record<string, number> }>(`/content/posts?${params}`),
     placeholderData: keepPreviousData,
   });
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => { setF({ ...f, [k]: e.target.value }); setPage(0); };
@@ -230,6 +231,10 @@ export default function PostList() {
           </table>
         </div>
       )}
+      {items.length > 0 && <ListFooter rows={items} total={total} noun={["post", "posts"]} groups={[
+        { label: "Status", counts: q.data?.by_status, tones: STATUS_TONES, order: ["failed", "in_review", "scheduled", "published"] },
+        { label: "Platform", counts: Object.fromEntries(Object.entries(q.data?.by_platform ?? {}).map(([k, v]) => [meta.data?.platforms.find((x) => x.id === k)?.label ?? k, v])) },
+      ]} />}
       {total > PAGE && (
         <div className="mt-3 flex items-center justify-between text-sm text-muted">
           <span>{page * PAGE + 1}–{Math.min(total, (page + 1) * PAGE)} of {total}</span>

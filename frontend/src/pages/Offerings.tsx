@@ -10,6 +10,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Spinner, Textarea, Toggle, formatDate } from "../components/ui";
 import type { AccountBrief } from "./content/shared";
+import { ListFooter } from "../components/ListFooter";
 
 type Profile = {
   tagline: string; summary: string; audience: string[]; problems: string[]; deliverables: string[];
@@ -444,6 +445,11 @@ export default function Offerings() {
               <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                 {cards.map((o) => <OfferingTile key={o.name} o={o} canEdit={canEdit} onOpen={() => setOpened(o.name)} onEdit={() => setEditing(o)} />)}
               </div>
+              <ListFooter rows={cards} total={d.matched ?? d.total} noun={["offering", "offerings"]} groups={[
+                { label: "Status", of: (o) => o.status, tones: { ready: "good", error: "danger", running: "warn" } },
+                { label: "Category", of: (o) => o.category_label },
+                { label: "Added", of: (o) => (o.origin === "website" ? "from the website" : "by hand") },
+              ]} />
               {q.hasNextPage && <LoadMore loading={q.isFetchingNextPage} onVisible={() => { if (!q.isFetchingNextPage) q.fetchNextPage(); }} />}
             </>
           )}

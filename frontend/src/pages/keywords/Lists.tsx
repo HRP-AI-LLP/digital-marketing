@@ -8,6 +8,7 @@ import { Alert, Badge, Button, Card, EmptyState, Spinner, Toggle, formatDate } f
 import { useTrack, useWriteArticle } from "./Research";
 import { CostNote, Demand, IntentBadge, Kd, downloadCsv, num, sourceLabel, useOverview } from "./shared";
 import type { KwList } from "./types";
+import { ListFooter } from "../../components/ListFooter";
 
 const METHOD: Record<string, string> = {
   serp: "shared search results", embeddings: "meaning (embeddings)", ai: "AI grouping", words: "shared words",
@@ -135,6 +136,10 @@ function ListDetail({ id }: { id: string }) {
                 </tr>
               ))}
             </tbody>
+            <ListFooter colSpan={99} rows={items} noun={["keyword", "keywords"]} groups={[
+              { label: "Intent", of: (i) => i.intent },
+              { label: "Source", of: (i) => sourceLabel(i.source) },
+            ]} />
           </table>
         </div>
       )}

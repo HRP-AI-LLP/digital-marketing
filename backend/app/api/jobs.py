@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import status as http_status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from app.core.deps import Context, get_context, require
@@ -28,7 +29,7 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 # What each task does, in words people use (unknown kinds fall back to the technical name)
 LABELS = {
     "post.generate": "Write a post (text and media)", "post.publish": "Publish a post", "post.metrics": "Refresh post results",
-    "media.generate": "Create an image or video", "demos.capture": "Capture product demo screens", "academy.outline": "Plan a course's lessons", "voice.preview": "Speak a voice preview", "media.model3d": "Make a 3D model", "kids.plan": "Plan kids episodes", "kids.write": "Write a kids episode", "post.audit": "Check published posts", "products.analyse": "Analyse a product from its demo", "products.ideas": "Write post ideas for a product", "offerings.discover": "Find offerings on the website", "offerings.analyse": "Analyse an offering", "offerings.ideas": "Write post ideas for an offering", "launches.write": "Write a launch listing", "launches.daily": "Launch reminders and numbers", "privacy.sweep": "Delete personal data past its retention", "privacy.rekey": "Re-encrypt stored data", "account.refresh": "Refresh a connected account",
+    "media.generate": "Create an image or video", "demos.capture": "Capture product demo screens", "academy.outline": "Plan a course's lessons", "voice.preview": "Speak a voice preview", "media.model3d": "Make a 3D model", "kids.plan": "Plan kids episodes", "kids.write": "Write a kids episode", "kids.character_picture": "Draw a kids character", "post.audit": "Check published posts", "products.analyse": "Analyse a product from its demo", "products.ideas": "Write post ideas for a product", "offerings.discover": "Find offerings on the website", "offerings.analyse": "Analyse an offering", "offerings.ideas": "Write post ideas for an offering", "launches.write": "Write a launch listing", "launches.daily": "Launch reminders and numbers", "privacy.sweep": "Delete personal data past its retention", "privacy.rekey": "Re-encrypt stored data", "account.refresh": "Refresh a connected account",
     "inbox.sync": "Fetch new comments and messages", "inbox.listen": "Listen for mentions",
     "intel.crawl": "Read the company website", "intel.competitor_crawl": "Read a competitor's website",
     "intel.competitors": "Find competitors", "intel.extract": "Build the company profile", "intel.ideas": "Suggest topics",
@@ -86,6 +87,190 @@ async def list_jobs(kind: str | None = None, status_: str | None = None, status:
     order = Job.finished_at.desc().nulls_last() if st == "failed" else Job.created_at.desc()
     rows = (await ctx.session.scalars(q.order_by(order).limit(min(limit, 200)))).all()
     return [job_out(j) for j in rows if _allowed(ctx, j.kind, AREA_PERMS)]
+
+
+@router.get("/counts")
+async def job_counts(kind: str | None = None, status: str | None = None, since: datetime | None = None,
+                     ctx: Context = Depends(require("content.view"))):
+    """For the summary row under the task list: how many tasks there are in each state (all of them, not just the
+    shown page), and, for the chosen state, how many of each kind."""
+    from sqlalchemy import func
+
+    q = select(Job.kind, Job.status, func.count()).where(Job.organization_id == ctx.org_id)
+    if kind:
+        q = q.where(Job.kind.startswith(kind))
+    if since:
+        q = q.where(Job.finished_at >= since)
+    by_status: dict[str, int] = {}
+    by_kind: dict[str, int] = {}
+    for k, st, n in (await ctx.session.execute(q.group_by(Job.kind, Job.status))).all():
+        if not _allowed(ctx, k, AREA_PERMS):
+            continue
+        by_status[st] = by_status.get(st, 0) + n
+        if not status or st == status:
+            label = job_label(k)
+            by_kind[label] = by_kind.get(label, 0) + n
+    return {"by_status": by_status, "total": sum(by_status.values()),
+            "shown_total": by_status.get(status, 0) if status else sum(by_status.values()),
+            "by_kind": dict(sorted(by_kind.items(), key=lambda x: -x[1]))}
+
+
+@router.get("/video-queue")
+async def video_queue(ctx: Context = Depends(get_context)):
+    """Every video waiting to be made, in the order they'll be made, the one(s) being made now, and the videos that
+    failed recently (a failed video never stops the line: the next one starts). Someone who only runs Kids Social
+    sees the kids videos."""
+    from datetime import timedelta
+
+    from app.models import Post, SocialAccount
+
+    everything = "content.view" in ctx.permissions
+    if not everything and "kids.view" not in ctx.permissions:
+        raise HTTPException(http_status.HTTP_403_FORBIDDEN, "You don't have access to the video queue.")
+    s = ctx.session
+    since = datetime.now(UTC) - timedelta(hours=24)
+    jobs = (await s.scalars(select(Job).where(
+        Job.kind == "post.generate",
+        (Job.status.in_(["queued", "running", "paused"])) | ((Job.status == "failed") & (Job.finished_at >= since)))
+        .order_by(Job.priority, Job.run_after))).all()
+    ids = []
+    for j in jobs:
+        try:
+            ids.append(uuid.UUID(str((j.payload or {}).get("post_id"))))
+        except (ValueError, TypeError):
+            pass
+    posts = {p.id: p for p in (await s.scalars(select(Post).where(Post.id.in_(ids)))).all()} if ids else {}
+    accs = {a.id: a for a in (await s.scalars(select(SocialAccount))).all()}
+    making, waiting, failed = [], [], []
+    for j in jobs:
+        try:
+            p = posts.get(uuid.UUID(str((j.payload or {}).get("post_id"))))
+        except (ValueError, TypeError):
+            p = None
+        if p is None or p.post_type != "video" or p.status == "skipped":
+            continue
+        m = p.meta or {}
+        if not everything and not m.get("kids_episode_id"):
+            continue
+        a = accs.get(p.social_account_id)
+        kind = ("Kids " + ("episode" if m.get("kids_format") == "video" else "short")) if m.get("kids_episode_id") else \
+            ("Academy lesson" if m.get("course_format") == "lesson" else
+             ("Academy short" if m.get("course_id") else "Video"))
+        link = (f"/kids/{m.get('kids_series_id')}/{m.get('kids_episode_id')}" if m.get("kids_episode_id")
+                and "content.view" not in ctx.permissions else f"/posts/{p.id}")
+        row = {"job_id": str(j.id), "post_id": str(p.id), "title": p.title or p.topic, "platform": p.platform,
+               "account": a.name if a else None, "lang": m.get("lang"), "kind": kind, "link": link,
+               "progress": j.progress, "queued_at": j.created_at, "run_after": j.run_after,
+               "attempts": j.attempts, "error": j.error, "finished_at": j.finished_at, "paused": j.status == "paused",
+               "post_status": p.status}
+        if j.status == "running" and j.progress and "Waiting" in j.progress:
+            waiting.append(row)  # its turn came but it's waiting for the render slot
+        elif j.status == "running":
+            making.append(row)
+        elif j.status in ("queued", "paused"):
+            waiting.append(row)
+        else:
+            failed.append(row)
+    for i, r in enumerate(waiting):
+        r["position"] = i + 1
+    failed.sort(key=lambda r: r["finished_at"] or since, reverse=True)
+    from app.models import Organization
+
+    org = await s.get(Organization, ctx.org_id)
+    return {"making": making, "waiting": waiting, "failed": failed[:30],
+            "paused_all": bool((org.publishing or {}).get("video_queue_paused")) if org else False,
+            "can_control": "content.approve" in ctx.permissions or "kids.publish" in ctx.permissions,
+            "note": "One video is rendered at a time on the server and one GPU job at a time on your computer, so "
+                    "nothing runs out of memory. While one renders, the next videos' voice-overs and pictures are made."}
+
+
+class QueueAction(BaseModel):
+    action: str = Field(pattern="^(top|up|down|bottom|pause|resume|stop|retry)$")
+    job_id: uuid.UUID
+
+
+async def _queue_rights(ctx: Context) -> bool:
+    """True: every video; False: only Kids Social videos. Raises without either right."""
+    if "content.approve" in ctx.permissions:
+        return True
+    if "kids.publish" in ctx.permissions:
+        return False
+    raise HTTPException(http_status.HTTP_403_FORBIDDEN, "You need the permission to approve posts to change the queue.")
+
+
+@router.post("/video-queue/action")
+async def video_queue_action(body: QueueAction, ctx: Context = Depends(get_context)):
+    """Reorder (top, up, down, bottom), pause or resume one waiting video, stop it (it's taken out of the line and
+    can be made later with Re-create), or retry a failed one."""
+    from app.models import Post
+    from app.services import content_actions
+    from app.services.content import add_activity
+
+    everything = await _queue_rights(ctx)
+    s = ctx.session
+    job = await s.get(Job, body.job_id)
+    if job is None or job.kind != "post.generate":
+        raise HTTPException(http_status.HTTP_404_NOT_FOUND, "That video isn't in the queue.")
+    post = await s.get(Post, uuid.UUID(str((job.payload or {}).get("post_id"))))
+    if post is None or (not everything and not (post.meta or {}).get("kids_episode_id")):
+        raise HTTPException(http_status.HTTP_404_NOT_FOUND, "That video isn't in the queue.")
+    a = body.action
+    if a == "retry":
+        if job.status != "failed" and post.status not in ("failed", "in_review"):
+            raise HTTPException(http_status.HTTP_400_BAD_REQUEST, "Only a failed video can be retried.")
+        try:
+            msg = await content_actions.remake_media_by_id(s, post.id, ctx.user, "app", publish=post.mode == "full_auto")
+        except ValueError as e:
+            raise HTTPException(http_status.HTTP_400_BAD_REQUEST, str(e)) from None
+        await s.commit()
+        return {"ok": True, "message": msg}
+    if job.status == "running":
+        raise HTTPException(http_status.HTTP_400_BAD_REQUEST,
+                            "This video is being made right now: it can't be moved or stopped midway. It finishes in a "
+                            "few minutes (or fails, and the next one starts).")
+    if job.status not in ("queued", "paused"):
+        raise HTTPException(http_status.HTTP_400_BAD_REQUEST, "That video isn't waiting in the queue any more.")
+    if a == "pause":
+        job.status = "paused"
+        add_activity(s, post, "queue_paused", "Paused in the video queue", user=ctx.user)
+    elif a == "resume":
+        job.status = "queued"
+        add_activity(s, post, "queue_resumed", "Back in the video queue", user=ctx.user)
+    elif a == "stop":
+        job.status, job.finished_at, job.error = "cancelled", datetime.now(UTC), "Stopped from the video queue"
+        post.status, post.error = "failed", "Stopped from the video queue. Press Re-create to make it later."
+        add_activity(s, post, "queue_stopped", "Taken out of the video queue", user=ctx.user)
+    else:  # reorder: the waiting videos get explicit places (ahead of videos added later)
+        rows = (await s.scalars(select(Job).where(Job.kind == "post.generate", Job.status.in_(["queued", "paused"]))
+                                .order_by(Job.priority, Job.run_after))).all()
+        order = [j for j in rows]
+        i = next(k for k, j in enumerate(order) if j.id == job.id)
+        order.pop(i)
+        to = {"top": 0, "bottom": len(order), "up": max(0, i - 1), "down": min(len(order), i + 1)}[a]
+        order.insert(to, job)
+        for k, j in enumerate(order):
+            j.priority = -1000 + k
+        if a == "top":
+            job.run_after = min(job.run_after or datetime.now(UTC), datetime.now(UTC))
+    await s.commit()
+    return {"ok": True}
+
+
+class QueuePause(BaseModel):
+    paused: bool
+
+
+@router.post("/video-queue/pause")
+async def video_queue_pause(body: QueuePause, ctx: Context = Depends(get_context)):
+    """Pause or resume the whole video queue (the video being made now still finishes)."""
+    from app.models import Organization
+
+    if "content.approve" not in ctx.permissions:
+        raise HTTPException(http_status.HTTP_403_FORBIDDEN, "You need the permission to approve posts to pause the queue.")
+    org = await ctx.session.get(Organization, ctx.org_id)
+    org.publishing = {**(org.publishing or {}), "video_queue_paused": bool(body.paused)}
+    await ctx.session.commit()
+    return {"ok": True, "paused_all": bool(body.paused)}
 
 
 @router.get("/{job_id}")

@@ -7,6 +7,7 @@ import { useAuth } from "../../auth/AuthContext";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Spinner, StatusBadge, formatDate } from "../../components/ui";
 import { DeleteButton, ErrorText, JobStatus, SectionTitle, useIntelJobs } from "./shared";
 import type { JobStart, Overview, Source } from "./types";
+import { ListFooter, STATUS_TONES } from "../../components/ListFooter";
 
 const ACCEPT = ".pdf,.docx,.pptx,.txt,.md,.markdown,.html,.htm,.csv";
 
@@ -165,7 +166,10 @@ export default function SourcesTab({ overview }: { overview: Overview }) {
           />
         )}
         {!!sources.data?.length && (
-          <Card className="py-1"><ul className="divide-y divide-line">{sources.data.map((s) => <SourceRow key={s.id} s={s} canManage={canManage} />)}</ul></Card>
+          <><Card className="py-1"><ul className="divide-y divide-line">{sources.data.map((s) => <SourceRow key={s.id} s={s} canManage={canManage} />)}</ul></Card>
+          <ListFooter rows={sources.data} noun={["source", "sources"]} groups={[
+            { label: "Kind", of: (s) => s.kind }, { label: "Status", of: (s) => s.status, tones: STATUS_TONES },
+          ]} sums={[{ label: "Pages", value: sources.data.reduce((a, s) => a + s.page_count, 0).toLocaleString() }]} /></>
         )}
       </section>
     </div>

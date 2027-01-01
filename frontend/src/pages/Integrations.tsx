@@ -8,6 +8,7 @@ import { useAuth } from "../auth/AuthContext";
 import {
   Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Tabs, Textarea, Toggle, formatDate,
 } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 export type Spec = {
   id: string; kind: string; label: string; style: string; base_url: string; key: boolean; free: string; docs: string;
@@ -647,11 +648,15 @@ export default function Integrations() {
       {group && (
         <>
           <p className="mb-4 max-w-3xl text-sm text-muted">{group.blurb}</p>
-          {visible.length ? (
+          {visible.length ? (<>
             <ul className="divide-y divide-line rounded-xl border border-line bg-surface px-5">
               {visible.map((p) => <ProviderRow key={p.id} cfg={p} spec={specs[p.provider]} canManage={canManage} statuses={statuses} />)}
             </ul>
-          ) : (
+            <ListFooter rows={visible} noun={["integration", "integrations"]} groups={[
+              { label: "State", of: (p) => (p.enabled ? "on" : "off"), tones: { off: "warn" } },
+              { label: "Service", of: (p) => specs[p.provider]?.label ?? p.provider },
+            ]} />
+          </>) : (
             <EmptyState
               title="Nothing connected here yet"
               body={tab === "ai" ? "Start with Ollama on this laptop (free) or a free Gemini, Groq or Mistral key." : undefined}

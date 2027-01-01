@@ -530,7 +530,16 @@ TTS_POLL_S = 3.0
 
 async def _tts_request(c: httpx.AsyncClient, cfg: ProviderConfig, body: dict, deadline: float) -> httpx.Response:
     """Speak through the voice server's job API (start, then collect), so a long take never hits the tunnel's
-    100-second limit (Cloudflare 524). An older voice server without it gets the plain request."""
+    100-second limit (Cloudflare 524). An older voice server without it gets the plain request.
+    Holds the computer's GPU lock meanwhile: one GPU job at a time (voice, ComfyUI, 3D), so videos made in parallel
+    never fill the 8 GB GPU."""
+    from app.services.llm.client import LOCAL_GPU_LOCK
+
+    async with LOCAL_GPU_LOCK:
+        return await _tts_request_unlocked(c, cfg, body, deadline)
+
+
+async def _tts_request_unlocked(c: httpx.AsyncClient, cfg: ProviderConfig, body: dict, deadline: float) -> httpx.Response:
     import asyncio
     import time as _time
 

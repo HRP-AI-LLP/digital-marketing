@@ -9,6 +9,7 @@ import {
 } from "../components/ui";
 import { BestTimesPanel, EvergreenPanel } from "./SchedulesSmart";
 import { DAY_NAMES, PlatformTag, PostStatus, tzLabel, useMeta, usePillars, useTz, type AccountBrief } from "./content/shared";
+import { ListFooter } from "../components/ListFooter";
 
 type Schedule = {
   id: string; social_account_id: string; name: string; active: boolean; days_of_week: number[]; times: string[];
@@ -389,6 +390,10 @@ function ScheduleList({ tabs }: { tabs: ReactNode }) {
           ))}
         </div>
       )}
+      {groups.length > 0 && <ListFooter rows={groups.flatMap((g) => g.items)} noun={["schedule", "schedules"]} groups={[
+        { label: "State", of: (s) => (s.active ? "on" : "off"), tones: { off: "warn", on: "good" } },
+        { label: "Mode", of: (s) => s.mode },
+      ]} sums={[{ label: "Posting times a week", value: groups.flatMap((g) => g.items).reduce((a, s) => a + (s.active ? s.days_of_week.length * s.times.length : 0), 0) }]} />}
       {editing && (
         <ScheduleForm existing={editing === "new" ? undefined : editing}
           accounts={accountList.length ? accountList : (editing !== "new" && editing.account ? [editing.account] : [])}

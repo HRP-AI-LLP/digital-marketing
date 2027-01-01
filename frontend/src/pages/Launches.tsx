@@ -6,6 +6,7 @@ import { useAuth } from "../auth/AuthContext";
 import {
   Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Spinner, Tabs, Textarea, formatDate,
 } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 type PlatformInfo = {
   id: string; name: string; kind: string; kind_label: string; url: string; submit_url: string; timing: string;
@@ -115,6 +116,11 @@ function PlanTab({ d, canEdit }: { d: Data; canEdit: boolean }) {
           </div>
         </div>
       ))}
+      <ListFooter rows={items} total={show === "all" ? undefined : d.launches.length} noun={["launch", "launches"]} groups={[
+        { label: "Status", of: (l) => STATUS[l.status]?.[0] ?? l.status },
+        { label: "Due", of: (l) => (l.due ? "due now" : null), tones: { "due now": "danger" } },
+        { label: "Site", of: (l) => l.platform_name },
+      ]} />
       {planning && <PlanModal d={d} onClose={() => setPlanning(false)} />}
       {current && <LaunchModal l={current} canEdit={canEdit} onClose={() => setOpen(null)} />}
     </div>
@@ -312,6 +318,10 @@ function ReviewsTab({ d, canEdit }: { d: Data; canEdit: boolean }) {
             ))}
           </ul>
         )}
+        {inv.data && <ListFooter rows={inv.data.items} noun={["request", "requests"]} groups={[
+          { label: "Status", of: (i) => i.status, names: { sent: "Waiting" }, tones: { reviewed: "good", failed: "danger" } },
+          { label: "Site", of: (i) => (i.platform === "g2" ? "G2" : "Trustpilot") },
+        ]} />}
       </Card>
       {asking && <InviteModal platform={asking} subjects={d.subjects} onClose={() => { setAsking(null); inv.refetch(); }} />}
     </div>

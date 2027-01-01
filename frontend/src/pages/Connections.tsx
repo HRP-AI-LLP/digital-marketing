@@ -7,6 +7,7 @@ import { useAuth } from "../auth/AuthContext";
 import {
   Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Spinner, Tabs, Toggle, formatDate,
 } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 type EventInfo = { event: string; label: string };
 type Hook = {
@@ -190,6 +191,7 @@ function Deliveries({ hook, onClose, canManage }: { hook: Hook; onClose: () => v
         <>
           <p className="text-sm text-muted">The last 50 attempts (kept for 30 days). Failed messages are tried again up to 5 times, waiting longer each time.</p>
           <ul className="divide-y divide-line">{q.data.items.map((d) => <DeliveryRow key={d.id} d={d} hookId={hook.id} canManage={canManage} />)}</ul>
+          <ListFooter rows={q.data.items} noun={["delivery", "deliveries"]} groups={[{ label: "Result", of: (d) => (d.ok ? "delivered" : "failed"), tones: { failed: "danger", delivered: "good" } }, { label: "Event", of: (d) => d.event }]} />
         </>
       )}
     </Modal>
@@ -286,7 +288,8 @@ function WebhooksTab() {
       {hooks.isLoading ? <Spinner label="Loading…" /> : !hooks.data?.items.length ? (
         <EmptyState title="No webhooks yet" body="Add the address from your automation tool and choose which events it should hear about."
           action={canManage ? <Button onClick={() => setAdding(true)}><Plus size={16} /> Add webhook</Button> : undefined} />
-      ) : hooks.data.items.map((h) => <HookCard key={h.id} hook={h} events={ev} canManage={canManage} />)}
+      ) : <>{hooks.data.items.map((h) => <HookCard key={h.id} hook={h} events={ev} canManage={canManage} />)}
+        <ListFooter rows={hooks.data.items} noun={["webhook", "webhooks"]} groups={[{ label: "State", of: (h) => (h.active ? "on" : "off") }]} /></>}
       {adding && ev.length > 0 && <HookForm events={ev} onClose={() => setAdding(false)} />}
     </div>
   );
@@ -429,6 +432,7 @@ function TokensTab() {
                 </tr>
               ))}
             </tbody>
+            <ListFooter colSpan={8} rows={tokens.data.items} noun={["token", "tokens"]} groups={[{ label: "State", of: (t) => t.state, tones: { active: "good", revoked: "danger", expired: "warn" } }]} />
           </table>
         </div>
       )}

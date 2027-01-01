@@ -4,6 +4,7 @@ import { Lock, Plus } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { Alert, Button, Field, Input, PageHeader } from "../components/ui";
+import { ListFooter } from "../components/ListFooter";
 
 export type Role = { id: string; name: string; description: string | null; is_system: boolean; permissions: string[]; member_count: number };
 type Permission = { code: string; group: string; description: string };
@@ -77,6 +78,8 @@ export default function Roles() {
             </li>
           ))}
           {isNew && <li className="rounded-md border border-dashed border-brand/50 px-3 py-2 text-sm text-brand">New role</li>}
+          <li><ListFooter rows={roles.data ?? []} noun={["role", "roles"]} groups={[{ label: "Kind", of: (r) => (r.is_system ? "built-in" : "custom") }]}
+            sums={[{ label: "People", value: (roles.data ?? []).reduce((a, r) => a + r.member_count, 0) }]} /></li>
         </ul>
 
         {(role || isNew) && (

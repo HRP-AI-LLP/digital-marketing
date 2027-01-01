@@ -10,6 +10,7 @@ import { OccasionStrip, OccasionsTab } from "./research/Occasions";
 import { RunLog, RunStatusIcon } from "./research/RunPanel";
 import SettingsPanel, { ProviderNotice } from "./research/Settings";
 import { fmtDay, type Brief, type Overview, type Run, type SettingsMeta } from "./research/types";
+import { ListFooter } from "../components/ListFooter";
 
 type Tab = "briefs" | "occasions" | "history" | "settings";
 const TABS: Tab[] = ["briefs", "occasions", "history", "settings"];
@@ -170,6 +171,11 @@ function HistoryTab({ tz, openDay }: { tz: string; openDay: (d: string) => void 
             </tr>
           ))}
         </tbody>
+        <ListFooter colSpan={7} rows={runs.data} noun={["run", "runs"]} groups={[
+          { label: "Status", of: (r) => r.status, tones: { failed: "danger", done: "good" } },
+          { label: "Run", of: (r) => (r.trigger === "scheduled" ? "Daily" : "By hand") },
+        ]} sums={[{ label: "Ideas", value: runs.data.reduce((a, r) => a + (r.stats.briefs ?? 0), 0) },
+          { label: "Pages read", value: runs.data.reduce((a, r) => a + (r.stats.pages_read ?? 0), 0) }]} />
       </table>
     </div>
   );
