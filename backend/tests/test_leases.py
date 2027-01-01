@@ -43,3 +43,27 @@ async def test_the_gpu_runs_one_job_at_a_time_across_instances(client):
 
     await asyncio.gather(job(one, "a"), job(other, "b"))
     assert order in (["a in", "a out", "b in", "b out"], ["b in", "b out", "a in", "a out"])
+
+
+async def test_waiting_video_gives_its_worker_slot_back():
+    """Laptop too: when enough videos are building, the next one is requeued (WaitForNetwork) instead of holding one
+    of the worker's task slots while it waits, so other tasks keep running."""
+    import pytest as _pytest
+
+    from app.services import leases as _leases
+    from app.services import media_render
+    from app.services.jobs import WaitForNetwork
+
+    held = []
+    for _ in range(media_render.HEAVY_SLOTS + 1):
+        held.append(await _leases.try_acquire("builds", media_render.HEAVY_SLOTS + 1, 60))
+    try:
+        with _pytest.raises(WaitForNetwork) as e:
+            async with media_render.heavy_zone():
+                pass
+        assert "videos ahead" in str(e.value) and e.value.delay == 20
+    finally:
+        for h in held:
+            if h is not None:
+                await h.release()
+    assert media_render.HEAVY_SLOTS == 2  # the laptop renders two at a time (the cloud one)

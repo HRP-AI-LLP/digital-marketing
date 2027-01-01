@@ -372,7 +372,16 @@ _heavy_sem: dict[int, asyncio.Semaphore] = {}
 # How many videos this server renders at the same time (each is a browser plus ffmpeg at full size). The slow parts
 # that happen on your computer (voice-over, AI pictures and clips) don't count: several videos prepare those at once
 # while one renders here. Raise with HEAVY_SLOTS only on a bigger server (about 2 CPUs and 2 GB per slot).
-HEAVY_SLOTS = max(1, int(os.environ.get("HEAVY_SLOTS", "1") or 1))
+def _heavy_slots() -> int:
+    """Videos rendered at the same time: 1 on the small cloud instance, 2 on the laptop (about 2 CPUs and 2 GB each;
+    the GPU steps still take turns). HEAVY_SLOTS overrides."""
+    raw = os.environ.get("HEAVY_SLOTS", "")
+    if raw.strip():
+        return max(1, int(raw))
+    return 1 if get_settings().cloud else 2
+
+
+HEAVY_SLOTS = _heavy_slots()
 _zone: "ContextVar[dict | None]" = ContextVar("heavy_zone", default=None)
 
 
@@ -389,15 +398,12 @@ async def heavy_zone():
     from app.services import leases
 
     builds = await leases.try_acquire("builds", HEAVY_SLOTS + 1, RENDER_TTL)
-    if builds is None:  # one rendering and one preparing already: leave the worker free for other tasks
-        if get_settings().cloud:
-            from app.services.jobs import WaitForNetwork
+    if builds is None:
+        # Enough videos rendering and preparing already: give the worker's slot back (the video keeps its place and
+        # is tried again shortly), so other tasks (text posts, checks, analyses) aren't stuck behind a waiting video.
+        from app.services.jobs import WaitForNetwork
 
-            raise WaitForNetwork(60, "Waiting for the videos ahead of it")
-        from app.core.db import release
-
-        await release()
-        builds = await leases.acquire("builds", HEAVY_SLOTS + 1, RENDER_TTL, poll=5)
+        raise WaitForNetwork(60 if get_settings().cloud else 20, "Waiting for the videos ahead of it")
     z = {"held": False, "lease": None}
     token = _zone.set(z)
     try:

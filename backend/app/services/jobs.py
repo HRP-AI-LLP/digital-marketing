@@ -318,8 +318,13 @@ def tick_worker() -> "Worker":
 
 
 class Worker:
-    def __init__(self, concurrency: int = 3, poll_seconds: float = 2.0):
+    def __init__(self, concurrency: int | None = None, poll_seconds: float = 2.0):
+        from app.core.config import get_settings
         from app.services import uptime
+
+        if concurrency is None:
+            st = get_settings()
+            concurrency = st.worker_concurrency or (3 if st.cloud else 6)
 
         self.watchdog = uptime.Watchdog()  # becomes uptime.WATCHDOG once run() starts
         self.concurrency = concurrency

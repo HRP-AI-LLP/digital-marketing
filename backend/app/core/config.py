@@ -90,6 +90,9 @@ class Settings(BaseSettings):
     storage_dir: str = str(ROOT_DIR / "storage")
     crawl_max_pages: int = 150
     worker_in_process: bool = False  # run the job worker inside the API process
+    # Tasks the worker runs at once besides publishing (0 = 6 on the laptop, 3 in the cloud). A video waiting for its
+    # turn gives its slot back, so this is about text posts, checks and analyses running beside the videos.
+    worker_concurrency: int = 0
     playwright_chromium_path: str = ""  # optional explicit Chromium path for media rendering
     # Webhooks: allow http://localhost / 127.0.0.1 addresses (for testing a local n8n). Private and internal
     # addresses are always refused.

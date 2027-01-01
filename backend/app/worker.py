@@ -17,7 +17,7 @@ logsafe.install()
 
 async def main() -> None:
     load_all()
-    worker = Worker(concurrency=3)
+    worker = Worker()  # 6 tasks at once on the laptop (WORKER_CONCURRENCY)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
