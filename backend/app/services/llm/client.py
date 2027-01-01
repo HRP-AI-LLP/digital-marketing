@@ -9,7 +9,9 @@ import httpx
 from app.services.llm.catalog import BY_ID
 
 # Local GPU models run one request at a time (8 GB VRAM).
-LOCAL_GPU_LOCK = asyncio.Semaphore(1)
+from app.services.leases import GpuLock  # noqa: E402
+
+LOCAL_GPU_LOCK = GpuLock()  # one job at a time on the computer's GPU, across every server instance (see leases.py)
 TIMEOUT = httpx.Timeout(180.0, connect=10.0)
 # Local models on a laptop GPU can need several minutes for long prompts (company analysis, articles).
 LOCAL_TIMEOUT = httpx.Timeout(600.0, connect=10.0)

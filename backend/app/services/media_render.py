@@ -376,35 +376,20 @@ HEAVY_SLOTS = max(1, int(os.environ.get("HEAVY_SLOTS", "1") or 1))
 _zone: "ContextVar[dict | None]" = ContextVar("heavy_zone", default=None)
 
 
-_builds_sem: dict[int, asyncio.Semaphore] = {}
-
-
-def _builds_semaphore() -> asyncio.Semaphore:
-    """Video builds in progress at once: the render slot(s) plus one preparing the next video's voice and pictures."""
-    loop = id(asyncio.get_running_loop())
-    if loop not in _builds_sem:
-        if len(_builds_sem) > 8:
-            _builds_sem.clear()
-        _builds_sem[loop] = asyncio.Semaphore(HEAVY_SLOTS + 1)
-    return _builds_sem[loop]
-
-
-def _heavy_semaphore() -> asyncio.Semaphore:
-    loop = id(asyncio.get_running_loop())
-    if loop not in _heavy_sem:
-        if len(_heavy_sem) > 8:
-            _heavy_sem.clear()
-        _heavy_sem[loop] = asyncio.Semaphore(HEAVY_SLOTS)
-    return _heavy_sem[loop]
+RENDER_TTL = 240  # a render slot held by a server that stopped frees itself after this (while working it's renewed)
 
 
 @asynccontextmanager
 async def heavy_zone():
     """Around a whole video build. The render slot is taken only when the build reaches its first heavy step
     (need_heavy: browser captures, ffmpeg composing), so the voice-over and pictures made on your computer for the
-    next videos go on while this server renders another one."""
-    builds = _builds_semaphore()
-    if builds.locked():  # one rendering and one preparing already: leave the worker free for other tasks
+    next videos go on while this server renders another one. Both the builds in progress (render slots + 1 preparing)
+    and the render slots are database leases (leases.py): shared by every server instance, and freed on their own if
+    a server stops mid-build, so a lost build never leaves the queue waiting for it."""
+    from app.services import leases
+
+    builds = await leases.try_acquire("builds", HEAVY_SLOTS + 1, RENDER_TTL)
+    if builds is None:  # one rendering and one preparing already: leave the worker free for other tasks
         if get_settings().cloud:
             from app.services.jobs import WaitForNetwork
 
@@ -412,16 +397,16 @@ async def heavy_zone():
         from app.core.db import release
 
         await release()
-    await builds.acquire()
-    z = {"held": False, "sem": None}
+        builds = await leases.acquire("builds", HEAVY_SLOTS + 1, RENDER_TTL, poll=5)
+    z = {"held": False, "lease": None}
     token = _zone.set(z)
     try:
         yield
     finally:
-        if z["held"] and z["sem"] is not None:
-            z["sem"].release()
+        if z["lease"] is not None:
+            await z["lease"].release()
         _zone.reset(token)
-        builds.release()
+        await builds.release()
 
 
 async def need_heavy() -> None:
@@ -430,21 +415,20 @@ async def need_heavy() -> None:
     if z is None or z["held"]:
         return
     from app.core.db import release
+    from app.services import leases
 
-    sem = _heavy_semaphore()
-    if get_settings().cloud:
-        from app.services.jobs import REQUEST_ENDS, WaitForNetwork
+    lease = await leases.try_acquire("render", HEAVY_SLOTS, RENDER_TTL)
+    while lease is None:
+        if get_settings().cloud:
+            from app.services.jobs import REQUEST_ENDS, WaitForNetwork
 
-        while sem.locked():  # wait for the other video's render while time is left in this run
             ends = REQUEST_ENDS.get()
             if ends is not None and ends - time.monotonic() < HEAVY_NEEDS_S:
                 raise WaitForNetwork(60, "Waiting for the server to finish rendering another video")
-            await release()
-            await asyncio.sleep(3)
-    elif sem.locked():
         await release()
-    await sem.acquire()
-    z["held"], z["sem"] = True, sem
+        await asyncio.sleep(3)
+        lease = await leases.try_acquire("render", HEAVY_SLOTS, RENDER_TTL)
+    z["held"], z["lease"] = True, lease
 HEAVY_NEEDS_S = 15 * 60  # on the cloud: a video starts only with at least this much of its request left
 
 
