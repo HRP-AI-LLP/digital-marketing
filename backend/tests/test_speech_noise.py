@@ -137,7 +137,7 @@ def test_voice_over_compared_with_the_script():
 async def test_voice_over_mismatch_is_a_problem(monkeypatch, tmp_path):
     from app.services import speech_match
 
-    async def heard(path, lang):
+    async def heard(path, lang, seconds=0):
         return "something else entirely"
 
     monkeypatch.setattr(speech_match, "transcribe", heard)
@@ -145,8 +145,42 @@ async def test_voice_over_mismatch_is_a_problem(monkeypatch, tmp_path):
     p = await speech_match.problem(tmp_path / "v.mp4", meta)
     assert p and "doesn't say what the script says" in p
 
-    async def good(path, lang):
+    async def good(path, lang, seconds=0):
         return "python keeps your code safe in files you can run again"
 
     monkeypatch.setattr(speech_match, "transcribe", good)
     assert await speech_match.problem(tmp_path / "v.mp4", meta) is None
+
+
+async def test_listener_never_holds_up_a_video(monkeypatch, tmp_path):
+    """While the model loads, or when a transcript takes too long, the video goes on without the check."""
+    import asyncio as _asyncio
+    import time
+
+    from app.services import speech_match
+
+    monkeypatch.setattr(speech_match, "enabled", lambda: True)
+    monkeypatch.setattr(speech_match, "_model", {"m": None, "off_until": 0.0, "loading": None})
+
+    def slow_load():
+        time.sleep(0.3)
+        return object()
+
+    monkeypatch.setattr(speech_match, "_load_sync", slow_load)
+    assert await speech_match.transcribe(tmp_path / "v.mp4", "en", 5) is None  # still loading: no wait
+    await _asyncio.sleep(0.5)
+    assert speech_match._model["m"] is not None
+
+    def hang(path, lang):
+        time.sleep(2)
+        return "late"
+
+    monkeypatch.setattr(speech_match, "_transcribe_sync", hang)
+    real_wait_for = _asyncio.wait_for
+
+    async def short_wait(aw, timeout):
+        return await real_wait_for(aw, min(timeout, 0.2))
+
+    monkeypatch.setattr(speech_match.asyncio, "wait_for", short_wait)
+    assert await speech_match.transcribe(tmp_path / "v.mp4", "en", 5) is None  # too long: skipped
+    assert speech_match._model["off_until"] > time.time()  # and the check rests

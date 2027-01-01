@@ -330,6 +330,35 @@ def idle_wait(poll: float, idle: int, until: datetime | None = None) -> float:
     return min(IDLE_MAX_S, poll * 2 ** (idle - 3))
 
 
+def where_waiting(tally: dict | None) -> str:
+    """The await chain (innermost last) of every asyncio task working for the job whose step tally this is."""
+    import linecache
+
+    out = []
+    for t in asyncio.all_tasks():
+        try:
+            if tally is None or t.get_context().get(_step_tally_var()) is not tally:
+                continue
+        except AttributeError:  # Python < 3.12: no Task.get_context
+            continue
+        lines, c = [], t.get_coro()
+        while c is not None:
+            f = getattr(c, "cr_frame", None) or getattr(c, "gi_frame", None) or getattr(c, "ag_frame", None)
+            if f is not None:
+                code = linecache.getline(f.f_code.co_filename, f.f_lineno).strip()
+                lines.append(f"  {f.f_code.co_filename.rsplit('app', 1)[-1]}:{f.f_lineno} {f.f_code.co_name}: {code[:120]}")
+            c = getattr(c, "cr_await", None) or getattr(c, "gi_yieldfrom", None) or getattr(c, "ag_await", None)
+        if lines:
+            out.append("\n".join(lines[-12:]))
+    return "\n---\n".join(out) or "  (no task found)"
+
+
+def _step_tally_var():
+    from app.services import step_timing
+
+    return step_timing._TALLY
+
+
 def machine_kinds() -> tuple[list[str], list[str]]:
     """(kinds this machine never takes, the only kinds it takes) from WORKER_SKIP_KINDS / WORKER_ONLY_KINDS: several
     machines can work on the same database, each taking the work it's suited to."""
@@ -357,6 +386,7 @@ class Worker:
         self._sem = asyncio.Semaphore(concurrency)
         self._fast_sem = asyncio.Semaphore(2)
         self._done_ids: list[uuid.UUID] = []
+        self._running: dict[uuid.UUID, tuple] = {}  # job -> (asyncio task, started (monotonic), kind)
         self._started: dict[uuid.UUID, tuple[datetime, int]] = {}  # job -> (this attempt's start, attempt number)
         self._tasks: set[asyncio.Task] = set()
 
@@ -399,6 +429,7 @@ class Worker:
                 try:
                     await self.run_job(j)
                 finally:
+                    self._running.pop(j.id, None)
                     sm.release()
 
             t = asyncio.create_task(_go())
@@ -513,13 +544,41 @@ class Worker:
             await s.execute(update(Job).where(Job.id == job_id).values(**values))
             await s.commit()
 
+    STUCK_S = 15 * 60
+
+    async def _stuck_loop(self) -> None:
+        """Every minute: a task running for over 15 minutes gets the place it's waiting at written to the worker log
+        (file, line and code of each step it's inside), once every 15 minutes, so a hang is found, not guessed."""
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=60)
+            except TimeoutError:
+                pass
+            try:
+                now = time.monotonic()
+                for jid, (tally, started, kind, last) in list(self._running.items()):
+                    if now - started < self.STUCK_S or now - last < self.STUCK_S:
+                        continue
+                    self._running[jid] = (tally, started, kind, now)
+                    log.warning("task %s %s has run %d min; waiting at:\n%s", kind, jid, (now - started) // 60,
+                                where_waiting(tally))
+            except Exception:  # noqa: BLE001
+                log.exception("stuck-task check failed")
+
     async def run_job(self, job: Job) -> None:
         if not hasattr(self, "_started"):
             self._started = {}
         self._started[job.id] = (datetime.now(UTC), job.attempts)
         from app.services import step_timing
 
-        step_timing.begin()  # this task runs in its own asyncio task, so the tally is its own
+
+        async def note(msg: str, jid=job.id) -> None:
+            async with platform_session() as ps:
+                await ps.execute(update(Job).where(Job.id == jid).values(progress=msg[:500]))
+                await ps.commit()
+
+        step_timing.begin(note)  # this task runs in its own asyncio task, so the tally is its own
+        self._running[job.id] = (step_timing._TALLY.get(), time.monotonic(), job.kind, 0.0)
         fn = HANDLERS.get(job.kind)
         if fn is None:
             await self._finish(job.id, status="failed", error=f"No handler for {job.kind}", finished_at=datetime.now(UTC))
@@ -728,9 +787,12 @@ class Worker:
             self.watchdog.online = True
         self._tasks.add(asyncio.create_task(self._recovery_loop()))
         self._tasks.add(asyncio.create_task(self._watchdog_loop()))
-        from app.services import keep_awake
+        from app.services import keep_awake, speech_match
 
+        self._tasks.add(asyncio.create_task(self._stuck_loop()))
         self._tasks.add(asyncio.create_task(keep_awake.loop(self._stop)))
+        if speech_match.enabled():
+            await speech_match.ready()  # starts loading the listener in the background (downloaded once)
         log.info("worker %s started with %d handlers, %d periodic tasks", self.name, len(HANDLERS), len(PERIODIC))
         for i, (name, seconds, fn) in enumerate(PERIODIC):
             self._tasks.add(asyncio.create_task(self._periodic_loop(name, seconds, fn, i)))

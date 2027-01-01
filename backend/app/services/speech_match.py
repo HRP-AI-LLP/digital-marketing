@@ -18,13 +18,17 @@ from app.core.config import get_settings
 log = logging.getLogger(__name__)
 MODEL = "small"  # multilingual (Hindi and English), about 470 MB, downloaded once
 MIN_MATCH = {"en": 0.6, "hi": 0.3}  # share of the script's words heard; Hindi scripts mix scripts and English words
-_model = {"m": None}
+_model = {"m": None, "off_until": 0.0, "loading": None}
 _lock = asyncio.Lock()
+LOAD_TIMEOUT_S = 600  # the first use downloads the model (~470 MB); never longer than this
+REST_S = 30 * 60  # after a failure or time-out the check rests, and videos go on without it
 
 
 def enabled() -> bool:
+    import time
+
     st = get_settings()
-    if st.cloud or not st.voice_check:
+    if st.cloud or not st.voice_check or time.time() < _model["off_until"]:
         return False
     try:
         import faster_whisper  # noqa: F401
@@ -48,25 +52,66 @@ def match(script: str, heard: str) -> float:
     return sum(m.size for m in sm.get_matching_blocks()) / len(a)
 
 
-def _transcribe_sync(path: Path, lang: str) -> str:
+def _load_sync():
+    import os
+
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")  # a stalled download fails instead of hanging
     from faster_whisper import WhisperModel
 
-    if _model["m"] is None:
-        _model["m"] = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=4)
+    return WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=4)
+
+
+async def ready() -> bool:
+    """The model is loaded (downloaded once). Loading happens in the background, never inside a video's task: a video
+    that is checked while the model is still loading goes on without the check."""
+    if _model["m"] is not None:
+        return True
+    if _model["loading"] is None:
+        async def load():
+            import time
+
+            try:
+                _model["m"] = await asyncio.wait_for(asyncio.to_thread(_load_sync), timeout=LOAD_TIMEOUT_S)
+                log.info("voice-over listener ready (faster-whisper %s)", MODEL)
+            except Exception as e:  # noqa: BLE001
+                log.warning("voice-over listener couldn't load (%s): videos go on without the check for 30 minutes", e)
+                _model["off_until"] = time.time() + REST_S
+            finally:
+                _model["loading"] = None
+
+        _model["loading"] = asyncio.create_task(load())
+    return False
+
+
+def _transcribe_sync(path: Path, lang: str) -> str:
     segments, _ = _model["m"].transcribe(str(path), language=lang if lang in ("en", "hi") else None, beam_size=1,
                                          vad_filter=True)
     return " ".join(s.text for s in segments)
 
 
-async def transcribe(path: Path, lang: str = "en") -> str | None:
-    if not enabled():
+async def transcribe(path: Path, lang: str = "en", audio_seconds: float = 600) -> str | None:
+    """What the video says, or None (check off, model still loading, busy too long, or it failed): never a reason for
+    a video to wait. Each run is limited to about 1.5x the audio's length (at least 3 minutes)."""
+    import time
+
+    if not enabled() or not await ready():
         return None
-    async with _lock:  # one at a time: it uses several processor cores
-        try:
-            return await asyncio.to_thread(_transcribe_sync, path, lang)
-        except Exception as e:  # noqa: BLE001 - the other checks still count
-            log.info("voice-over transcript failed: %s", e)
-            return None
+    try:
+        await asyncio.wait_for(_lock.acquire(), timeout=120)  # one at a time (it uses several cores)
+    except TimeoutError:
+        return None  # another check has been running a while: skip this one rather than wait
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_transcribe_sync, path, lang),
+                                      timeout=max(180.0, audio_seconds * 1.5))
+    except TimeoutError:
+        log.warning("voice-over transcript took too long: skipped, and the check rests for 30 minutes")
+        _model["off_until"] = time.time() + REST_S
+        return None
+    except Exception as e:  # noqa: BLE001 - the other checks still count
+        log.info("voice-over transcript failed: %s", e)
+        return None
+    finally:
+        _lock.release()
 
 
 def script_text(meta: dict) -> tuple[str, str] | None:
@@ -90,7 +135,13 @@ async def problem(path: Path, meta: dict) -> str | None:
     want = script_text(meta)
     if want is None:
         return None
-    heard = await transcribe(path, want[1])
+    from app.services.media_render import probe
+
+    try:
+        seconds = float((await probe(path)).get("duration") or 600)
+    except Exception:  # noqa: BLE001
+        seconds = 600.0
+    heard = await transcribe(path, want[1], seconds)
     if heard is None:
         return None
     score = match(speakable(want[0]), heard)

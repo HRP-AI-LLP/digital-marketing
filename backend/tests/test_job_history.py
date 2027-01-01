@@ -129,9 +129,37 @@ async def test_each_attempt_records_its_steps():
         await jobs.Worker().run_job(j)
         async with platform_session() as s:
             j = await s.get(Job, j.id)
+            assert j.history, (j.status, j.error)
             steps = j.history[-1]["steps"]
             assert j.status == "done" and steps["voice-over"]["count"] == 2 and steps["encoding"]["count"] == 2
             await s.delete(j)
             await s.commit()
     finally:
         jobs.HANDLERS.pop("test.steps", None)
+
+
+async def test_long_running_task_says_where_it_waits():
+    """The stuck-task log names the file and line each running step waits at, and steps show as progress."""
+    import asyncio as _asyncio
+
+    from app.services import jobs, step_timing
+
+    notes = []
+
+    async def note(m):
+        notes.append(m)
+
+    step_timing.begin(note)
+    tally = step_timing._TALLY.get()
+    gate = _asyncio.Event()
+
+    @step_timing.timed("voice-over")
+    async def voice():
+        await gate.wait()
+
+    t = _asyncio.create_task(voice())
+    await _asyncio.sleep(0.05)
+    text = jobs.where_waiting(tally)
+    gate.set()
+    await t
+    assert "gate.wait()" in text and notes == ["Making the voice-over…"]

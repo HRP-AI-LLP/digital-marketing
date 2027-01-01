@@ -112,6 +112,9 @@ async def check_post(session: AsyncSession, post: Post) -> list[str]:
     except ImportError:  # the media studio isn't installed: nothing to look at
         return []
 
+    from app.services import step_timing
+
+    await step_timing.say("checking")
     out: list[str] = []
     for mid in post.media_ids or []:
         asset = await session.get(MediaAsset, mid)

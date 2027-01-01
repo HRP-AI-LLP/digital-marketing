@@ -11,10 +11,29 @@ import time
 from contextvars import ContextVar
 
 _TALLY: ContextVar[dict | None] = ContextVar("step_tally", default=None)
+# The running job's progress writer (JobContext.progress), so a step can say what it's doing in Background tasks.
+_NOTE: ContextVar = ContextVar("step_note", default=None)
+LABELS = {"voice-over": "Making the voice-over", "AI pictures": "Making the AI pictures", "AI clips": "Making AI video clips",
+          "frame capture": "Drawing the video frames", "encoding": "Putting the video together",
+          "AI text": "Writing with AI", "checking": "Checking the finished video (sound, noise, what it says)",
+          "links": "Checking the links"}
 
 
-def begin() -> object:
+def begin(note=None) -> object:
+    _NOTE.set(note)
     return _TALLY.set({})
+
+
+async def say(name: str) -> None:
+    """Show what the running job is doing now (once per change of step), e.g. "Making the voice-over…"."""
+    note, t = _NOTE.get(), _TALLY.get()
+    if note is None or t is None or t.get("_said") == (name, 0):
+        return
+    t["_said"] = (name, 0)
+    try:
+        await note(LABELS.get(name, name) + "…")
+    except Exception:  # noqa: BLE001 - only a progress note
+        pass
 
 
 def end(token: object) -> None:
@@ -26,7 +45,8 @@ def current() -> dict:
     t = _TALLY.get()
     if not t:
         return {}
-    return {k: {"seconds": round(v[0], 1), "count": v[1]} for k, v in sorted(t.items(), key=lambda kv: -kv[1][0])}
+    real = [(k, v) for k, v in t.items() if not k.startswith("_")]  # "_in:…" / "_said" are bookkeeping
+    return {k: {"seconds": round(v[0], 1), "count": v[1]} for k, v in sorted(real, key=lambda kv: -kv[1][0])}
 
 
 def add(name: str, seconds: float) -> None:
@@ -47,6 +67,7 @@ def timed(name: str):
             if t is None or t.get("_in:" + name):
                 return await fn(*a, **kw)
             t["_in:" + name] = (0.0, 0)
+            await say(name)
             t0 = time.perf_counter()
             try:
                 return await fn(*a, **kw)
