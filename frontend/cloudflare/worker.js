@@ -95,7 +95,9 @@ async function forward(request, env, url, ctx) {
   } catch (e) {
     res = null;
   }
-  if (res && !LAPTOP_DOWN.has(res.status)) return tagged(res, url, "laptop");
+  // Only a reply marked by the laptop's studio counts: anything else (the tunnel's own 404 for a path it doesn't
+  // forward, an error page) means the laptop can't serve the studio right now, so the cloud answers instead.
+  if (res && !LAPTOP_DOWN.has(res.status) && res.headers.get("X-Studio-Laptop") === "1") return tagged(res, url, "laptop");
   markLaptopDown(env, ctx);
   if (body === undefined && !["GET", "HEAD"].includes(request.method)) {
     const msg = { detail: "The studio's laptop is off. Please try again when it's back on.", read_only: true };

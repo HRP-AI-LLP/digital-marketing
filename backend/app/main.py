@@ -177,7 +177,9 @@ async def tunnel_guard(request: Request, call_next):
     if via_tunnel or (_public_host() and host == _public_host()):
         lv = _laptop_secret()
         if lv and hmac.compare_digest(request.headers.get("x-laptop-verify", ""), lv):
-            return await call_next(request)  # the studio's own website (Cloudflare Worker): the laptop serves it all
+            response = await call_next(request)  # the studio's own website (Cloudflare Worker): the laptop serves it all
+            response.headers["X-Studio-Laptop"] = "1"  # proof for the Worker that the laptop's studio answered
+            return response
         if (settings.api_tokens_via_tunnel and request.url.path.startswith(API_PREFIX + "/")
                 and (request.headers.get("authorization") or "").startswith("Bearer hrp_")):
             return await call_next(request)  # opt-in: automation tools with an API token (checked in get_context)

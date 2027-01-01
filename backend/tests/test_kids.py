@@ -285,6 +285,7 @@ async def test_video_queue_lists_kids_videos_in_order(client, kidsllm):
     assert len(q["waiting"]) == 1 and q["waiting"][0]["position"] == 1 and q["waiting"][0]["kind"] == "Kids short"
     ep = (await client.get(f"/kids/series/{sid}/episodes/{eid}", headers=o["h"])).json()
     assert ep["posts"][0]["videos_ahead"] == 0
+    assert ep["posts"][0]["queue_job_id"] == q["waiting"][0]["job_id"]  # "Make it now" on the episode page
 
 
 async def test_video_queue_controls(client, kidsllm):

@@ -32,7 +32,8 @@ async def test_worker_with_laptop_secret_reaches_the_whole_api(client, admin, la
     assert (await client.get("/auth/me", headers={**auth(a), **bad})).status_code == 404
     # The studio's website (Worker) adds the secret: everything works, sign-in included.
     ok = {**TUNNEL, "x-laptop-verify": laptop_secret}
-    assert (await client.get("/auth/me", headers={**auth(a), **ok})).status_code == 200
+    r = await client.get("/auth/me", headers={**auth(a), **ok})
+    assert r.status_code == 200 and r.headers["x-studio-laptop"] == "1"  # the Worker trusts only marked replies
     r = await client.post("/auth/login", headers=ok, json={"email": "admin@hrpai.in", "password": "Str0ngPassw0rd!"})
     assert r.status_code == 200
 

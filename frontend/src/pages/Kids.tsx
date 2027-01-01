@@ -5,7 +5,7 @@
 import { useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Baby, CheckCircle2, ExternalLink, Pencil, Plus, RefreshCw, ShieldAlert, Sparkles, Trash2, Users, Volume2, Wand2, X } from "lucide-react";
+import { ArrowLeft, Baby, CheckCircle2, ExternalLink, Pencil, Play, Plus, RefreshCw, ShieldAlert, Sparkles, Trash2, Users, Volume2, Wand2, X } from "lucide-react";
 import { api, apiFile } from "../api/client";
 import { useJob } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
@@ -36,7 +36,7 @@ type Script = { title: string; description: string; hashtags: string[]; moral: s
 type Media = { id: string; kind: string; url: string; thumb_url?: string | null };
 type KPost = { id: string; platform: string; status: string; title: string | null; error: string | null; external_url: string | null;
   kids_format: string; lang: string; media: Media[]; account?: { name: string } | null; scheduled_at: string | null;
-  being_made?: boolean; videos_ahead?: number | null };
+  being_made?: boolean; videos_ahead?: number | null; queue_job_id?: string | null };
 type Episode = EpisodeRow & { scripts: Record<string, Script>; posts: KPost[] & Record<string, number> };
 
 const LANG: Record<string, string> = { en: "English", hi: "Hindi" };
@@ -650,6 +650,7 @@ function ScriptEditor({ sid, eid, lang, script, onSaved, cast = [] }: { sid: str
 function VideoCard({ p, onDone }: { p: KPost; onDone: () => void }) {
   const { can } = useAuth();
   const act = useMutation({ mutationFn: (action: string) => api<{ message: string | null }>(`/kids/posts/${p.id}`, { method: "POST", json: { action } }), onSuccess: onDone });
+  const now = useMutation({ mutationFn: () => api<{ message?: string }>("/jobs/video-queue/action", { method: "POST", json: { action: "now", job_id: p.queue_job_id } }), onSuccess: onDone });
   const vid = p.media.find((m) => m.kind === "video");
   const waiting = ["in_review", "draft", "missed", "rejected"].includes(p.status);
   return (
@@ -666,6 +667,11 @@ function VideoCard({ p, onDone }: { p: KPost; onDone: () => void }) {
               : typeof p.videos_ahead === "number" ? `Waiting in line: ${p.videos_ahead} video${p.videos_ahead === 1 ? "" : "s"} ahead (one is made at a time)`
               : "Waiting to be made…"}
           </div>) : null}
+      {!vid && p.queue_job_id && !p.being_made && (can("kids.publish") || can("content.approve")) && (
+        <Button variant="secondary" className="h-8 px-3 text-sm" disabled={now.isPending} onClick={() => now.mutate()}>
+          <Play size={13} /> Make it now</Button>)}
+      {now.error && <Alert>{(now.error as Error).message}</Alert>}
+      {now.data?.message && <p className="text-xs text-muted">{now.data.message}</p>}
       {p.error && <Alert>{p.error}</Alert>}
       {p.external_url && <a href={p.external_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sm text-primary-700 hover:underline"><ExternalLink size={13} /> See it live</a>}
       <div className="flex flex-wrap gap-2">

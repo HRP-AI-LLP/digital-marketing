@@ -458,16 +458,18 @@ async def get_episode(sid: uuid.UUID, eid: uuid.UUID, ctx: Context = Depends(req
     # where each unmade video is in the line of videos (one is built at a time)
     from app.models import Job
 
-    line = (await ctx.session.execute(select(Job.dedupe_key, Job.status).where(
+    line = (await ctx.session.execute(select(Job.dedupe_key, Job.status, Job.id).where(
         Job.kind == "post.generate", Job.status.in_(["queued", "running"])).order_by(Job.priority, Job.run_after))).all()
-    running = {k for k, st in line if st == "running"}
-    order = [k for k, st in line if st == "queued"]
+    running = {k for k, st, _ in line if st == "running"}
+    order = [k for k, st, _ in line if st == "queued"]
+    job_of = {k: str(i) for k, st, i in line if st == "queued"}  # for "Make now"
     pos = {k: i + 1 for i, k in enumerate(order)}
     media = await _media_map(ctx, posts)
     return {**await kids.episode_summary(ctx.session, e), "scripts": e.scripts or {},
             "posts": [{**post_out(p, accounts, pillars, media, compact=False),
                        "kids_format": (p.meta or {}).get("kids_format"), "lang": (p.meta or {}).get("lang"),
                        "in_line": pos.get(f"gen:{p.id}"), "being_made": f"gen:{p.id}" in running,
+                       "queue_job_id": job_of.get(f"gen:{p.id}"),
                        "videos_ahead": (pos.get(f"gen:{p.id}", 1) - 1 + len(running))
                        if f"gen:{p.id}" in pos else None}
                       for p in posts]}
