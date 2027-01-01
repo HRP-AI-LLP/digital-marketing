@@ -6,6 +6,7 @@ tier is preferred when configured; set a route to change this).
 """
 
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ class LlmResult:
     provider: str
     provider_id: uuid.UUID
     model: str
+    output_tokens: int = 0  # how long the answer was: at max_tokens it was cut off
 
 
 def conn_from(cfg: ProviderConfig) -> llm.Conn:
@@ -211,7 +213,7 @@ async def _complete(session: AsyncSession, task: str, prompt: str | None, *, mes
             continue
         await _log_now(cfg, model, task, "chat", tin=r.input_tokens, tout=r.output_tokens, latency=r.latency_ms)
         await health.record_success(cfg, model)
-        return LlmResult(r.text, cfg.provider, cfg.id, model)
+        return LlmResult(r.text, cfg.provider, cfg.id, model, r.output_tokens or 0)
     temporary = [w for w in waits if w is not None]
     # the soonest any of them can be used again, if at least one is only resting (others may be out for good)
     retry_after = max(30, min(temporary)) if temporary else None
@@ -253,9 +255,26 @@ async def complete_json(session: AsyncSession, task: str, prompt: str, *, system
     try:
         return parse_json(r.text)
     except ValueError:
-        r = await complete(session, task, prompt + "\n\nYour previous answer was not valid JSON. Return ONLY valid JSON.",
-                           system=system, json_mode=True, temperature=0.2, max_tokens=max_tokens)
-        return parse_json(r.text)
+        pass
+    if r.output_tokens and r.output_tokens >= max_tokens * 0.97:
+        # The answer was cut off at the length limit (a long lesson script, say): the JSON never closed. Ask again with
+        # twice the room rather than for "valid JSON", which would be cut off in the same place.
+        bigger = min(max_tokens * 2, MAX_ANSWER_TOKENS)
+        logging.getLogger("llm").info("AI answer for %s was cut off at %s tokens: asking again with %s", task,
+                                      max_tokens, bigger)
+        r = await complete(session, task, prompt + "\n\nKeep every field as short as it can be while complete. "
+                           "Return ONLY the JSON object.", system=system, json_mode=True, temperature=temperature,
+                           max_tokens=bigger)
+        try:
+            return parse_json(r.text)
+        except ValueError:
+            pass
+    r = await complete(session, task, prompt + "\n\nYour previous answer was not valid JSON. Return ONLY valid JSON.",
+                       system=system, json_mode=True, temperature=0.2, max_tokens=max_tokens)
+    return parse_json(r.text)
+
+
+MAX_ANSWER_TOKENS = 32000
 
 
 async def embed_texts(session: AsyncSession, texts: list[str]) -> tuple[list[list[float]] | None, str | None]:

@@ -722,7 +722,9 @@ class AIError(Exception):
 class RunLog:
     def __init__(self, session: AsyncSession, run: ResearchRun, progress=None) -> None:
         self.session, self.run, self.progress = session, run, progress
-        self.llm_calls = int((run.stats or {}).get("llm_calls") or 0)
+        # The AI call limit is per attempt: a run interrupted by a restart (or retried) starts its count again
+        # instead of failing at once on the calls its earlier attempt already made.
+        self.llm_calls = 0
 
     async def step(self, stage: str, message: str, level: str = "info") -> None:
         self.run.steps = [*(self.run.steps or []), {"at": now().isoformat(), "stage": stage, "message": message[:500],

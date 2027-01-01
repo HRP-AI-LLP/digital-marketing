@@ -512,3 +512,20 @@ async def test_claude_for_every_text_task(client, a, monkeypatch, no_discovery):
         await s.execute(delete(TaskRoute))
         await s.execute(delete(ProviderConfig).where(ProviderConfig.id.in_([uuid.UUID(local), uuid.UUID(claude)])))
         await s.commit()
+
+
+async def test_cut_off_json_answer_is_asked_again_with_more_room(monkeypatch):
+    """A long answer cut off at the length limit (unclosed JSON) is asked again with twice the room."""
+    from app.services.llm import router
+
+    calls = []
+
+    async def fake_complete(session, task, prompt, *, system=None, json_mode=False, temperature=0.5, max_tokens=2500, **kw):
+        calls.append(max_tokens)
+        if len(calls) == 1:
+            return router.LlmResult('{"text": "a very long lesson that never clo', "anthropic", uuid.uuid4(), "m", max_tokens)
+        return router.LlmResult('{"text": "done"}', "anthropic", uuid.uuid4(), "m", 20)
+
+    monkeypatch.setattr(router, "complete", fake_complete)
+    assert await router.complete_json(None, "write", "x", max_tokens=9000) == {"text": "done"}
+    assert calls == [9000, 18000]
