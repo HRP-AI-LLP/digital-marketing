@@ -7,7 +7,7 @@ import uuid
 
 from app.models import KidsEpisode, KidsSeries
 from app.services import kids
-from app.services.jobs import JobContext, PermanentError, handler
+from app.services.jobs import JobContext, PermanentError, handler, periodic
 
 
 async def _series(ctx: JobContext) -> KidsSeries:
@@ -68,3 +68,34 @@ async def character_picture(ctx: JobContext) -> dict:
     asset = await kids_cast.make_picture(ctx.session, c, again=bool((ctx.payload or {}).get("again")))
     await ctx.session.commit()
     return {"asset_id": str(asset.id)}
+
+
+@handler("kids.character_pack")
+async def character_pack(ctx: JobContext) -> dict:
+    """Characters' action packs (moving and talking clips on the computer's GPU), one item at a time until none wait."""
+    from app.services import kids_pack
+
+    return await kids_pack.work(ctx.session, ctx.org_id, ctx.progress)
+
+
+@periodic(600, name="kids_pack_sweep")
+async def pack_sweep() -> None:
+    """A character pack asked for just as the pack task was finishing would wait for ever: start the task again for
+    any organisation with waiting pack items and no pack task."""
+    from sqlalchemy import select
+
+    from app.core.db import platform_session
+    from app.models import Job, KidsCharacter
+    from app.services import kids_pack
+    from app.services.jobs import enqueue
+
+    async with platform_session() as s:
+        chars = (await s.scalars(select(KidsCharacter).where(KidsCharacter.status != "retired"))).all()
+        orgs = {c.organization_id for c in chars if kids_pack.next_item(kids_pack.pack_of(c)) is not None}
+        for org in orgs:
+            busy = await s.scalar(select(Job.id).where(Job.kind == "kids.character_pack", Job.organization_id == org,
+                                                       Job.status.in_(["queued", "running"])).limit(1))
+            if busy is None:
+                await enqueue(s, "kids.character_pack", org, {}, dedupe_key=f"kids.character_pack:{org}", priority=6,
+                              max_attempts=5)
+        await s.commit()

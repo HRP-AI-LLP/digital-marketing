@@ -279,7 +279,27 @@ async def _char_out(ctx: Context, c: dict) -> dict:
         if a is not None:
             pic = media.asset_out(a)
     vt = kids_cast.VOICE_TYPES.get(c.get("voice_type") or "")
-    return {**c, "picture": pic, "voice_label": "Custom voice" if c.get("voice_profile") else (vt or {}).get("label")}
+    return {**c, "picture": pic, "voice_label": "Custom voice" if c.get("voice_profile") else (vt or {}).get("label"),
+            "pack": c.get("pack_summary")}
+
+
+async def _pack_out(ctx: Context, c: KidsCharacter) -> dict:
+    """The action pack with each made item's picture or clip."""
+    from app.services import kids_pack, media
+
+    pack = kids_pack.pack_of(c)
+    items = []
+    for it in pack.get("items") or []:
+        m = None
+        if it.get("asset_id"):
+            try:
+                a = await ctx.session.get(MediaAsset, uuid.UUID(str(it["asset_id"])))
+            except (ValueError, TypeError):
+                a = None
+            m = media.asset_out(a) if a is not None else None
+        items.append({k: it.get(k) for k in ("key", "label", "group", "kind", "status", "error", "seconds", "line")}
+                     | {"media": m})
+    return {**kids_pack.summary(pack), "items": items, "outdated": bool(pack.get("items")) and pack.get("look") != c.look}
 
 
 async def _character(ctx: Context, cid: uuid.UUID) -> KidsCharacter:
@@ -302,7 +322,10 @@ async def list_characters(ctx: Context = Depends(require("kids.view"))):
         for r in s.characters or []:
             if isinstance(r, dict) and r.get("id"):
                 used.setdefault(str(r["id"]), []).append(s.title)
-    return [{**(await _char_out(ctx, kids_cast.row(c))), "series": used.get(str(c.id), [])} for c in rows]
+    from app.services import kids_pack
+
+    return [{**(await _char_out(ctx, {**kids_cast.row(c), "pack_summary": kids_pack.summary(kids_pack.pack_of(c))})),
+             "series": used.get(str(c.id), [])} for c in rows]
 
 
 class CharacterIn(BaseModel):
@@ -418,6 +441,31 @@ async def character_voice(cid: uuid.UUID, body: VoicePreviewIn, ctx: Context = D
         data = res.path.read_bytes()
         mime = "audio/wav" if data[:4] == b"RIFF" else "audio/mpeg"
     return Response(content=data, media_type=mime)
+
+
+class PackIn(BaseModel):
+    keys: list[str] | None = Field(None, max_length=40)  # only these (made again); none = start or finish the pack
+    replan: bool = False  # a whole new pack (the AI writes new animal actions)
+
+
+@router.get("/characters/{cid}/pack")
+async def character_pack(cid: uuid.UUID, ctx: Context = Depends(require("kids.view"))):
+    return await _pack_out(ctx, await _character(ctx, cid))
+
+
+@router.post("/characters/{cid}/pack")
+async def make_character_pack(cid: uuid.UUID, body: PackIn, ctx: Context = Depends(require("kids.create"))):
+    """Make the character's action pack (or the clips named in keys again) on the computer's GPU."""
+    from app.services import kids_pack
+
+    c = await _character(ctx, cid)
+    if c.status == "retired":
+        raise _bad(f"{c.name} is retired. Bring it back first.")
+    await kids_pack.plan(ctx.session, c, keys=body.keys, replan=body.replan)
+    job = await enqueue(ctx.session, "kids.character_pack", ctx.org_id, {}, dedupe_key=f"kids.character_pack:{ctx.org_id}",
+                        created_by=ctx.user.id, priority=6, max_attempts=5)
+    await ctx.session.commit()
+    return {**(await _pack_out(ctx, c)), "job_id": str(job.id)}
 
 
 @router.get("/animation")

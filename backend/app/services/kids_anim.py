@@ -321,6 +321,10 @@ class Animator:
             from app.services import local_gpu
 
             await local_gpu.switch_to("comfy", self.session)
+            if self.session is not None:  # that may have opened a transaction: don't hold it through minutes of GPU work
+                from app.core.db import release
+
+                await release(self.session)
             pid = await self._resumable(out)  # the same piece already sent in a run that was stopped: collect it
             if pid is None:
                 r = await self.http.post(f"{self.base}/prompt", json={"prompt": wf, "client_id": uuid.uuid4().hex}, timeout=60)
@@ -414,20 +418,23 @@ class Animator:
         return await self.run(compose_workflow(self.kit, names, prompt, cw, ch, random.randint(1, 2**31 - 1)), out,
                               timeout_s=1200, want="image")
 
-    async def talk(self, picture: Path, audio: Path, prompt: str, short: bool, out: Path) -> Path:
+    async def talk(self, picture: Path, audio: Path, prompt: str, short: bool, out: Path,
+                   size: tuple[int, int] | None = None) -> Path:
         """A lip-synced clip of the scene picture speaking / singing `audio`, as long as the audio."""
         if not self.kit.get("can_talk"):
             raise AnimError("the lip-sync model (Wan 2.2 S2V) isn't in ComfyUI")
-        return await self._kept(("talk", _sha(picture), _sha(audio), prompt, short, self.kit.get("s2v")), out,
-                                lambda: self._talk(picture, audio, prompt, short, out))
+        return await self._kept(("talk", _sha(picture), _sha(audio), prompt, short, self.kit.get("s2v"),
+                                 *([size] if size else [])), out,
+                                lambda: self._talk(picture, audio, prompt, short, out, size))
 
-    async def _talk(self, picture: Path, audio: Path, prompt: str, short: bool, out: Path) -> Path:
+    async def _talk(self, picture: Path, audio: Path, prompt: str, short: bool, out: Path,
+                    size: tuple[int, int] | None = None) -> Path:
         from app.services.media_render import probe, run_ffmpeg
 
         dur = float((await probe(audio)).get("duration") or 0)
         if dur <= 0.2:
             raise AnimError("the line has no sound")
-        w, h = dims(short, "talk")
+        w, h = size or dims(short, "talk")
         img = await self.upload(picture)
         parts: list[Path] = []
         for i, (start, length) in enumerate(pieces(dur)):

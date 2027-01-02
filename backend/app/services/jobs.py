@@ -59,6 +59,7 @@ TIME_LIMITS = {
     "siteaudit.run": 3 * 3600, "intel.crawl": 3 * 3600, "intel.competitor_crawl": 3 * 3600, "intel.run_all": 3 * 3600,
     "aivis.run": 2 * 3600, "research.run": 2 * 3600, "keywords.rank_check": 2 * 3600,
     "offerings.discover": 3 * 3600,  # renders up to 200 pages, then many AI calls; resumes if stopped
+    "kids.character_pack": 12 * 3600,  # every waiting clip of every character, one after another on the GPU
     "products.analyse": 12 * 60, "products.ideas": 10 * 60, "demos.capture": 20 * 60,
 }
 DEFAULT_TIME_LIMIT = 45 * 60

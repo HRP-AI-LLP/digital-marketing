@@ -18,7 +18,12 @@ type Catalog = { kinds: Kind[]; age_bands: { id: string; label: string }[]; lang
 type Account = { id: string; platform: string; name: string; handle: string | null; status: string; profile_url: string | null };
 type Channels = { accounts: Account[]; voices: { id: string; name: string }[] };
 type Character = { id?: string; name: string; kind?: string; look: string; personality: string; voice_type?: string; pitch?: number;
-  voice_profile?: string | null; ref_asset_id?: string | null; picture?: Media | null; voice_label?: string | null; status?: string; series?: string[] };
+  voice_profile?: string | null; ref_asset_id?: string | null; picture?: Media | null; voice_label?: string | null; status?: string; series?: string[];
+  pack?: PackSummary | null };
+type PackSummary = { state: string; done: number; total: number; failed: number };
+type PackItem = { key: string; label: string; group: string; kind: "stage" | "view" | "move" | "talk"; status: string; error: string | null;
+  seconds: number | null; line?: string | null; media: Media | null };
+type Pack = PackSummary & { items: PackItem[]; outdated: boolean; job_id?: string };
 type Readiness = { reachable: boolean; note: string; abilities: { key: string; label: string; ok: boolean; model: string | null; fallback: string }[];
   missing: { ability: string; label: string; folder: string; file: string; url: string; optional?: boolean }[] };
 type Series = {
@@ -426,11 +431,87 @@ function CharactersCard({ s, onSaved }: { s: Series; onSaved: () => void }) {
   );
 }
 
+// ------------------------------------------------------------------ action packs
+function packLine(p?: PackSummary | null): string {
+  if (!p || p.state === "none" || !p.total) return "No action pack yet";
+  if (p.state === "making") return `Action pack: ${p.done} of ${p.total} made…`;
+  return `Action pack: ${p.done} of ${p.total} made${p.failed ? ` · ${p.failed} didn't work` : ""}`;
+}
+
+function PackClip({ it }: { it: PackItem }) {
+  const m = it.media;
+  if (!m) return <div className="flex aspect-[3/4] items-center justify-center rounded-lg bg-slate-100 text-xs text-muted">
+    {it.status === "making" ? <span className="flex items-center gap-1"><Spinner /> Making…</span> : it.status === "failed" ? "Didn't work" : "Waiting"}</div>;
+  if (m.kind === "video")
+    return <video src={m.url} className="aspect-[3/4] w-full rounded-lg bg-slate-900 object-cover" playsInline loop preload="metadata"
+      muted={it.kind !== "talk"} controls={it.kind === "talk"}
+      onMouseEnter={(e) => { if (it.kind !== "talk") void e.currentTarget.play().catch(() => undefined); }}
+      onMouseLeave={(e) => { if (it.kind !== "talk") e.currentTarget.pause(); }} />;
+  return <img src={m.url} alt={it.label} className="aspect-[3/4] w-full rounded-lg bg-slate-100 object-cover" />;
+}
+
+function PackView({ c, onClose }: { c: Character; onClose: () => void }) {
+  const { can } = useAuth();
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["kids", "pack", c.id], queryFn: () => api<Pack>(`/kids/characters/${c.id}/pack`),
+    refetchInterval: (query) => (query.state.data?.state === "making" ? 15_000 : false) });
+  const make = useMutation({ mutationFn: (body: { keys?: string[]; replan?: boolean }) => api<Pack>(`/kids/characters/${c.id}/pack`, { method: "POST", json: body }),
+    onSuccess: (d) => { qc.setQueryData(["kids", "pack", c.id], d); qc.invalidateQueries({ queryKey: ["kids", "characters"] }); } });
+  const p = q.data;
+  const edit = can("kids.create");
+  const groups: string[] = [];
+  for (const it of p?.items ?? []) if (!groups.includes(it.group)) groups.push(it.group);
+  return (
+    <Modal title={`${c.name} in action`} onClose={onClose} wide>
+      <div className="space-y-4">
+        <p className="text-sm text-muted">Made once on your computer's GPU and reused in every episode: {c.name} from every side, moving the way its real
+          animal does, showing feelings, and talking in its own voice. Each clip takes a few minutes; a whole pack a few hours. Hover a clip to play it.</p>
+        {q.isLoading ? <Spinner /> : !p?.items.length ? (
+          <EmptyState title="No action pack yet" body={`Make ${c.name}'s pack: a turnaround, about 15 moving clips and talking clips in English and Hindi.`}
+            action={edit && <Button disabled={make.isPending} onClick={() => make.mutate({})}><Wand2 size={15} /> Make action pack</Button>} />
+        ) : (<>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="font-medium">{packLine(p)}</span>
+            {p.state === "making" && <Spinner />}
+            {edit && p.failed > 0 && p.state !== "making" && <Button variant="secondary" className="h-8" disabled={make.isPending} onClick={() => make.mutate({})}><RefreshCw size={13} /> Try the failed ones again</Button>}
+            {edit && <Button variant="ghost" className="h-8" disabled={make.isPending || p.state === "making"}
+              onClick={() => { if (confirm(`Make a whole new pack for ${c.name}? The clips made so far are replaced one by one.`)) make.mutate({ replan: true }); }}>New pack</Button>}
+          </div>
+          {p.outdated && <Alert>{c.name}'s look has changed since this pack was made. Press “New pack” to make it again with the new look.</Alert>}
+          {make.error && <Alert>{(make.error as Error).message}</Alert>}
+          {groups.map((g) => (
+            <div key={g}>
+              <div className="mb-2 text-sm font-semibold">{g}</div>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                {p.items.filter((it) => it.group === g).map((it) => (
+                  <div key={it.key} className="space-y-1">
+                    <PackClip it={it} />
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-xs font-medium" title={it.line || it.label}>{it.label}</span>
+                      {edit && it.status !== "making" && it.status !== "todo" && (
+                        <button type="button" className="text-xs text-muted hover:text-slate-900" disabled={make.isPending}
+                          title={it.kind === "stage" ? "Draw again (the clips made from it are made again too)" : "Make again"}
+                          onClick={() => make.mutate({ keys: [it.key] })}><RefreshCw size={12} /></button>)}
+                    </div>
+                    {it.status === "failed" && it.error && <div className="text-[11px] leading-tight text-red-700">{it.error}</div>}
+                    {it.status === "done" && it.seconds ? <div className="text-[11px] text-muted">{Math.round(it.seconds / 60) || "<1"} min</div> : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </>)}
+      </div>
+    </Modal>
+  );
+}
+
 function CharacterLibrary() {
   const { can } = useAuth();
   const qc = useQueryClient();
   const lib = useQuery({ queryKey: ["kids", "characters"], queryFn: () => api<Character[]>("/kids/characters") });
   const [editing, setEditing] = useState<Character | null | "new">(null);
+  const [packOf, setPackOf] = useState<Character | null>(null);
   const [jobs, setJobs] = useState<string[]>([]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["kids"] });
   const redraw = useMutation({ mutationFn: (id: string) => api<{ job_id: string }>(`/kids/characters/${id}/picture`, { method: "POST" }),
@@ -456,6 +537,9 @@ function CharacterLibrary() {
                   <p className="mt-1 line-clamp-3 text-xs text-muted">{c.look}</p>
                 </div></div>
               <div className="text-xs text-muted">{c.series?.length ? `In: ${c.series.join(", ")}` : "Not in a series yet"}</div>
+              <button type="button" onClick={() => setPackOf(c)} className="flex w-full items-center justify-between rounded-lg border border-line px-2 py-1.5 text-left text-xs hover:bg-slate-50">
+                <span className="flex items-center gap-1.5">{c.pack?.state === "making" ? <Spinner /> : <Play size={12} />} {packLine(c.pack)}</span>
+                <span className="font-medium text-primary-700">{c.pack?.total ? "See it in action" : "Make it"}</span></button>
               <div className="flex flex-wrap items-center gap-2"><HearVoice c={c} />
                 {edit && <>
                   <Button variant="ghost" className="h-7 px-2 text-xs" onClick={() => setEditing(c)}><Pencil size={12} /> Edit</Button>
@@ -473,6 +557,7 @@ function CharacterLibrary() {
         { label: "State", of: (c) => (c.status === "retired" ? "retired" : c.series?.length ? "in a series" : "not used yet") },
         { label: "Voice", of: (c) => c.voice_label },
       ]} />
+      {packOf && <PackView c={packOf} onClose={() => { setPackOf(null); refresh(); }} />}
       {editing && <CharacterEditor c={editing === "new" ? null : editing} onClose={() => setEditing(null)}
         onSaved={(c) => { setEditing(null); if (c.job_id) setJobs((x) => [...x, c.job_id!]); refresh(); }} />}
     </div>
