@@ -284,22 +284,29 @@ async def _char_out(ctx: Context, c: dict) -> dict:
 
 
 async def _pack_out(ctx: Context, c: KidsCharacter) -> dict:
-    """The action pack with each made item's picture or clip."""
+    """The action pack with each made item's picture or clip (transparent version first when it's cut out)."""
     from app.services import kids_pack, media
+    from app.services import kids_pack_catalog as cat
+
+    async def out(aid):
+        if not aid:
+            return None
+        try:
+            a = await ctx.session.get(MediaAsset, uuid.UUID(str(aid)))
+        except (ValueError, TypeError):
+            return None
+        return media.asset_out(a) if a is not None else None
 
     pack = kids_pack.pack_of(c)
     items = []
     for it in pack.get("items") or []:
-        m = None
-        if it.get("asset_id"):
-            try:
-                a = await ctx.session.get(MediaAsset, uuid.UUID(str(it["asset_id"])))
-            except (ValueError, TypeError):
-                a = None
-            m = media.asset_out(a) if a is not None else None
-        items.append({k: it.get(k) for k in ("key", "label", "group", "kind", "status", "error", "seconds", "line")}
-                     | {"media": m})
-    return {**kids_pack.summary(pack), "items": items, "outdated": bool(pack.get("items")) and pack.get("look") != c.look}
+        plain, cut = await out(it.get("asset_id")), await out(it.get("cutout_id"))
+        items.append({k: it.get(k) for k in ("key", "label", "group", "kind", "status", "error", "seconds", "line",
+                                              "stage", "camera", "lang")}
+                     | {"media": cut or plain, "plain": plain, "transparent": cut is not None})
+    old = bool(pack.get("items")) and (pack.get("version") or 1) < cat.PACK_VERSION
+    return {**kids_pack.summary(pack), "items": items, "old_version": old,
+            "outdated": bool(pack.get("items")) and (old or pack.get("look") != c.look)}
 
 
 async def _character(ctx: Context, cid: uuid.UUID) -> KidsCharacter:
@@ -444,7 +451,7 @@ async def character_voice(cid: uuid.UUID, body: VoicePreviewIn, ctx: Context = D
 
 
 class PackIn(BaseModel):
-    keys: list[str] | None = Field(None, max_length=40)  # only these (made again); none = start or finish the pack
+    keys: list[str] | None = Field(None, max_length=300)  # only these (made again); none = start or finish the pack
     replan: bool = False  # a whole new pack (the AI writes new animal actions)
 
 

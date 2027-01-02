@@ -12,6 +12,7 @@ import { useAuth } from "../auth/AuthContext";
 import { PlatformLogo } from "../components/PlatformLogo";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, Modal, PageHeader, Select, Spinner, StatusBadge, Tabs, Textarea, Toggle } from "../components/ui";
 import { ListFooter, STATUS_TONES } from "../components/ListFooter";
+import { Model3DViewer } from "../components/Model3DViewer";
 
 type Kind = { id: string; label: string; sung: boolean; brief: string };
 type Catalog = { kinds: Kind[]; age_bands: { id: string; label: string }[]; languages: { id: string; name: string }[] };
@@ -20,10 +21,10 @@ type Channels = { accounts: Account[]; voices: { id: string; name: string }[] };
 type Character = { id?: string; name: string; kind?: string; look: string; personality: string; voice_type?: string; pitch?: number;
   voice_profile?: string | null; ref_asset_id?: string | null; picture?: Media | null; voice_label?: string | null; status?: string; series?: string[];
   pack?: PackSummary | null };
-type PackSummary = { state: string; done: number; total: number; failed: number };
-type PackItem = { key: string; label: string; group: string; kind: "stage" | "view" | "move" | "talk"; status: string; error: string | null;
-  seconds: number | null; line?: string | null; media: Media | null };
-type Pack = PackSummary & { items: PackItem[]; outdated: boolean; job_id?: string };
+type PackSummary = { state: string; done: number; total: number; failed: number; cut_out?: number; version?: number };
+type PackItem = { key: string; label: string; group: string; kind: "stage" | "view" | "move" | "talk" | "model3d"; status: string; error: string | null;
+  seconds: number | null; line?: string | null; stage?: string | null; camera?: string | null; media: Media | null; plain?: Media | null; transparent?: boolean };
+type Pack = PackSummary & { items: PackItem[]; outdated: boolean; old_version?: boolean; job_id?: string };
 type Readiness = { reachable: boolean; note: string; abilities: { key: string; label: string; ok: boolean; model: string | null; fallback: string }[];
   missing: { ability: string; label: string; folder: string; file: string; url: string; optional?: boolean }[] };
 type Series = {
@@ -438,68 +439,91 @@ function packLine(p?: PackSummary | null): string {
   return `Action pack: ${p.done} of ${p.total} made${p.failed ? ` · ${p.failed} didn't work` : ""}`;
 }
 
+const CHECKER = { backgroundColor: "#fff", backgroundImage: "linear-gradient(45deg,#e5e7eb 25%,transparent 25%),linear-gradient(-45deg,#e5e7eb 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#e5e7eb 75%),linear-gradient(-45deg,transparent 75%,#e5e7eb 75%)", backgroundSize: "16px 16px", backgroundPosition: "0 0,0 8px,8px -8px,-8px 0" };
+const ANGLE: Record<string, string> = { front: "front", face: "close-up", face34: "close-up ¾", q_left: "¾ left", q_right: "¾ right",
+  side_left: "side (left)", side_right: "side (right)", back: "back", high: "from above", low: "from below" };
+
 function PackClip({ it }: { it: PackItem }) {
   const m = it.media;
   if (!m) return <div className="flex aspect-[3/4] items-center justify-center rounded-lg bg-slate-100 text-xs text-muted">
     {it.status === "making" ? <span className="flex items-center gap-1"><Spinner /> Making…</span> : it.status === "failed" ? "Didn't work" : "Waiting"}</div>;
+  const bg = it.transparent ? CHECKER : { background: "#0f172a" };
   if (m.kind === "video")
-    return <video src={m.url} className="aspect-[3/4] w-full rounded-lg bg-slate-900 object-cover" playsInline loop preload="metadata"
+    return <video src={m.url} style={bg} className="aspect-[3/4] w-full rounded-lg object-contain" playsInline loop preload="metadata"
       muted={it.kind !== "talk"} controls={it.kind === "talk"}
       onMouseEnter={(e) => { if (it.kind !== "talk") void e.currentTarget.play().catch(() => undefined); }}
       onMouseLeave={(e) => { if (it.kind !== "talk") e.currentTarget.pause(); }} />;
-  return <img src={m.url} alt={it.label} className="aspect-[3/4] w-full rounded-lg bg-slate-100 object-cover" />;
+  return <img src={m.url} alt={it.label} style={it.transparent ? CHECKER : undefined} className="aspect-[3/4] w-full rounded-lg bg-slate-100 object-contain" />;
 }
 
 function PackView({ c, onClose }: { c: Character; onClose: () => void }) {
   const { can } = useAuth();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["kids", "pack", c.id], queryFn: () => api<Pack>(`/kids/characters/${c.id}/pack`),
-    refetchInterval: (query) => (query.state.data?.state === "making" ? 15_000 : false) });
+    refetchInterval: (query) => (query.state.data?.state === "making" ? 20_000 : false) });
   const make = useMutation({ mutationFn: (body: { keys?: string[]; replan?: boolean }) => api<Pack>(`/kids/characters/${c.id}/pack`, { method: "POST", json: body }),
     onSuccess: (d) => { qc.setQueryData(["kids", "pack", c.id], d); qc.invalidateQueries({ queryKey: ["kids", "characters"] }); } });
   const p = q.data;
   const edit = can("kids.create");
   const groups: string[] = [];
-  for (const it of p?.items ?? []) if (!groups.includes(it.group)) groups.push(it.group);
+  for (const it of p?.items ?? []) if (it.kind !== "model3d" && !groups.includes(it.group)) groups.push(it.group);
+  const [group, setGroup] = useState<string | null>(null);
+  const shown = group && groups.includes(group) ? group : groups[0];
+  const model = p?.items.find((it) => it.kind === "model3d");
+  const count = (g: string) => { const xs = (p?.items ?? []).filter((it) => it.group === g); return `${xs.filter((it) => it.status === "done").length}/${xs.length}`; };
   return (
     <Modal title={`${c.name} in action`} onClose={onClose} wide>
       <div className="space-y-4">
-        <p className="text-sm text-muted">Made once on your computer's GPU and reused in every episode: {c.name} from every side, moving the way its real
-          animal does, showing feelings, and talking in its own voice. Each clip takes a few minutes; a whole pack a few hours. Hover a clip to play it.</p>
+        <p className="text-sm text-muted">Made once on your computer's GPU and reused in every episode. Every picture and clip is cut out of its
+          background (shown on a checkerboard), so it can be laid over any scene. Hover a clip to play it; talking clips have sound.</p>
         {q.isLoading ? <Spinner /> : !p?.items.length ? (
-          <EmptyState title="No action pack yet" body={`Make ${c.name}'s pack: a turnaround, about 15 moving clips and talking clips in English and Hindi.`}
+          <EmptyState title="No action pack yet" body={`Make ${c.name}'s pack: 10 camera angles, a 3D model you can turn, and 15 kinds of clips with 15 clips each (about 240, one night of GPU time).`}
             action={edit && <Button disabled={make.isPending} onClick={() => make.mutate({})}><Wand2 size={15} /> Make action pack</Button>} />
         ) : (<>
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <span className="font-medium">{packLine(p)}</span>
+            {!!p.cut_out && <Badge>{p.cut_out} cut out</Badge>}
             {p.state === "making" && <Spinner />}
             {edit && p.failed > 0 && p.state !== "making" && <Button variant="secondary" className="h-8" disabled={make.isPending} onClick={() => make.mutate({})}><RefreshCw size={13} /> Try the failed ones again</Button>}
-            {edit && <Button variant="ghost" className="h-8" disabled={make.isPending || p.state === "making"}
-              onClick={() => { if (confirm(`Make a whole new pack for ${c.name}? The clips made so far are replaced one by one.`)) make.mutate({ replan: true }); }}>New pack</Button>}
+            {edit && <Button variant={p.old_version ? "primary" : "ghost"} className="h-8" disabled={make.isPending || (p.state === "making" && !p.old_version)}
+              onClick={() => { if (confirm(`Make a whole new pack for ${c.name}${p.old_version ? " (the bigger version: 15 kinds × 15 clips, cut out, with a 3D model)" : ""}? It takes about a night on your GPU.`)) make.mutate({ replan: true }); }}>
+              {p.old_version ? "Make the new, bigger pack" : "New pack"}</Button>}
           </div>
-          {p.outdated && <Alert>{c.name}'s look has changed since this pack was made. Press “New pack” to make it again with the new look.</Alert>}
+          {p.old_version && <Alert>This is the first, small pack. The new one has 10 camera angles, a 3D model you can turn, 15 kinds of clips with 15 each, and every clip cut out of its background.</Alert>}
+          {!p.old_version && p.outdated && <Alert>{c.name}'s look has changed since this pack was made. Press “New pack” to make it again with the new look.</Alert>}
           {make.error && <Alert>{(make.error as Error).message}</Alert>}
-          {groups.map((g) => (
-            <div key={g}>
-              <div className="mb-2 text-sm font-semibold">{g}</div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-                {p.items.filter((it) => it.group === g).map((it) => (
-                  <div key={it.key} className="space-y-1">
-                    <PackClip it={it} />
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-xs font-medium" title={it.line || it.label}>{it.label}</span>
-                      {edit && it.status !== "making" && it.status !== "todo" && (
-                        <button type="button" className="text-xs text-muted hover:text-slate-900" disabled={make.isPending}
-                          title={it.kind === "stage" ? "Draw again (the clips made from it are made again too)" : "Make again"}
-                          onClick={() => make.mutate({ keys: [it.key] })}><RefreshCw size={12} /></button>)}
-                    </div>
-                    {it.status === "failed" && it.error && <div className="text-[11px] leading-tight text-red-700">{it.error}</div>}
-                    {it.status === "done" && it.seconds ? <div className="text-[11px] text-muted">{Math.round(it.seconds / 60) || "<1"} min</div> : null}
+          {model && (
+            <div>
+              <div className="mb-2 text-sm font-semibold">360° model</div>
+              {model.media ? <Model3DViewer url={model.media.url} /> : <div className="rounded-lg bg-slate-50 p-4 text-sm text-muted">
+                {model.status === "failed" ? `The 3D model didn't work: ${model.error}` : "The 3D model is made after the angle pictures."}</div>}
+            </div>)}
+          <div className="flex flex-wrap gap-1.5">
+            {groups.map((g) => (
+              <button key={g} type="button" onClick={() => setGroup(g)}
+                className={`rounded-full border px-3 py-1 text-xs ${g === shown ? "border-primary-600 bg-primary-50 font-medium text-primary-800" : "border-line hover:bg-slate-50"}`}>
+                {g} <span className="text-muted">{count(g)}</span></button>))}
+          </div>
+          {shown && (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              {p.items.filter((it) => it.group === shown).map((it) => (
+                <div key={it.key} className="space-y-1">
+                  <PackClip it={it} />
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="truncate text-xs font-medium" title={it.line || it.label}>{it.label}</span>
+                    {edit && it.status !== "making" && it.status !== "todo" && (
+                      <button type="button" className="text-xs text-muted hover:text-slate-900" disabled={make.isPending}
+                        title={it.kind === "stage" ? "Draw again (the clips made from it are made again too)" : "Make again"}
+                        onClick={() => make.mutate({ keys: [it.key] })}><RefreshCw size={12} /></button>)}
                   </div>
-                ))}
-              </div>
-            </div>
-          ))}
+                  <div className="text-[11px] leading-tight text-muted">
+                    {it.kind === "stage" ? "angle picture" : [it.stage && ANGLE[it.stage], it.camera && it.camera !== "the camera stays still" ? it.camera.replace("the camera ", "camera ") : null].filter(Boolean).join(" · ")}
+                    {it.status === "done" && it.seconds ? ` · ${Math.round(it.seconds / 60) || "<1"} min` : ""}
+                    {it.status === "done" && !it.transparent && it.kind !== "model3d" ? " · cutting out…" : ""}</div>
+                  {it.status === "failed" && it.error && <div className="text-[11px] leading-tight text-red-700">{it.error}</div>}
+                </div>
+              ))}
+            </div>)}
         </>)}
       </div>
     </Modal>

@@ -336,7 +336,7 @@ async def test_character_library_reused_across_series(client, kidsllm, monkeypat
     await run_inline("kids.plan", o["id"], {"series_id": sid, "count": 1})
     ser = (await client.get(f"/kids/series/{sid}", headers=o["h"])).json()
     golu = ser["cast"][0]
-    assert golu["name"] == "Golu" and golu["voice_type"] == "big_gentle" and golu["voice_label"]  # an elephant
+    assert golu["name"] == "Golu" and golu["voice_type"] == "soft_kid_boy" and golu["voice_label"]  # a little elephant: a child
     assert ser["characters"] == [{"id": golu["id"], "name": "Golu"}]
     lib = (await client.get("/kids/characters", headers=o["h"])).json()
     assert [c["name"] for c in lib] == ["Golu"] and lib[0]["series"] == ["Golu's lessons"]
@@ -431,7 +431,7 @@ async def test_script_scenes_have_speakers_and_each_line_is_in_its_speakers_voic
         monkeypatch.setattr(tts, "synthesize_lines", lines)
         cast = kids_cast.distinct_voices(await kids.cast_rows(s, series))
         out = await kids_media.narrate(s, script["scenes"], cast, "en", tmp_path, narrator=None, narrator_voice=None)
-        assert calls[0] == ("narrator", ("One day.",)) and calls[1] == ("Hello!", "en-US-GuyNeural", "-35Hz")
+        assert calls[0] == ("narrator", ("One day.",)) and calls[1] == ("Hello!", "en-US-AnaNeural", "-12Hz")  # a little elephant: a soft child voice
         assert calls[2] == ("narrator", ("Hi", "They played.")) and out[1].provider == "edge_tts"
 
 

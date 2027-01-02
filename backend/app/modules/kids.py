@@ -99,3 +99,18 @@ async def pack_sweep() -> None:
                 await enqueue(s, "kids.character_pack", org, {}, dedupe_key=f"kids.character_pack:{org}", priority=6,
                               max_attempts=5)
         await s.commit()
+
+
+@handler("kids.pack_cutout")
+async def pack_cutout(ctx: JobContext) -> dict:
+    """Cut a character pack's picture or clip out of its plain background (processor; the GPU goes on meanwhile)."""
+    from app.core.config import get_settings
+    from app.services import kids_pack
+    from app.services.jobs import WaitForNetwork
+
+    if get_settings().cloud:
+        raise WaitForNetwork(900, "Waiting for the studio's laptop: cut-outs are made there")
+    p = ctx.payload or {}
+    await ctx.progress(f"Cutting out {p.get('key')}…")
+    got = await kids_pack.cut_item(ctx.session, uuid.UUID(str(p.get("character_id"))), str(p.get("key")))
+    return {"cutout_id": got}

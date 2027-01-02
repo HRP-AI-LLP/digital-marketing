@@ -130,6 +130,13 @@ if (-not (Test-Path $fwStamp)) {
   & $Py -m pip install -q "faster-whisper>=1.1,<2"
   if ($LASTEXITCODE -eq 0) { Set-Content $fwStamp "ok" } else { Write-Host "[!] faster-whisper couldn't be installed: voice-overs are published without the transcript check." -ForegroundColor Yellow }
 }
+# Optional: cuts kids characters out of their background (transparent pictures and clips, services/cutout.py).
+$rbStamp = Join-Path $Venv "rembg.ok"
+if (-not (Test-Path $rbStamp)) {
+  Write-Host "Installing the background remover for kids characters (rembg, one time)..."
+  & $Py -m pip install -q "rembg[cpu]>=2.0.50,<3"
+  if ($LASTEXITCODE -eq 0) { Set-Content $rbStamp "ok" } else { Write-Host "[!] rembg couldn't be installed: character clips keep their plain background." -ForegroundColor Yellow }
+}
 $pwStamp = Join-Path $Venv "playwright-chromium.ok"
 if (-not (Test-Path $pwStamp)) {
   Write-Host "Installing the Chromium browser used to render images and videos (one time, ~150 MB)..."

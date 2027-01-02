@@ -109,3 +109,31 @@ async def test_remake_media_keeps_text_and_clears_the_hold(client):
     assert p.status == "planned" and p.text == "Keep me" and p.media_ids == [] and p.error is None
     assert "held_reason" not in p.meta and "media_problems" not in p.meta
     assert p.meta["media_pending"] == {"hold": None} and p.meta["publish_when_ready"] and p.mode == "full_auto"
+
+
+async def test_noisy_voice_over_is_remade_once_then_held(client, monkeypatch):
+    from app.services.jobs import run_inline
+
+    o = await new_org(client)
+    yt = await mk_account(o["id"], "youtube", name="HRP AI YouTube")
+    p = await add(o["id"], Post(id=uuid.uuid4(), organization_id=o["id"], social_account_id=yt.id, platform="youtube",
+                                status="scheduled", mode="full_auto", post_type="video", topic="x", title="x", text="x",
+                                hashtags=[], media_ids=[str(uuid.uuid4())], qa={},
+                                scheduled_at=datetime.now(UTC) - timedelta(minutes=1), meta={}))
+
+    async def noisy(session, post):
+        return ["the voice-over has noises between the words (breaths, air, pops or hiss: about 3 s)"]
+    monkeypatch.setattr(media_check, "check_post", noisy)
+    r = await run_inline("post.publish", o["id"], {"post_id": str(p.id)})
+    assert r["status"] == "planned"
+    q = await get_post(o["id"], p.id)
+    assert q.status == "planned" and q.media_ids == [] and q.meta["noise_remakes"] == 1 and q.meta["publish_when_ready"]
+    # the new take is noisy too: now a person decides
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        x = await s.get(Post, p.id)
+        x.status, x.media_ids, x.scheduled_at = "scheduled", [str(uuid.uuid4())], datetime.now(UTC) - timedelta(minutes=1)
+        await s.commit()
+    await run_inline("post.publish", o["id"], {"post_id": str(p.id)})
+    q = await get_post(o["id"], p.id)
+    assert q.status == "in_review" and "noises" in q.error

@@ -29,6 +29,7 @@ from app.services.jobs import (
 from app.services.llm.router import NoProviderError
 
 log = logging.getLogger(__name__)
+NOISY = "noises between the words"  # media_check's wording for a noisy voice-over
 
 MAX_ATTEMPTS = 3
 NO_MODEL_MSG = "Add an AI text model in Settings → Integrations"
@@ -244,6 +245,17 @@ async def publish(ctx: JobContext) -> dict | None:
 
         problems = await media_check.check_post(s, post) if post.media_ids else []
         problems += await link_check.dead_links(post.text, post.first_comment)
+        if problems and all(NOISY in p for p in problems) and not (post.meta or {}).get("noise_remakes"):
+            # only a noisy voice-over: the video is made once more on its own (a new take usually comes out clean);
+            # if that one is noisy too, it waits for a person as before
+            from app.services import content_actions
+
+            await content_actions.remake_media_by_id(s, post.id, None, via="media check", publish=True)
+            post.meta = {**(post.meta or {}), "noise_remakes": 1}
+            svc.add_activity(s, post, "held", "The voice-over had noises between the words: making the video once "
+                                              "more on its own (it publishes when the new one is clean)")
+            await s.commit()
+            return {"status": "planned", "remade": problems}
         if problems:
             post.status = "in_review"
             post.error = "Held before publishing: " + "; ".join(problems) + "."
@@ -731,6 +743,13 @@ async def auto_approve_waiting() -> None:
             waiting = (await s.scalars(select(Post).where(Post.status == "in_review"))).all()
             n = 0
             for p in waiting:
+                probs = (p.meta or {}).get("media_problems") or []
+                if ((p.meta or {}).get("held_reason") == "media_check" and probs and all(NOISY in x for x in probs)
+                        and not (p.meta or {}).get("noise_remakes")):
+                    # held for a noisy voice-over before this was automatic: made once more on its own
+                    await content_actions.remake_media_by_id(s, p.id, None, via="media check", publish=True)
+                    p.meta = {**(p.meta or {}), "noise_remakes": 1}
+                    continue
                 if svc.hold_reasons(p, org):
                     continue
                 try:

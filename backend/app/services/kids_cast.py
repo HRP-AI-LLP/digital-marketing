@@ -42,6 +42,13 @@ VOICE_TYPES: dict[str, dict] = {
                       "hi": ("hi-IN-SwaraNeural", 60, 8)},
     "big_gentle": {"label": "Big gentle animal (deep)", "en": ("en-US-GuyNeural", -35, -8),
                    "hi": ("hi-IN-MadhurNeural", -35, -8)},
+    # soft, slow child voices (Edge's child voices, a little slower and gentler): for baby animals and little ones
+    "soft_kid_boy": {"label": "Soft little boy (kid)", "en": ("en-US-AnaNeural", -12, -10),
+                     "hi": ("hi-IN-SwaraNeural", 22, -8)},
+    "soft_kid_girl": {"label": "Soft little girl (kid)", "en": ("en-US-AnaNeural", 4, -10),
+                      "hi": ("hi-IN-SwaraNeural", 38, -8)},
+    "baby_animal": {"label": "Baby animal (soft, cute)", "en": ("en-GB-MaisieNeural", 18, -12),
+                    "hi": ("hi-IN-SwaraNeural", 48, -10)},
     "funny": {"label": "Funny / bouncy", "en": ("en-US-AnaNeural", 25, 12), "hi": ("hi-IN-MadhurNeural", 45, 12)},
     "wise": {"label": "Wise and calm", "en": ("en-US-GuyNeural", -10, -12), "hi": ("hi-IN-MadhurNeural", -8, -12)},
 }
@@ -60,6 +67,14 @@ def guess_voice_type(kind: str, look: str, personality: str) -> str:
         return "mother"
     if any(w in t for w in ("father", "papa", "uncle")):
         return "father"
+    import re
+
+    def has(*words: str) -> bool:
+        return any(re.search(rf"\b{w}\b", t) for w in words)
+
+    if has("baby", "little", "small", "young", "cub", "calf", "kid", "child") and \
+            not has("mouse", "bee", "ant", "chick", "sparrow", "ladybug", "firefly"):
+        return "soft_kid_boy"  # a baby elephant is a child, not a deep-voiced giant
     if any(w in t for w in ("elephant", "bear", "whale", "hippo", "lion", "rhino", "gentle giant")):
         return "big_gentle"
     if any(w in t for w in ("mouse", "bee", "ant", "chick", "bird", "sparrow", "squirrel", "ladybug", "firefly", "tiny")):

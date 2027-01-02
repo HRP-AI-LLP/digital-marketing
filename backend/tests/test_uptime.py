@@ -300,3 +300,23 @@ async def test_waiting_posts_are_auto_approved_when_held_posts_may_go(client):
     assert (await get_post(org["id"], broken.id)).status == "in_review"  # failed checks: a person decides
     assert (await get_post(org["id"], silent.id)).status == "in_review"  # held before publishing: a person looks
     assert svc.hold_reasons(await get_post(org["id"], silent.id), o) == ["held for review"]
+
+
+async def test_sweep_remakes_posts_held_for_a_noisy_voice_over(client):
+    import app.modules.content as mod
+    from app.core.db import SessionLocal, set_tenant
+    from app.models import Organization
+    from tests.test_content import get_post, mk_account, mk_post
+
+    org = await new_org(client)
+    acc = await mk_account(org["id"])
+    held = await mk_post(org["id"], acc, status="in_review", text="v", qa={"passed": True},
+                         meta={"held_reason": "media_check", "media_problems": ["the voice-over has noises between the words (x)"]})
+    async with SessionLocal() as s:
+        set_tenant(s, org["id"])
+        o = await s.get(Organization, org["id"])
+        o.publishing = {**(o.publishing or {}), "auto_approve_posts": True}
+        await s.commit()
+    await mod.auto_approve_waiting()
+    p = await get_post(org["id"], held.id)
+    assert p.status == "planned" and p.meta["noise_remakes"] == 1
