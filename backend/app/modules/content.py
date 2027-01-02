@@ -712,3 +712,33 @@ async def task_tidy() -> dict:
 async def laptop_heartbeat() -> None:
     """The laptop says it's on, every minute: the cloud copy then leaves all tasks to it (uptime.laptop_is_on)."""
     await uptime.laptop_heartbeat()
+
+
+@periodic(600, name="auto_approve_waiting")
+async def auto_approve_waiting() -> None:
+    """Auto-approval on: posts that ended up waiting anyway (a hold the settings now let through, a copy made before
+    the setting was on, a corrected version) are approved, unless something real is wrong with them
+    (svc.hold_reasons: failed checks, silent media, nothing to post)."""
+    from app.core.db import platform_session
+    from app.services import content_actions
+
+    async with platform_session() as s:
+        orgs = (await s.scalars(select(Organization).where(Organization.status == "active"))).all()
+        todo = [(o.id, o) for o in orgs if svc.auto_approve_posts(o)]
+    for org_id, org in todo:
+        async with SessionLocal() as s:
+            set_tenant(s, org_id)
+            waiting = (await s.scalars(select(Post).where(Post.status == "in_review"))).all()
+            n = 0
+            for p in waiting:
+                if svc.hold_reasons(p, org):
+                    continue
+                try:
+                    await content_actions.approve_by_id(s, p.id, None, via="auto-approval")
+                    svc.add_activity(s, p, "auto_approved", "Auto-approval is on (Settings → Organization)")
+                    n += 1
+                except ValueError:
+                    continue
+            await s.commit()
+            if n:
+                log.info("auto-approved %d waiting post(s) for org %s", n, org_id)

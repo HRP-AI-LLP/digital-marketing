@@ -26,7 +26,9 @@
       "name": "dm-frontend-uat",
       "routes": [{ "pattern": "uat-dm.hrpai.in", "custom_domain": true }],
       // set by the deploy workflow from the GitHub environment variable API_ORIGIN (the Cloud Run URL)
-      "vars": { "API_ORIGIN": "", "PUBLIC_CACHE_SECONDS": "86400", "LAPTOP_ORIGIN": "", "LAPTOP_RETRY_SECONDS": "60" }
+      // LAPTOP_ORIGIN is written here too (not only passed by deploy.ps1): passed alone, it once never reached the
+      // Worker and the site answered from the cloud copy for a day ("X-Studio-Laptop-Why: LAPTOP_ORIGIN isn't set").
+      "vars": { "API_ORIGIN": "", "PUBLIC_CACHE_SECONDS": "86400", "LAPTOP_ORIGIN": "https://studio.hrpai.in", "LAPTOP_RETRY_SECONDS": "60" }
     },
     "production": {
       "name": "dm-frontend-prod",

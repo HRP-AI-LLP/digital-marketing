@@ -1177,7 +1177,9 @@ def hold_reasons(post: Post, org: Organization | None = None) -> list[str]:
     score = qa.get("score")
     if isinstance(score, (int, float)) and score < AUTO_MIN_SCORE and not lenient:
         out.append(f"reviewer score {score:g}/10")
-    if meta.get("held_reason") or meta.get("held_from_mode"):
+    if meta.get("held_reason"):  # held right before publishing (silent video, dead link): a person looks
+        out.append("held for review")
+    elif meta.get("held_from_mode") and not lenient:
         out.append("held for review")
     if not (post.text or "").strip() and not post.media_ids:
         out.append("no content")
@@ -1283,8 +1285,12 @@ async def generate_post(session: AsyncSession, post: Post, *, now: datetime | No
     if (issues or any(not c.get("ok") for c in checks)) and len(improvements) >= IMPROVE_ROUNDS:
         # it rewrote itself IMPROVE_ROUNDS times and the reviewer still has notes: a person decides
         left = len(issues) + sum(1 for c in checks if not c.get("ok"))
-        hold.append(f"{left} reviewer note{'s' if left != 1 else ''} or check{'s' if left != 1 else ''} still open after "
-                    f"{IMPROVE_ROUNDS} automatic improvements")
+        note = (f"{left} reviewer note{'s' if left != 1 else ''} or check{'s' if left != 1 else ''} still open after "
+                f"{IMPROVE_ROUNDS} automatic improvements")
+        if lenient:  # Settings → Organization → publish held posts: it goes out, the notes stay on the post
+            add_warning(post, f"Sent anyway: {note}")
+        else:
+            hold.append(note)
     if score is not None and score < AUTO_MIN_SCORE:
         if lenient:
             add_warning(post, f"Sent anyway: the reviewer model scored it {score:g}/10")

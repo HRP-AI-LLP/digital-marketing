@@ -270,3 +270,33 @@ async def test_big_images_are_compressed_to_fit():
     assert len(data) <= 1_000_000 and mime == "image/jpeg"
     small = b"x" * 10
     assert common.fit_image(small, "image/png", 1_000_000) == (small, "image/png")
+
+
+async def test_waiting_posts_are_auto_approved_when_held_posts_may_go(client):
+    import app.modules.content as mod
+    from app.core.db import SessionLocal, set_tenant
+    from app.models import Organization
+    from app.services import content as svc
+    from tests.test_content import get_post, mk_account, mk_post
+
+    now = datetime.now(UTC)
+    org = await new_org(client)
+    acc = await mk_account(org["id"])
+    notes = await mk_post(org["id"], acc, status="in_review", text="fine", mode="approve_first",
+                          qa={"passed": True, "score": 7.5, "issues": ["a", "b"]}, scheduled_at=now + timedelta(hours=2),
+                          meta={"held_from_mode": "full_auto"})
+    broken = await mk_post(org["id"], acc, status="in_review", text="x", qa={"passed": False}, scheduled_at=now + timedelta(hours=2))
+    silent = await mk_post(org["id"], acc, status="in_review", text="v", qa={"passed": True},
+                           meta={"held_reason": "media_check"}, scheduled_at=now + timedelta(hours=2))
+    await mod.auto_approve_waiting()
+    assert (await get_post(org["id"], notes.id)).status == "in_review"  # auto-approval off: nothing changes
+    async with SessionLocal() as s:
+        set_tenant(s, org["id"])
+        o = await s.get(Organization, org["id"])
+        o.publishing = {**(o.publishing or {}), "auto_approve_posts": True, "publish_held_posts": True}
+        await s.commit()
+    await mod.auto_approve_waiting()
+    assert (await get_post(org["id"], notes.id)).status == "scheduled"
+    assert (await get_post(org["id"], broken.id)).status == "in_review"  # failed checks: a person decides
+    assert (await get_post(org["id"], silent.id)).status == "in_review"  # held before publishing: a person looks
+    assert svc.hold_reasons(await get_post(org["id"], silent.id), o) == ["held for review"]

@@ -106,7 +106,8 @@ if (-not $SkipFrontend) {
     # Laptop = the main copy (backend/app/cloud_sync.py): the Worker sends requests to the laptop's tunnel first.
     $laptopOrigin = ""
     $lj = Join-Path $Root "storage\_cloud\laptop.json"
-    if ($Target -eq "uat" -and (Test-Path $lj)) { $laptopOrigin = (Get-Content $lj -Raw | ConvertFrom-Json).laptop_origin }
+    if ($Target -eq "uat" -and (Test-Path $lj)) { $laptopOrigin = "$((Get-Content $lj -Raw -Encoding UTF8 | ConvertFrom-Json).laptop_origin)".Trim() }
+    if ($Target -eq "uat" -and -not $laptopOrigin) { $laptopOrigin = "https://studio.hrpai.in" }
     if ($laptopOrigin) { Write-Host "Requests go to the laptop first ($laptopOrigin); the cloud copy is the read-only fallback." }
     $wargs = @("--yes", "wrangler@4", "deploy", "--env", $WranglerEnv, "--var", "API_ORIGIN:$apiUrl")
     if ($laptopOrigin) { $wargs += @("--var", "LAPTOP_ORIGIN:$laptopOrigin") }
@@ -116,7 +117,11 @@ if (-not $SkipFrontend) {
 
 Step "Checking https://$SiteHost"
 for ($i = 0; $i -lt 10; $i++) {
-  try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 "https://$SiteHost/api/v1/health?deep=1"; if ($r.StatusCode -eq 200) { Write-Host "Deployed and healthy: https://$SiteHost" -ForegroundColor Green; exit 0 } } catch { }
+  try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 "https://$SiteHost/api/v1/health?deep=1"; if ($r.StatusCode -eq 200) {
+    Write-Host "Deployed and healthy: https://$SiteHost" -ForegroundColor Green
+    $copy = $r.Headers["X-Studio-Copy"]; $why = $r.Headers["X-Studio-Laptop-Why"]
+    if ($copy) { Write-Host "Answered by: $copy$(if ($why) { " ($why)" })" }
+    exit 0 } } catch { }
   Start-Sleep -Seconds 15
 }
 Write-Host "Deployed, but https://$SiteHost didn't answer the health check yet. Open it in the browser in a minute." -ForegroundColor Yellow
