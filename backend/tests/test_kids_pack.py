@@ -197,3 +197,82 @@ def test_old_packs_get_the_side_stage():
     assert todo == ["stage_side", "walk", "run"]
     assert next(it for it in p["items"] if it["key"] == "walk")["stage"] == "side"
     assert not kids_pack.upgrade(p)
+
+
+async def test_comfyui_without_models_waits_instead_of_failing(client, fakes, monkeypatch):
+    from app.services.jobs import WaitForNetwork
+
+    o = await new_org(client)
+    cid = await _golu(o["id"])
+    await client.post(f"/kids/characters/{cid}/pack", headers=o["h"], json={})
+    empty = {"can_talk": False, "can_move": False, "can_compose": False}
+
+    @contextlib.asynccontextmanager
+    async def bare(session):
+        class An:
+            kit, http, base = dict(empty), None, ""
+        yield An()
+
+    async def kit(http, base):
+        return dict(empty)
+
+    monkeypatch.setattr(kids_anim.Animator, "open", staticmethod(lambda session: bare(session)))
+    monkeypatch.setattr(kids_anim, "fetch_kit", kit)
+    with pytest.raises(WaitForNetwork):
+        await run_inline("kids.character_pack", o["id"], {})
+    d = (await client.get(f"/kids/characters/{cid}/pack", headers=o["h"])).json()
+    assert d["failed"] == 0
+
+
+def test_items_failed_for_missing_models_are_made_again():
+    p = {"items": kids_pack.base_items()}
+    for it in p["items"]:
+        it["status"] = "done"
+    p["items"][8].update(status="failed", error="needs Wan 2.2 TI2V 5B in ComfyUI (see ...)")
+    p["items"][9].update(status="failed", error="out of memory")
+    assert kids_pack.upgrade(p)
+    assert p["items"][8]["status"] == "todo" and p["items"][9]["status"] == "failed"
+
+
+def test_lost_item_comes_back():
+    p = {"items": [it for it in kids_pack.base_items() if it["key"] != "walk"]}
+    for it in p["items"]:
+        it["status"] = "done"
+    assert kids_pack.upgrade(p)
+    keys = [it["key"] for it in p["items"]]
+    assert "walk" in keys and keys.index("walk") == keys.index("idle") + 1
+    assert next(it for it in p["items"] if it["key"] == "walk")["status"] == "todo"
+
+
+async def test_work_puts_back_a_lost_item_and_keeps_it(client, fakes):
+    from sqlalchemy.orm.attributes import flag_modified
+
+    o = await new_org(client)
+    cid = await _golu(o["id"])
+    await client.post(f"/kids/characters/{cid}/pack", headers=o["h"], json={})
+    await run_inline("kids.character_pack", o["id"], {})
+    async with SessionLocal() as s:
+        set_tenant(s, o["id"])
+        c = await s.get(KidsCharacter, cid)
+        pack = kids_pack.pack_of(c)
+        pack["items"] = [it for it in pack["items"] if it["key"] != "walk"]
+        c.settings = {**c.settings, "pack": pack}
+        flag_modified(c, "settings")
+        await s.commit()
+    await run_inline("kids.character_pack", o["id"], {})
+    d = (await client.get(f"/kids/characters/{cid}/pack", headers=o["h"])).json()
+    walk = next((it for it in d["items"] if it["key"] == "walk"), None)
+    assert walk is not None and walk["status"] == "done", [it["key"] for it in d["items"]]
+
+
+async def test_the_cloud_copy_never_makes_packs(client, fakes, monkeypatch):
+    from app.core.config import get_settings
+    from app.services.jobs import WaitForNetwork
+
+    o = await new_org(client)
+    cid = await _golu(o["id"])
+    await client.post(f"/kids/characters/{cid}/pack", headers=o["h"], json={})
+    monkeypatch.setattr(get_settings(), "deploy_mode", "cloud")
+    with pytest.raises(WaitForNetwork):
+        await run_inline("kids.character_pack", o["id"], {})
+    assert fakes["compose"] == []

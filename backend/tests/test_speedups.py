@@ -489,3 +489,22 @@ async def test_voice_over_ends_the_open_transaction(monkeypatch, tmp_path):
         except Exception:  # noqa: BLE001
             pass
         assert not s.in_transaction()
+
+
+async def test_composer_never_writes_to_a_kids_channel(client):
+    import uuid
+
+    from app.models import SocialAccount
+    from app.services import kids
+
+    o = await new_org(client)
+    own = await mk_account(o["id"], "youtube", name="HRP AI")
+    kidsch = await add(o["id"], SocialAccount(id=uuid.uuid4(), organization_id=o["id"], platform="youtube",
+                                              name="Kiddie Clouds", status="connected", settings={"module": kids.MODULE}))
+    r = await client.post("/content/posts/compose", headers=o["h"], json={
+        "account_ids": [str(own.id), str(kidsch.id)], "brief": "AI workflows for teams", "post_type": "video"})
+    assert r.status_code == 200, r.text
+    assert [m["account_id"] for m in r.json()["posts"]] == [str(own.id)]
+    r = await client.post("/content/posts/compose", headers=o["h"], json={
+        "account_ids": [str(kidsch.id)], "brief": "AI workflows for teams", "post_type": "video"})
+    assert r.status_code == 400 and "Kids Social" in r.json()["detail"]

@@ -145,6 +145,33 @@ async def get_state(key: str = "worker") -> dict:
         return dict(row.value or {}) if row else {}
 
 
+LAPTOP_ALIVE_S = 180  # the laptop's worker writes its heartbeat every minute
+
+
+async def laptop_heartbeat() -> None:
+    """The laptop's worker: "I'm on" (system_state "laptop"), read by the cloud copy before it runs any task."""
+    from app.core.config import get_settings
+
+    if get_settings().cloud:
+        return
+    await set_state({"last_seen": now_utc().isoformat()}, key="laptop")
+
+
+async def laptop_is_on() -> bool:
+    """The cloud copy: is the laptop's worker running (heartbeat in the last 3 minutes)? Then the cloud leaves the work
+    to it. Only meaningful with shared data (both copies use one database)."""
+    from app.core.config import get_settings
+
+    s = get_settings()
+    if not s.cloud:
+        return False
+    try:
+        last = _parse((await get_state("laptop")).get("last_seen"))
+    except Exception:  # noqa: BLE001 - can't tell: the cloud works as before
+        return False
+    return last is not None and (now_utc() - last).total_seconds() < LAPTOP_ALIVE_S
+
+
 async def set_state(value: dict, key: str = "worker") -> None:
     async with platform_session() as s:
         row = await s.get(SystemState, key)

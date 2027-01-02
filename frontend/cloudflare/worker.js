@@ -51,7 +51,7 @@ function tagged(res, url, copy) {
 }
 
 // The cloud's copy (Cloud Run): read-only while the laptop is the main copy (READ_ONLY=true there).
-async function forwardCloud(request, env, url, body) {
+async function forwardCloud(request, env, url, body, why) {
   const origin = (env.API_ORIGIN || "").replace(/\/+$/, "");
   if (!origin || !env.ORIGIN_VERIFY_SECRET) {
     return new Response("The studio's laptop is off and there is no cloud copy. Please try again later.", { status: 503 });
@@ -59,7 +59,10 @@ async function forwardCloud(request, env, url, body) {
   const init = proxyInit(request, url, body);
   init.headers.set("X-Origin-Verify", env.ORIGIN_VERIFY_SECRET);
   try {
-    return tagged(await fetch(origin + url.pathname + url.search, init), url, "cloud");
+    const res = tagged(await fetch(origin + url.pathname + url.search, init), url, "cloud");
+    // why the laptop didn't answer this one (no secrets in it): for checking the setup from the browser
+    if (why) res.headers.set("X-Studio-Laptop-Why", String(why).slice(0, 200));
+    return res;
   } catch (e) {
     return new Response("The studio's API didn't answer. Please try again in a moment.", { status: 502 });
   }
@@ -81,7 +84,9 @@ function markLaptopDown(env, ctx) {
 
 async function forward(request, env, url, ctx) {
   const laptop = (env.LAPTOP_ORIGIN || "").replace(/\/+$/, "");
-  if (!laptop || !env.LAPTOP_VERIFY_SECRET || (await laptopMarkedDown())) return forwardCloud(request, env, url);
+  if (!laptop) return forwardCloud(request, env, url, undefined, "LAPTOP_ORIGIN isn't set");
+  if (!env.LAPTOP_VERIFY_SECRET) return forwardCloud(request, env, url, undefined, "LAPTOP_VERIFY_SECRET isn't set");
+  if (await laptopMarkedDown()) return forwardCloud(request, env, url, undefined, "laptop marked off for a minute after a failed try");
   let body;
   if (!["GET", "HEAD"].includes(request.method)) {
     const size = parseInt(request.headers.get("Content-Length") || "-1", 10);
@@ -90,11 +95,15 @@ async function forward(request, env, url, ctx) {
   const init = proxyInit(request, url, body);
   init.headers.set("X-Laptop-Verify", env.LAPTOP_VERIFY_SECRET);
   let res = null;
+  let why = "";
   try {
     res = await fetch(laptop + url.pathname + url.search, init);
   } catch (e) {
     res = null;
+    why = `couldn't reach ${laptop}: ${(e && e.message) || e}`;
   }
+  if (res && !why) why = LAPTOP_DOWN.has(res.status) ? `the laptop's tunnel answered ${res.status}`
+    : `answered ${res.status} without the studio's mark (server: ${res.headers.get("server") || "?"})`;
   // Only a reply marked by the laptop's studio counts: anything else (the tunnel's own 404 for a path it doesn't
   // forward, an error page) means the laptop can't serve the studio right now, so the cloud answers instead.
   if (res && !LAPTOP_DOWN.has(res.status) && res.headers.get("X-Studio-Laptop") === "1") return tagged(res, url, "laptop");
@@ -103,7 +112,7 @@ async function forward(request, env, url, ctx) {
     const msg = { detail: "The studio's laptop is off. Please try again when it's back on.", read_only: true };
     return new Response(JSON.stringify(msg), { status: 503, headers: { "Content-Type": "application/json", "X-Studio-Copy": "cloud" } });
   }
-  return forwardCloud(request, env, url, body);
+  return forwardCloud(request, env, url, body, why);
 }
 
 const CACHEABLE = /^\/(r|l|f|learn)\/|^\/api\/v1\/media\/public\//;

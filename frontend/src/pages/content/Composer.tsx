@@ -6,6 +6,7 @@ import { api } from "../../api/client";
 import { useJob } from "../../api/hooks";
 import { useAuth } from "../../auth/AuthContext";
 import { Alert, Button, Card, Field, Input, PageHeader, Select, Spinner, Tabs, Textarea } from "../../components/ui";
+import { useSystemStatus } from "../../components/SystemBanner";
 import { BestTimeSuggest } from "./BestTime";
 import {
   CharCounter, caption, fromLocalInput, parseTags, tzLabel, useContentAccounts, useMeta, usePillars, useTz,
@@ -43,6 +44,10 @@ export default function Composer() {
   const [f, setF] = useState({ brief: "", post_type: "", pillar_id: "", when: "", then: "draft", link_url: "" });
   const [m, setM] = useState({ text: "", title: "", tags: "", link_url: "", first_comment: "", post_type: "text", when: "", status: "draft" });
   const [made, setMade] = useState<Made[] | null>(null);
+  // With auto-approval on (Settings → Organization), a written post goes out on its own unless kept as a draft.
+  const autoApprove = !!useSystemStatus().data?.settings.auto_approve_posts;
+  const [thenTouched, setThenTouched] = useState(false);
+  useEffect(() => { if (autoApprove && !thenTouched) setF((x) => ({ ...x, then: "review" })); }, [autoApprove, thenTouched]);
   // Opened from a research idea brief (/posts/new?brief=<id>): prefill it and write a grounded post from it.
   const [params] = useSearchParams();
   const briefId = params.get("brief");
@@ -188,9 +193,10 @@ export default function Composer() {
                 <Field label="Link (optional)"><Input type="url" placeholder="https://" value={f.link_url} onChange={(e) => setF({ ...f, link_url: e.target.value })} /></Field>
               </div>
               <Field label="When it's written">
-                <Select value={f.then} onChange={(e) => setF({ ...f, then: e.target.value })}>
+                <Select value={f.then} onChange={(e) => { setThenTouched(true); setF({ ...f, then: e.target.value }); }}>
+                  {autoApprove && <option value="review">Publish it on its own when ready (auto-approval is on)</option>}
                   <option value="draft">Keep it as a draft for me to edit</option>
-                  <option value="review">Send it for approval</option>
+                  {!autoApprove && <option value="review">Send it for approval</option>}
                 </Select>
               </Field>
               <Button type="submit" disabled={!picked.length || compose.isPending || f.brief.trim().length < 3}>

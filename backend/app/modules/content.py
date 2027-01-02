@@ -706,3 +706,9 @@ async def task_tidy() -> dict:
         out = await tidy.tidy(s)
         await s.commit()
     return out
+
+
+@periodic(60, name="laptop_heartbeat", offline_ok=True)
+async def laptop_heartbeat() -> None:
+    """The laptop says it's on, every minute: the cloud copy then leaves all tasks to it (uptime.laptop_is_on)."""
+    await uptime.laptop_heartbeat()

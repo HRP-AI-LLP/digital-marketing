@@ -232,3 +232,26 @@ async def test_wrong_laptop_check_is_logged_once(client, monkeypatch, laptop_sec
     assert sum("laptop check doesn't match" in x for x in seen) == 1
     r = await client.get("/auth/me", headers={**TUNNEL, "x-laptop-verify": laptop_secret})
     assert r.headers.get("x-studio-laptop") == "1"
+
+
+async def test_cloud_leaves_the_work_to_a_running_laptop(client, monkeypatch):
+    from datetime import timedelta
+
+    from app.core.config import get_settings
+    from app.services import uptime
+
+    s = get_settings()
+    try:
+        await uptime.laptop_heartbeat()  # the laptop's worker
+        monkeypatch.setattr(s, "deploy_mode", "cloud")
+        monkeypatch.setattr(s, "origin_verify_secret", "ov-secret")
+        monkeypatch.setattr(s, "cron_secret", "cron-secret")
+        monkeypatch.setattr(s, "automation_enabled", True)
+        assert await uptime.laptop_is_on()
+        r = await client.post("/internal/tick", headers={"x-origin-verify": "ov-secret", "x-cron-secret": "cron-secret"})
+        assert r.status_code == 200 and "laptop is on" in r.json()["skipped"], r.text
+        old = (uptime.now_utc() - timedelta(minutes=10)).isoformat()
+        await uptime.set_state({"last_seen": old}, key="laptop")
+        assert not await uptime.laptop_is_on()  # the laptop went off: the cloud works again
+    finally:
+        await uptime.set_state({}, key="laptop")

@@ -450,7 +450,14 @@ class PackIn(BaseModel):
 
 @router.get("/characters/{cid}/pack")
 async def character_pack(cid: uuid.UUID, ctx: Context = Depends(require("kids.view"))):
-    return await _pack_out(ctx, await _character(ctx, cid))
+    from app.services import kids_pack
+
+    c = await _character(ctx, cid)
+    pack = kids_pack.pack_of(c)
+    if kids_pack.upgrade(pack) and "kids.create" in ctx.permissions:  # an older or damaged pack is put right
+        kids_pack._save(c, pack)
+        await ctx.session.commit()
+    return await _pack_out(ctx, c)
 
 
 @router.post("/characters/{cid}/pack")

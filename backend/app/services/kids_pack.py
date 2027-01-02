@@ -127,6 +127,7 @@ def _save(c, pack: dict) -> None:
 async def plan(session, c, *, keys: list[str] | None = None, replan: bool = False) -> dict:
     """Start (or redo parts of) a character's pack: marks the items to make. keys: only these (made again)."""
     pack = pack_of(c)
+    upgrade(pack)
     if replan or not pack.get("items"):
         items = base_items()
         extra = await animal_actions(session, c)
@@ -143,6 +144,8 @@ async def plan(session, c, *, keys: list[str] | None = None, replan: bool = Fals
     else:
         for it in pack["items"]:
             if keys is None and it["status"] in ("failed",) or keys is not None and it["key"] in keys:
+                if it["status"] == "making":
+                    it["requested_again"] = True  # being made right now: made once more after it
                 it.update(status="todo", error=None)
             if keys is not None and it["kind"] == "stage" and it["key"] in keys:
                 # a new stage picture: the clips made from it are made again too
@@ -169,6 +172,16 @@ def upgrade(pack: dict) -> bool:
                     other.update(status="todo", error=None)
             changed = True
     items = pack.get("items") or []
+    for it in items:  # failed only because ComfyUI wasn't ready (no models listed): made again
+        if it["status"] == "failed" and str(it.get("error") or "").startswith("needs "):
+            it.update(status="todo", error=None)
+            changed = True
+    have = {it["key"] for it in items}
+    if items:  # an item lost (two saves crossing): it comes back, to be made
+        for i, base in enumerate(base_items()):
+            if base["key"] not in have and base["key"] != "stage_side":
+                items.insert(min(i, len(items)), base)
+                changed = True
     if items and not any(it["key"] == "stage_side" for it in items):
         # walking and running facing the camera hardly looked like walking: they start side-on now
         at = next((i for i, it in enumerate(items) if it["key"] == "stage_face"), 1)
@@ -300,6 +313,42 @@ async def make_item(session, an, c, pack: dict, it: dict, tmp: Path) -> str:
     return str(a.id)
 
 
+async def _set_item(session, cid, key: str, **fields) -> None:
+    """Change one item on a fresh copy of the pack and save it at once, so a change made meanwhile from the page (a
+    clip asked for again, a new pack) isn't overwritten by the copy this task read minutes ago."""
+    from app.models import KidsCharacter
+
+    c = await session.get(KidsCharacter, cid, populate_existing=True)
+    if c is None:
+        return
+    pack = pack_of(c)
+    for it in pack.get("items") or []:
+        if it["key"] == key:
+            if fields.get("status") == "done" and it["status"] == "todo" and it.get("requested_again"):
+                it.pop("requested_again", None)  # asked for again while it was being made: make it once more
+                fields = {**fields, "status": "todo"}
+            it.update(fields)
+    pack["state"] = "making" if next_item(pack) else "done"
+    _save(c, pack)
+    await session.commit()
+
+
+async def _ready(an) -> None:
+    """ComfyUI answering without its models (just restarted, the computer waking up, or gone) looks like "no video
+    model": every item would fail in seconds. Ask it again; still nothing, wait for it instead of failing the pack."""
+    from app.services import kids_anim
+    from app.services.jobs import WaitForNetwork
+
+    if any(an.kit.get(k) for k in ("can_move", "can_talk", "can_compose")):
+        return
+    try:
+        an.kit = await kids_anim.fetch_kit(an.http, an.base)
+    except Exception as e:  # noqa: BLE001
+        log.info("ComfyUI didn't answer: %s", e)
+    if not any(an.kit.get(k) for k in ("can_move", "can_talk", "can_compose")):
+        raise WaitForNetwork(300, "Waiting for ComfyUI on the computer to load its models")
+
+
 async def work(session, org_id, progress) -> dict:
     """Make every waiting pack item of the organisation, oldest request first, one at a time (the GPU does one
     thing at a time). Picks up items asked for while it runs. Returns counts."""
@@ -310,6 +359,14 @@ async def work(session, org_id, progress) -> dict:
     from app.models import KidsCharacter
     from app.services import kids_anim
 
+    from app.core.config import get_settings
+
+    if get_settings().cloud:
+        # The pack is made on the studio's laptop (its GPU, next to ComfyUI). The cloud copy only answers while the
+        # laptop is off; if it made packs too, the two would work on the same pack at once.
+        from app.services.jobs import WaitForNetwork
+
+        raise WaitForNetwork(900, "Waiting for the studio's laptop: character packs are made there")
     made = failed = 0
     async with kids_anim.Animator.open(session) as an:
         if an is None:
@@ -322,47 +379,39 @@ async def work(session, org_id, progress) -> dict:
                 p = pack_of(c)
                 if upgrade(p):
                     _save(c, p)
+                    log.info("pack of %s brought up to date: %d items", c.name, len(p.get("items") or []))
             await session.commit()
             chars = [c for c in everyone if next_item(pack_of(c)) is not None and c.status != "retired"]
             if not chars:
                 break
+            await _ready(an)
             c = min(chars, key=lambda x: pack_of(x).get("requested_at") or "")
             pack = pack_of(c)
             it = next_item(pack)
             n_done = summary(pack)["done"]
             await progress(f"{c.name}: {it['label']} ({n_done + 1} of {len(pack['items'])})…")
-            it["status"] = "making"
-            _save(c, pack)
-            await session.commit()
-            cid, t0 = c.id, time.monotonic()
+            cid, key, t0 = c.id, it["key"], time.monotonic()
+            await _set_item(session, cid, key, status="making")
             try:
                 with tempfile.TemporaryDirectory(prefix="kids-pack-") as d:
                     asset_id = await make_item(session, an, c, pack, it, Path(d))
-                    it.update(status="done", asset_id=asset_id, error=None, seconds=round(time.monotonic() - t0))
-                    pack["state"] = "making" if next_item(pack) else "done"
-                    _save(c, pack)
-                    await session.commit()  # the new picture or clip is saved here (inside the try: a dropped
-                made += 1                   # database connection counts as this item failing, and it's tried again)
+                    # saved inside the try: a dropped database connection counts as this item failing (tried again)
+                    await _set_item(session, cid, key, status="done", asset_id=asset_id, error=None,
+                                    seconds=round(time.monotonic() - t0))
+                made += 1
                 continue
             except Exception as e:  # noqa: BLE001 - one item failing doesn't stop the pack
                 from app.services.jobs import WaitForNetwork
 
                 if isinstance(e, WaitForNetwork):
-                    it["status"] = "todo"
-                    _save(c, pack)
-                    await session.commit()
+                    await session.rollback()
+                    await _set_item(session, cid, key, status="todo")
                     raise
-                log.warning("pack item %s of %s failed: %s", it["key"], c.name, e)
+                log.warning("pack item %s failed: %s", key, e)
                 await session.rollback()
-                c = await session.get(KidsCharacter, cid, populate_existing=True)
-                pack = pack_of(c)
-                it = next(x for x in pack["items"] if x["key"] == it["key"])
                 tries = int(it.get("tries") or 0) + 1
                 dropped = "connection" in str(e).lower() and tries < 3  # the database dropped it: just try again
-                it.update(status="todo" if dropped else "failed", error=None if dropped else str(e)[:300],
-                          seconds=round(time.monotonic() - t0), tries=tries)
+                await _set_item(session, cid, key, status="todo" if dropped else "failed",
+                                error=None if dropped else str(e)[:300], seconds=round(time.monotonic() - t0), tries=tries)
                 failed += 0 if dropped else 1
-            pack["state"] = "making" if next_item(pack) else "done"
-            _save(c, pack)
-            await session.commit()
     return {"made": made, "failed": failed}

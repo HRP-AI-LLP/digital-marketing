@@ -250,8 +250,12 @@ async def compose_from_brief(bid: uuid.UUID, body: ComposeFromBrief, ctx: Contex
     text = (body.brief or "").strip() or svc.brief_text(b)
     link = (body.link_url or "").strip() or None
     out = []
+    from app.services import kids as kids_svc
+
     for aid in dict.fromkeys(body.account_ids):
         account = await _account(ctx, aid)
+        if kids_svc.is_kids_account(account):
+            continue  # a Kids Social channel: only kids videos go there (Kids Social makes those)
         supported = supported_types(account.platform)
         post_type = body.post_type or ("text" if "text" in supported else supported[0])
         if post_type not in supported:
@@ -277,6 +281,8 @@ async def compose_from_brief(bid: uuid.UUID, body: ComposeFromBrief, ctx: Contex
                             priority=1, created_by=ctx.user.id)
         svc.mark_used(b, "post", p.id)
         out.append({"post_id": p.id, "job_id": job.id, "account_id": account.id})
+    if not out:
+        raise _bad("Those are Kids Social channels: only kids videos go there. Pick one of the studio's own accounts.")
     audit.record(ctx.session, action="research.compose", organization_id=ctx.org_id, actor=ctx.user, entity_type="idea_brief",
                  entity_id=b.id, summary=f"Created {len(out)} post(s) from “{b.title[:80]}”", ip=ctx.ip)
     await ctx.session.commit()

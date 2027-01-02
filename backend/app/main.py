@@ -240,6 +240,12 @@ async def internal_tick(request: Request):
         return PlainTextResponse("Forbidden", status_code=403)
     if not settings.automation_enabled:
         return {"skipped": "automation is switched off here"}
+    from app.services import uptime as _up
+
+    if await _up.laptop_is_on():
+        # The laptop is the main copy and does all the work while it's on; the cloud only takes over when it's off.
+        # (Before this, every visit to the site through the cloud woke the cloud up to run tasks beside the laptop.)
+        return {"skipped": "the studio's laptop is on: it does the work"}
     import time as _time
 
     from app.services.jobs import REQUEST_ENDS, REQUEST_LIFETIME_S, tick_worker
