@@ -108,6 +108,27 @@ def _laptop_secret() -> str:
     return laptop_secret()
 
 
+_mismatch_logged = [0.0]
+
+
+def _note_secret_mismatch(have_secret: bool) -> None:
+    """The website's Worker sent its laptop check but it didn't match (at most one line every 10 minutes, no values):
+    the site then falls back to the cloud copy."""
+    import time
+
+    if time.monotonic() - _mismatch_logged[0] < 600:
+        return
+    _mismatch_logged[0] = time.monotonic()
+    from app.cloud_sync import load
+
+    src = "LAPTOP_VERIFY_SECRET" if settings.laptop_verify_secret else (
+        "storage/_cloud/sync.sealed" if (load() or {}).get("laptop_secret") else "nowhere")
+    logging.getLogger("app.main").warning(
+        "the website's laptop check doesn't match this laptop's (%s; secret found in %s), so the website uses the "
+        "cloud copy (the Worker's LAPTOP_VERIFY_SECRET must equal this laptop's)",
+        "different value" if have_secret else "this laptop has none", src)
+
+
 def _public_host() -> str:
     return (urlsplit(settings.public_base_url).hostname or "").lower() if settings.public_base_url else ""
 
@@ -176,7 +197,10 @@ async def tunnel_guard(request: Request, call_next):
     host = (request.headers.get("host") or "").split(":")[0].lower()
     if via_tunnel or (_public_host() and host == _public_host()):
         lv = _laptop_secret()
-        if lv and hmac.compare_digest(request.headers.get("x-laptop-verify", ""), lv):
+        got = request.headers.get("x-laptop-verify", "")
+        if got and not (lv and hmac.compare_digest(got, lv)):
+            _note_secret_mismatch(bool(lv))
+        if lv and hmac.compare_digest(got, lv):
             response = await call_next(request)  # the studio's own website (Cloudflare Worker): the laptop serves it all
             response.headers["X-Studio-Laptop"] = "1"  # proof for the Worker that the laptop's studio answered
             return response

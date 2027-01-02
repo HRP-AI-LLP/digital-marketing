@@ -69,6 +69,14 @@ def voice_failed(e: BaseException) -> Exception:
     return MediaUnavailable(f"The voice-over couldn't be made: {msg}")
 
 
+async def release_db(session) -> None:
+    """Finish the open transaction before a long step (scene drawing, encoding): a connection left in a transaction
+    for many minutes is closed by the database (Neon) and the task then fails at its next query. The next query takes
+    a fresh, checked connection from the pool."""
+    if session is not None and session.in_transaction():
+        await session.commit()
+
+
 class MediaUnavailable(Exception):
     def __init__(self, message: str):
         super().__init__(message)
@@ -1276,6 +1284,7 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
         live_notes: list[str] = []
         demo_videos, demo_shots = ([], []) if course else await _demo_footage(session, post, "phone" if h > w else "laptop")
         for i, (s, d) in enumerate(zip(script, durations)):
+            await release_db(session)
             query = s["query"] or keywords(f"{s['caption']} {s['voiceover']} {meta.get('image_brief') or ''}")
             vis, vkind, src = None, "image", "gradient"
             if s.get("live"):
@@ -1376,6 +1385,7 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
         ek = Kit(w, h, style, theme="dark", motion="intro", duration=outro_d)
         end_html = motion_tpl.end_card(ek, {"heading": meta.get("cta_heading") or title or style.name,
                                              "body": meta.get("cta_body") or (style.website or ""), "cta": meta.get("cta") or ""})
+        await release_db(session)
         end_mp4 = await render.render_video(end_html, w, h, outro_d + video.XFADE, tmp / "end.mp4", fps=VIDEO_FPS)
         scenes.append(video.Scene(duration=outro_d, visual=end_mp4, visual_kind="video", zoom="none", transition="fade"))
         # 6. audio: voice clips at scene starts, optional music ducked under the voice
@@ -1388,6 +1398,7 @@ async def _make_video(session, post: Post, meta: dict, style: BrandStyle, size: 
             elif files:
                 music = files[int(hashlib.sha1(str(post.id or post.title).encode()).hexdigest(), 16) % len(files)]
         out = tmp / "video.mp4"
+        await release_db(session)
         info = await video.build_video(scenes, out, w, h, work=tmp, voice_clips=voice_clips, music=music, fps=VIDEO_FPS,
                                        overlay_video=overlay_mov, overlay_until=body_len, progress_color=style.colors["secondary_light"])
         poster = await render.poster_frame(out, tmp / "poster.jpg", at=min(1.2, info["duration"] / 3))
@@ -1483,6 +1494,7 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
         t = 0.0
         starts: list[float] = []
         for i, (s, c) in enumerate(zip(script, clips)):
+            await release_db(session)
             starts.append(t)
             words = len(str(s.get("voiceover") or "").split())
             d = (c.duration + 0.7) if c else max(4.0, words / 2.4)
@@ -1554,11 +1566,13 @@ async def _make_lesson_video(session, post: Post, meta: dict, style: BrandStyle)
         ek = Kit(w, h, style, theme="dark", motion="intro", duration=outro_d)
         end_html = motion_tpl.end_card(ek, {"heading": style.name, "body": style.website or "",
                                              "cta": "Subscribe" if lang == "en" else "Subscribe करें"})
+        await release_db(session)
         end_mp4 = await render.render_video(end_html, w, h, outro_d + video.XFADE, tmp / "end.mp4", fps=LESSON_FPS)
         scenes.append(video.Scene(duration=outro_d, visual=end_mp4, visual_kind="video", zoom="none", transition="fade"))
         files = music_files()
         music = files[int(hashlib.sha1(str(post.id).encode()).hexdigest(), 16) % len(files)] if files and meta.get("music") != "none" else None
         out = tmp / "lesson.mp4"
+        await release_db(session)
         info = await video.build_video(scenes, out, w, h, work=tmp, voice_clips=voice_clips, music=music, fps=LESSON_FPS,
                                        music_volume=0.12, overlay_until=body_len, max_seconds=LESSON_MAX_S, crf=21,
                                        piece_crf=20)

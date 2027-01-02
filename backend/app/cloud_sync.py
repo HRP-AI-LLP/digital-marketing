@@ -64,8 +64,17 @@ def load() -> dict | None:
     p = _sealed_path()
     if not p.exists():
         return None
+    token = p.read_text().strip()
     try:
-        return json.loads(open_sealed(p.read_text().strip(), "cloud-sync"))
+        # save() seals with the laptop's own key (_laptop_settings); with shared data the running settings carry the
+        # cloud's key, which can't open it. Try the laptop's keys first, then the current ones.
+        from app.core.crypto import open_sealed_with
+
+        return json.loads(open_sealed_with(_laptop_settings(), token, "cloud-sync"))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return json.loads(open_sealed(token, "cloud-sync"))
     except (ValueError, OSError):
         log.warning("storage/_cloud/sync.sealed can't be opened with this ENCRYPTION_KEY")
         return None

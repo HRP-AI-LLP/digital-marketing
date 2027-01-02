@@ -110,6 +110,7 @@ def _estimate_words(text: str, duration: float) -> list[Word]:
 
 _EDGE_LOCK: dict[int, asyncio.Semaphore] = {}
 EDGE_TRIES = 4
+EDGE_IDLE_S = 45.0  # no sound for this long = the connection has stalled (it otherwise waits for ever)
 _pause = asyncio.sleep  # tests make the waits instant
 
 
@@ -149,7 +150,18 @@ async def _edge_once(text: str, voice: str, out: Path, rate: str, pitch: str) ->
         comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
     words: list[Word] = []
     with open(out, "wb") as fh:
-        async for chunk in comm.stream():
+        stream = comm.stream().__aiter__()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(stream.__anext__(), EDGE_IDLE_S)
+            except StopAsyncIteration:
+                break
+            except TimeoutError as e:
+                try:
+                    await stream.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise RuntimeError(f"timed out: the voice service stopped answering for {EDGE_IDLE_S:.0f} s") from e
             if chunk.get("type") == "audio":
                 fh.write(chunk["data"])
             elif chunk.get("type") == "WordBoundary":
@@ -471,6 +483,11 @@ async def synthesize_lines(session: AsyncSession, lines: list[str], work: Path, 
     scene to scene (one take per scene sounds like a robot restarting). The take is cut at the scene boundaries using
     the word timings. Falls back to one take per scene when the voice gives no word timings."""
     from app.services.media_render import probe, run_ffmpeg
+    # A voice-over can take minutes (long lessons, a slow voice service). A transaction left open that long loses its
+    # database connection (Neon closes it), and the task then fails at its next query. Finish the transaction now so
+    # the connection goes back to the pool; the next query takes a fresh, checked one.
+    if session is not None and session.in_transaction():
+        await session.commit()
 
     spoken = [speakable(x) for x in lines]
     idx = [i for i, x in enumerate(spoken) if x]

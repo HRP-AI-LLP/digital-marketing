@@ -442,3 +442,50 @@ def test_edge_refusing_waits_instead_of_failing():
 
     e = voice_failed(Exception("All voice-over services failed. edge_tts (x): No audio was received. Please verify"))
     assert isinstance(e, WaitForNetwork)
+
+
+async def test_stalled_edge_voice_times_out_and_waits(monkeypatch, tmp_path):
+    import asyncio
+    import sys
+    import types
+
+    from app.services import tts
+    from app.services.jobs import WaitForNetwork
+    from app.services.media import voice_failed
+
+    class Comm:
+        def __init__(self, *a, **k):
+            pass
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"x"}
+            await asyncio.sleep(3600)  # the connection stalls
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=Comm))
+    monkeypatch.setattr(tts, "EDGE_IDLE_S", 0.05)
+    monkeypatch.setattr(tts, "_pause", lambda s: asyncio.sleep(0))
+    try:
+        await asyncio.wait_for(tts._edge("hello", "v", tmp_path / "a.mp3"), 5)
+        raise AssertionError("should have failed")
+    except tts.TtsError as e:
+        assert "timed out" in str(e)
+        assert isinstance(voice_failed(e), WaitForNetwork)
+
+
+async def test_voice_over_ends_the_open_transaction(monkeypatch, tmp_path):
+    from app.core.db import SessionLocal
+    from app.services import tts
+    from sqlalchemy import text
+
+    async def boom(*a, **k):
+        raise tts.TtsError("stop here")
+
+    monkeypatch.setattr(tts, "synthesize", boom)
+    async with SessionLocal() as s:
+        await s.execute(text("select 1"))
+        assert s.in_transaction()
+        try:
+            await tts.synthesize_lines(s, ["hello there"], tmp_path)
+        except Exception:  # noqa: BLE001
+            pass
+        assert not s.in_transaction()

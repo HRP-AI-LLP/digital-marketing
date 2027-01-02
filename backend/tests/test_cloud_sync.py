@@ -217,3 +217,18 @@ async def test_no_copy_when_data_is_shared(monkeypatch):
     monkeypatch.setattr(get_settings(), "shared_data", True)
     monkeypatch.setattr(cloud_sync, "load", lambda: {"x": 1})
     assert "skipped" in await cloud_sync.sync_to_cloud("test")
+
+
+async def test_wrong_laptop_check_is_logged_once(client, monkeypatch, laptop_secret):
+    import app.main as m
+
+    m._mismatch_logged[0] = -1e9
+    seen = []
+    monkeypatch.setattr(m.logging.getLogger("app.main"), "warning", lambda *a, **k: seen.append(a[0]))
+    if True:
+        for _ in range(2):
+            r = await client.get("/auth/me", headers={**TUNNEL, "x-laptop-verify": "wrong"})
+            assert "X-Studio-Laptop" not in r.headers
+    assert sum("laptop check doesn't match" in x for x in seen) == 1
+    r = await client.get("/auth/me", headers={**TUNNEL, "x-laptop-verify": laptop_secret})
+    assert r.headers.get("x-studio-laptop") == "1"
